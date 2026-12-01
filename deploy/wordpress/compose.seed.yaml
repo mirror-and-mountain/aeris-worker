@@ -1,0 +1,7 @@
+services:
+  setup:
+    volumes:
+      - type: bind
+        source: ${SITE_THEME_SEED_PATH:?Set SITE_THEME_SEED_PATH}
+        target: /run/meros-theme-seed
+        read_only: true

@@ -1,0 +1,403 @@
+package api
+
+import (
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"strings"
+
+	"github.com/mirror-and-mountain/aeris-worker/internal/sites"
+)
+
+type SiteService interface {
+	Create(sites.Request) (sites.Site, error)
+	Get(string) (sites.Site, error)
+	List() ([]sites.Site, error)
+	Operate(string, string) (sites.Site, error)
+	RefreshWordPressInformation(string) (sites.Site, error)
+	Purge(string, string) error
+	SSHStatus(string) (sites.SSHStatus, error)
+	ConfigureSSH(string, sites.SSHRequest) (sites.SSHStatus, error)
+	DisableSSH(string) (sites.SSHStatus, error)
+	ReleaseManagedIngress(string, string, bool) error
+	ConfigureEnvironments(string, sites.EnvironmentConfigRequest) (sites.EnvironmentConfigStatus, error)
+	UpdateWordPressAddress(string, string, string) (sites.Site, error)
+	AutomationSSHStatus(string) (sites.AutomationSSHStatus, error)
+	ConfigureAutomationSSH(string, sites.AutomationSSHRequest) (sites.AutomationSSHStatus, error)
+	StartEnvironmentSync(string, sites.EnvironmentSyncRequest) (sites.EnvironmentSyncStatus, error)
+	EnvironmentSyncStatus(string, string) (sites.EnvironmentSyncStatus, error)
+	RestoreEnvironmentSync(string, string) (sites.EnvironmentSyncStatus, error)
+	CancelEnvironmentSync(string, string, sites.EnvironmentSyncCancelRequest) (sites.EnvironmentSyncStatus, error)
+}
+
+func NewHandler(token string, service SiteService) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+	authorized := func(next http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			provided, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+			expectedHash := sha256.Sum256([]byte(token))
+			providedHash := sha256.Sum256([]byte(provided))
+			if !ok || token == "" || subtle.ConstantTimeCompare(expectedHash[:], providedHash[:]) != 1 {
+				w.Header().Set("WWW-Authenticate", "Bearer")
+				http.Error(w, "Unauthorized", http.StatusUnauthorized)
+				return
+			}
+			next(w, r)
+		}
+	}
+	mux.HandleFunc("GET /v1/worker", authorized(func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"service": "aeris-worker", "api_version": "1"})
+	}))
+	mux.HandleFunc("POST /v1/sites", authorized(func(w http.ResponseWriter, r *http.Request) {
+		if service == nil {
+			http.Error(w, "Site service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		var request sites.Request
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&request); err != nil {
+			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+			return
+		}
+		if err := decoder.Decode(&struct{}{}); err != io.EOF {
+			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+			return
+		}
+		site, err := service.Create(request)
+		if err != nil {
+			siteError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, site)
+	}))
+	mux.HandleFunc("GET /v1/sites", authorized(func(w http.ResponseWriter, _ *http.Request) {
+		if service == nil {
+			http.Error(w, "Site service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		result, err := service.List()
+		if err != nil {
+			siteError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
+	}))
+	mux.HandleFunc("GET /v1/sites/{slug}", authorized(func(w http.ResponseWriter, r *http.Request) {
+		if service == nil {
+			http.Error(w, "Site service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		result, err := service.Get(r.PathValue("slug"))
+		if err != nil {
+			siteError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
+	}))
+	mux.HandleFunc("GET /v1/sites/{slug}/ssh", authorized(func(w http.ResponseWriter, r *http.Request) {
+		if service == nil {
+			http.Error(w, "Site service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		result, err := service.SSHStatus(r.PathValue("slug"))
+		if err != nil {
+			siteError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
+	}))
+	mux.HandleFunc("PUT /v1/sites/{slug}/ssh", authorized(func(w http.ResponseWriter, r *http.Request) {
+		if service == nil {
+			http.Error(w, "Site service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		var request sites.SSHRequest
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 270<<10))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&request); err != nil {
+			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+			return
+		}
+		if err := decoder.Decode(&struct{}{}); err != io.EOF {
+			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+			return
+		}
+		result, err := service.ConfigureSSH(r.PathValue("slug"), request)
+		if err != nil {
+			siteError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
+	}))
+	mux.HandleFunc("DELETE /v1/sites/{slug}/ssh", authorized(func(w http.ResponseWriter, r *http.Request) {
+		if service == nil {
+			http.Error(w, "Site service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		result, err := service.DisableSSH(r.PathValue("slug"))
+		if err != nil {
+			siteError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
+	}))
+	mux.HandleFunc("GET /v1/sites/{slug}/ssh/automation", authorized(func(w http.ResponseWriter, r *http.Request) {
+		if service == nil {
+			http.Error(w, "Site service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		result, err := service.AutomationSSHStatus(r.PathValue("slug"))
+		if err != nil {
+			siteError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
+	}))
+	mux.HandleFunc("PUT /v1/sites/{slug}/ssh/automation", authorized(func(w http.ResponseWriter, r *http.Request) {
+		if service == nil {
+			http.Error(w, "Site service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		var request sites.AutomationSSHRequest
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&request) != nil || decoder.Decode(&struct{}{}) != io.EOF {
+			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+			return
+		}
+		result, err := service.ConfigureAutomationSSH(r.PathValue("slug"), request)
+		if err != nil {
+			siteError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
+	}))
+	mux.HandleFunc("POST /v1/sites/{slug}/environment-sync", authorized(func(w http.ResponseWriter, r *http.Request) {
+		if service == nil {
+			http.Error(w, "Site service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		var request sites.EnvironmentSyncRequest
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 24<<10))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&request) != nil || decoder.Decode(&struct{}{}) != io.EOF {
+			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+			return
+		}
+		result, err := service.StartEnvironmentSync(r.PathValue("slug"), request)
+		if err != nil {
+			siteError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, result)
+	}))
+	mux.HandleFunc("GET /v1/sites/{slug}/environment-sync/{operation}", authorized(func(w http.ResponseWriter, r *http.Request) {
+		if service == nil {
+			http.Error(w, "Site service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		result, err := service.EnvironmentSyncStatus(r.PathValue("slug"), r.PathValue("operation"))
+		if err != nil {
+			siteError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
+	}))
+	mux.HandleFunc("POST /v1/sites/{slug}/environment-sync/{operation}/cancel", authorized(func(w http.ResponseWriter, r *http.Request) {
+		if service == nil {
+			http.Error(w, "Site service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		var request sites.EnvironmentSyncCancelRequest
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&request) != nil || decoder.Decode(&struct{}{}) != io.EOF {
+			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+			return
+		}
+		result, err := service.CancelEnvironmentSync(r.PathValue("slug"), r.PathValue("operation"), request)
+		if err != nil {
+			siteError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
+	}))
+	mux.HandleFunc("POST /v1/sites/{slug}/environment-sync/{operation}/restore", authorized(func(w http.ResponseWriter, r *http.Request) {
+		if service == nil {
+			http.Error(w, "Site service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		// This endpoint accepts no commands, identity, or other request fields.
+		var request struct{}
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&request); err != io.EOF {
+			if err != nil || decoder.Decode(&struct{}{}) != io.EOF {
+				http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+				return
+			}
+		}
+		result, err := service.RestoreEnvironmentSync(r.PathValue("slug"), r.PathValue("operation"))
+		if err != nil {
+			siteError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
+	}))
+	mux.HandleFunc("DELETE /v1/sites/{slug}/ingress", authorized(func(w http.ResponseWriter, r *http.Request) {
+		if service == nil {
+			http.Error(w, "Site service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		var request struct {
+			Hostname         string `json:"hostname"`
+			ConfirmedRemoved bool   `json:"confirmed_removed"`
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&request); err != nil {
+			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+			return
+		}
+		if err := decoder.Decode(&struct{}{}); err != io.EOF {
+			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+			return
+		}
+		if err := service.ReleaseManagedIngress(r.PathValue("slug"), request.Hostname, request.ConfirmedRemoved); err != nil {
+			siteError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "released"})
+	}))
+	mux.HandleFunc("PUT /v1/sites/{slug}/environment-config", authorized(func(w http.ResponseWriter, r *http.Request) {
+		if service == nil {
+			http.Error(w, "Site service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		var request sites.EnvironmentConfigRequest
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 70<<10))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&request); err != nil {
+			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+			return
+		}
+		if err := decoder.Decode(&struct{}{}); err != io.EOF {
+			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+			return
+		}
+		result, err := service.ConfigureEnvironments(r.PathValue("slug"), request)
+		if err != nil {
+			siteError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
+	}))
+	mux.HandleFunc("POST /v1/sites/{slug}/address", authorized(func(w http.ResponseWriter, r *http.Request) {
+		if service == nil {
+			http.Error(w, "Site service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		var request struct {
+			ExpectedURL string `json:"expected_url"`
+			PublicURL   string `json:"public_url"`
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&request); err != nil {
+			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+			return
+		}
+		if err := decoder.Decode(&struct{}{}); err != io.EOF {
+			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+			return
+		}
+		result, err := service.UpdateWordPressAddress(r.PathValue("slug"), request.ExpectedURL, request.PublicURL)
+		if err != nil {
+			siteError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
+	}))
+	mux.HandleFunc("POST /v1/sites/{slug}/{action}", authorized(func(w http.ResponseWriter, r *http.Request) {
+		if service == nil {
+			http.Error(w, "Site service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		result, err := service.Operate(r.PathValue("slug"), r.PathValue("action"))
+		if err != nil {
+			siteError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
+	}))
+	mux.HandleFunc("POST /v1/sites/{slug}/refresh-wordpress", authorized(func(w http.ResponseWriter, r *http.Request) {
+		if service == nil {
+			http.Error(w, "Site service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		result, err := service.RefreshWordPressInformation(r.PathValue("slug"))
+		if err != nil {
+			siteError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, result)
+	}))
+	mux.HandleFunc("DELETE /v1/sites/{slug}", authorized(func(w http.ResponseWriter, r *http.Request) {
+		if service == nil {
+			http.Error(w, "Site service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		var request struct {
+			Confirmation string `json:"confirmation"`
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&request); err != nil {
+			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+			return
+		}
+		if err := decoder.Decode(&struct{}{}); err != io.EOF {
+			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+			return
+		}
+		if err := service.Purge(r.PathValue("slug"), request.Confirmation); err != nil {
+			siteError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+	}))
+	return mux
+}
+
+func siteError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, sites.ErrAddressPartial):
+		slog.Error("site address update may be partial", "error", err)
+		http.Error(w, sites.ErrAddressPartial.Error()+"; inspect the worker site and address log", http.StatusInternalServerError)
+	case errors.Is(err, sites.ErrInvalid):
+		http.Error(w, err.Error(), http.StatusBadRequest)
+	case errors.Is(err, sites.ErrExists), errors.Is(err, sites.ErrConflict):
+		http.Error(w, err.Error(), http.StatusConflict)
+	case errors.Is(err, sites.ErrNotFound):
+		http.Error(w, "Site not found", http.StatusNotFound)
+	default:
+		slog.Error("site API failed", "error", err)
+		http.Error(w, "Site operation failed; check the worker logs.", http.StatusInternalServerError)
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(value); err != nil {
+		slog.Error("failed to write API response", "error", err)
+	}
+}

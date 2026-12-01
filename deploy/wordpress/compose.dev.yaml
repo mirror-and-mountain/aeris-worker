@@ -1,0 +1,38 @@
+services:
+  dev-tools:
+    image: aeris-site-dev-tools:${SITE_UID:-33}-${SITE_GID:-33}
+    build:
+      context: .
+      target: development-tools
+      args:
+        WWW_UID: ${SITE_UID:-33}
+        WWW_GID: ${SITE_GID:-33}
+    entrypoint: ["sleep", "infinity"]
+    restart: unless-stopped
+    environment:
+      MEROS_ENVIRONMENT: ${SITE_ENVIRONMENT:-development}
+      WP_TESTS_DIR: /home/www-data/meros-testing/wordpress-develop/tests/phpunit
+      WP_TESTS_ROOT: /home/www-data/meros-testing/wordpress-develop/src
+      MEROS_TEST_DB_NAME: meros_tests
+      MEROS_TEST_DB_HOST: test-db
+      MEROS_TEST_DB_USER: root
+      MEROS_TEST_DB_PASSWORD: ""
+    volumes:
+      - type: bind
+        source: ${SITE_FILES_PATH:?Set SITE_FILES_PATH to the WordPress site-files directory}
+        target: /var/www/html
+      - sync_data:/run/meros-sync:ro
+
+  test-db:
+    image: mariadb:10.11
+    profiles: ["testing"]
+    environment:
+      MARIADB_DATABASE: meros_tests
+      MARIADB_ALLOW_EMPTY_ROOT_PASSWORD: "1"
+    tmpfs:
+      - /var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 10

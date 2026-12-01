@@ -1,0 +1,42 @@
+services:
+  wordpress:
+    image: aeris-site-runtime:${SITE_UID:-33}-${SITE_GID:-33}
+    build:
+      context: .
+      target: runtime
+      args:
+        WWW_UID: ${SITE_UID:-33}
+        WWW_GID: ${SITE_GID:-33}
+    restart: unless-stopped
+    environment:
+      MEROS_ENVIRONMENT: ${SITE_ENVIRONMENT:-development}
+    depends_on:
+      mariadb:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${HTTP_PORT:-8080}:8080"
+    volumes:
+      - type: bind
+        source: ${SITE_FILES_PATH:?Set SITE_FILES_PATH to the WordPress site-files directory}
+        target: /var/www/html
+      - sync_data:/run/meros-sync:ro
+
+  mariadb:
+    image: mariadb:10.11
+    restart: unless-stopped
+    environment:
+      MARIADB_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD:?Set MARIADB_ROOT_PASSWORD}
+      MARIADB_DATABASE: ${MARIADB_DATABASE:-wordpress}
+      MARIADB_USER: ${MARIADB_USER:-wordpress}
+      MARIADB_PASSWORD: ${MARIADB_PASSWORD:?Set MARIADB_PASSWORD}
+    volumes:
+      - mariadb_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  mariadb_data:
+  sync_data:

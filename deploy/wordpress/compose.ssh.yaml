@@ -1,0 +1,28 @@
+services:
+  ssh:
+    image: aeris-site-ssh:${SITE_UID:-33}-${SITE_GID:-33}
+    build:
+      context: .
+      target: ssh
+      args:
+        WWW_UID: ${SITE_UID:-33}
+        WWW_GID: ${SITE_GID:-33}
+    profiles: ["ssh"]
+    restart: "no"
+    environment:
+      MEROS_ENVIRONMENT: ${SITE_ENVIRONMENT:-development}
+    ports:
+      - "${SSH_BIND_ADDRESS:?Set SSH_BIND_ADDRESS}:${SSH_PORT:?Set SSH_PORT}:22"
+    volumes:
+      - type: bind
+        source: ${SITE_FILES_PATH:?Set SITE_FILES_PATH}
+        target: /var/www/html
+      - type: bind
+        source: ${SSH_HOST_KEY_PATH:?Set SSH_HOST_KEY_PATH}
+        target: /etc/ssh/aeris_host_key
+        read_only: true
+      - type: bind
+        source: ${SSH_AUTHORIZED_KEYS_PATH:?Set SSH_AUTHORIZED_KEYS_PATH}
+        target: /etc/ssh/aeris_authorized_keys
+        read_only: true
+      - sync_data:/run/meros-sync:ro

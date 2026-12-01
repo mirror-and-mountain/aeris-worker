@@ -1,0 +1,14 @@
+.git
+.env
+.env.*
+!.env.example
+bin
+data
+.work
+runtime
+credentials
+*.key
+*.pem
+*.crt
+*.log
+.DS_Store
