@@ -59,7 +59,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, `Usage: aeris <command>
 
 Commands:
-  install   Install this bundle as a host-wide system service
+  install   Install this bundle as a managed worker service
   run       Start the installed worker service
   stop      Stop the installed worker service
   update    Build and install a tagged source release

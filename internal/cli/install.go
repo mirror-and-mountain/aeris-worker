@@ -173,8 +173,12 @@ func rootOwnedPath(path string) bool {
 }
 
 func serviceSearchPath(extra string) string {
+	return serviceSearchPathForOS(extra, runtime.GOOS)
+}
+
+func serviceSearchPathForOS(extra, serviceOS string) string {
 	candidates := append([]string(nil), filepath.SplitList(extra)...)
-	if runtime.GOOS == "darwin" {
+	if serviceOS == "darwin" {
 		candidates = append(candidates, "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin")
 	} else {
 		candidates = append(candidates, "/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin")
@@ -186,7 +190,7 @@ func serviceSearchPath(extra string) string {
 			continue
 		}
 		resolved, err := filepath.EvalSymlinks(candidate)
-		if err != nil || !rootOwnedPath(resolved) {
+		if err != nil || (serviceOS != "darwin" && !rootOwnedPath(resolved)) {
 			continue
 		}
 		info, err := os.Stat(resolved)
@@ -200,6 +204,13 @@ func serviceSearchPath(extra string) string {
 }
 
 func serviceHome() (string, error) {
+	if runtime.GOOS == "darwin" {
+		home, err := os.UserHomeDir()
+		if err != nil || !filepath.IsAbs(home) {
+			return "", errors.New("cannot determine the macOS user's home directory")
+		}
+		return filepath.EvalSymlinks(home)
+	}
 	account, err := user.Current()
 	if err != nil {
 		return "", fmt.Errorf("determine root service home directory: %w", err)
@@ -227,13 +238,13 @@ func findServiceExecutable(name, pathValue string) (string, error) {
 			continue
 		}
 		info, err := os.Stat(resolved)
-		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 || !rootOwnedPath(resolved) {
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 || (runtime.GOOS != "darwin" && !rootOwnedPath(resolved)) {
 			unsafe = append(unsafe, resolved)
 			continue
 		}
 		return resolved, nil
 	}
-	return "", fmt.Errorf("%s was not found on the root service's safe PATH%s", name, func() string {
+	return "", fmt.Errorf("%s was not found on the service PATH%s", name, func() string {
 		if len(unsafe) == 0 {
 			return ""
 		}
@@ -245,12 +256,37 @@ func serviceEnvironment(config installationConfig) []string {
 	return []string{"PATH=" + config.Path, "HOME=" + config.Home}
 }
 
+func configureServiceEnvironment(config installationConfig) error {
+	if config.Home == "" {
+		var err error
+		config.Home, err = serviceHome()
+		if err != nil {
+			return err
+		}
+	}
+	for _, name := range []string{
+		"DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_TLS_VERIFY",
+		"DOCKER_CERT_PATH", "CONTAINER_HOST", "CONTAINER_CONNECTION",
+	} {
+		if err := os.Unsetenv(name); err != nil {
+			return fmt.Errorf("clear %s: %w", name, err)
+		}
+	}
+	for _, entry := range serviceEnvironment(config) {
+		name, value, _ := strings.Cut(entry, "=")
+		if err := os.Setenv(name, value); err != nil {
+			return fmt.Errorf("configure %s: %w", name, err)
+		}
+	}
+	return nil
+}
+
 type engineCommandRunner func(context.Context, string, []string, []string) ([]byte, error)
 
 func checkContainerEngine(ctx context.Context, config installationConfig) error {
 	executable, err := findServiceExecutable(config.Engine, config.Path)
 	if err != nil {
-		return fmt.Errorf("container engine %q is unavailable to the root boot service: %w; install a root-owned Docker/Podman CLI in the service PATH. On macOS, ./install.sh includes safe Homebrew paths only when root-owned; the root service cannot rely on a user's per-session Docker Desktop context", config.Engine, err)
+		return fmt.Errorf("container engine %q is unavailable to the worker service: %w", config.Engine, err)
 	}
 	return checkContainerEngineWith(ctx, config, func(ctx context.Context, _ string, args, environment []string) ([]byte, error) {
 		command := exec.CommandContext(ctx, executable, args...)
@@ -276,7 +312,7 @@ func checkContainerEngineWith(ctx context.Context, config installationConfig, ru
 			if len(detail) > 1024 {
 				detail = detail[:1024]
 			}
-			return fmt.Errorf("%s is not usable by the root boot service (HOME=%s, PATH=%s): %w%s. Make the daemon and Compose provider available in this root service context, then rerun install; no containers are started or changed by this check",
+			return fmt.Errorf("%s is not usable by the worker service (HOME=%s, PATH=%s): %w%s. Make the daemon and Compose provider available to the service account, then rerun install; no containers are started or changed by this check",
 				check.name, config.Home, config.Path, err, func() string {
 					if detail == "" {
 						return ""
@@ -302,8 +338,21 @@ func currentInstallPaths() (installPaths, error) {
 		paths.service = filepath.Join("/etc/systemd/system", workerServiceName+".service")
 		paths.updateService = filepath.Join("/etc/systemd/system", workerUpdateServiceName+".service")
 	case "darwin":
-		paths.service = filepath.Join("/Library/LaunchDaemons", workerLaunchLabel+".plist")
-		paths.updateService = filepath.Join("/Library/LaunchDaemons", workerUpdateLaunchLabel+".plist")
+		if os.Geteuid() == 0 {
+			return installPaths{}, errors.New("macOS workers must run as the signed-in user, not root")
+		}
+		home, err := serviceHome()
+		if err != nil {
+			return installPaths{}, err
+		}
+		base := filepath.Join(home, ".aeris")
+		paths.root = filepath.Join(base, "worker")
+		paths.data = filepath.Join(base, "data")
+		paths.credentials = filepath.Join(base, "credentials")
+		paths.binLink = filepath.Join(base, "bin", "aeris")
+		paths.service = filepath.Join(home, "Library", "LaunchAgents", workerLaunchLabel+".plist")
+		paths.updateService = filepath.Join(home, "Library", "LaunchAgents", workerUpdateLaunchLabel+".plist")
+		paths.sudo = false
 	default:
 		return installPaths{}, fmt.Errorf("installable bundles support Linux and macOS; %s is unsupported", runtime.GOOS)
 	}
@@ -311,8 +360,32 @@ func currentInstallPaths() (installPaths, error) {
 }
 
 func requireRoot(action string) error {
+	if runtime.GOOS == "darwin" {
+		if os.Geteuid() == 0 {
+			return fmt.Errorf("%s must run as the signed-in macOS user, without sudo", action)
+		}
+		return nil
+	}
 	if os.Geteuid() != 0 {
 		return fmt.Errorf("%s requires a host-wide root installation; run it with sudo", action)
+	}
+	return nil
+}
+
+func validateServiceListenAddress(serviceOS, address string) error {
+	if serviceOS != "darwin" {
+		return nil
+	}
+	_, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	number, err := strconv.Atoi(port)
+	if err != nil {
+		return err
+	}
+	if number < 1024 {
+		return errors.New("macOS user services require a worker API port of 1024 or higher; build a new bundle with an unprivileged port")
 	}
 	return nil
 }
@@ -344,6 +417,10 @@ func runInstall(ctx context.Context, args []string, input io.Reader, stdout, std
 		fmt.Fprintf(stderr, "Error: invalid bundle: %v\n", err)
 		return 1
 	}
+	if err := validateServiceListenAddress(paths.serviceOS, config.Listen); err != nil {
+		fmt.Fprintf(stderr, "Error: %v\n", err)
+		return 1
+	}
 	if *engine != "" && *engine != "docker" && *engine != "podman" {
 		fmt.Fprintln(stderr, "Error: --engine must be docker or podman")
 		return 2
@@ -351,7 +428,7 @@ func runInstall(ctx context.Context, args []string, input io.Reader, stdout, std
 	config.Path = serviceSearchPath(os.Getenv("AERIS_INSTALL_PATH"))
 	config.Home, err = serviceHome()
 	if err != nil {
-		fmt.Fprintf(stderr, "Error configuring root service environment: %v\n", err)
+		fmt.Fprintf(stderr, "Error configuring service environment: %v\n", err)
 		return 1
 	}
 	if *engine == "" {
@@ -372,7 +449,11 @@ func runInstall(ctx context.Context, args []string, input io.Reader, stdout, std
 		fmt.Fprintf(stderr, "Error: %v\n", err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "This will install Aeris %s host-wide at %s and register a boot-starting system service.\n", config.Version, paths.root)
+	if paths.serviceOS == "darwin" {
+		fmt.Fprintf(stdout, "This will install Aeris %s for this user at %s and start it when you sign in.\n", config.Version, paths.root)
+	} else {
+		fmt.Fprintf(stdout, "This will install Aeris %s host-wide at %s and register a boot-starting system service.\n", config.Version, paths.root)
+	}
 	if config.ReuseData {
 		fmt.Fprintf(stdout, "The existing Aeris site data at %s will be reattached and preserved; it will not be overwritten.\n", paths.data)
 	} else {
@@ -403,6 +484,9 @@ func runInstall(ctx context.Context, args []string, input io.Reader, stdout, std
 		return 1
 	}
 	fmt.Fprintf(stdout, "Installed Aeris %s and confirmed its API listener is active at %s.\n", config.Version, config.Listen)
+	if paths.serviceOS == "darwin" {
+		fmt.Fprintf(stdout, "Worker command: %s (add its directory to PATH for the short `aeris` command).\n", paths.binLink)
+	}
 	return 0
 }
 
@@ -613,8 +697,20 @@ func installBundle(bundleDir string, paths installPaths, config installationConf
 			return fmt.Errorf("existing data changed before reattachment: %w", err)
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(paths.root), 0755); err != nil {
+	parentMode := os.FileMode(0755)
+	if paths.serviceOS == "darwin" {
+		parentMode = 0700
+	}
+	if err := os.MkdirAll(filepath.Dir(paths.root), parentMode); err != nil {
 		return fmt.Errorf("create installation parent: %w", err)
+	}
+	if paths.serviceOS == "darwin" {
+		if err := privateDirectory(filepath.Dir(paths.root)); err != nil {
+			return fmt.Errorf("macOS Aeris directory: %w", err)
+		}
+		if err := os.MkdirAll(filepath.Join(filepath.Dir(paths.root), "logs"), 0700); err != nil {
+			return fmt.Errorf("create service log directory: %w", err)
+		}
 	}
 	if err := os.Mkdir(paths.root, 0755); err != nil {
 		return fmt.Errorf("create installation directory: %w", err)
@@ -833,14 +929,14 @@ func loadInstallation() (installPaths, installationConfig, error) {
 		return installPaths{}, installationConfig{}, fmt.Errorf("decode installation config: %w", err)
 	}
 	if config.InstallDir != paths.root || config.DataDir != paths.data || config.CredentialsDir != paths.credentials {
-		return installPaths{}, installationConfig{}, errors.New("installation paths do not match the host-wide Aeris layout")
+		return installPaths{}, installationConfig{}, errors.New("installation paths do not match the Aeris layout")
 	}
 	config.Path = serviceSearchPath(config.Path)
 	if config.Path == "" {
-		return installPaths{}, installationConfig{}, errors.New("no root-owned directories are available on the worker service PATH")
+		return installPaths{}, installationConfig{}, errors.New("no directories are available on the worker service PATH")
 	}
-	if config.Home != "" && (!filepath.IsAbs(config.Home) || !rootOwnedPath(config.Home)) {
-		return installPaths{}, installationConfig{}, errors.New("worker service HOME must be an absolute root-owned directory")
+	if config.Home != "" && (!filepath.IsAbs(config.Home) || (paths.serviceOS != "darwin" && !rootOwnedPath(config.Home))) {
+		return installPaths{}, installationConfig{}, errors.New("worker service HOME is invalid or unsafe")
 	}
 	if err := validateListenAddress(config.Listen); err != nil {
 		return installPaths{}, installationConfig{}, fmt.Errorf("invalid installation config: %w", err)
@@ -864,8 +960,10 @@ func renderService(paths installPaths, config installationConfig) (string, error
 		writePlistItem(&buffer, executable)
 		writePlistItem(&buffer, "serve-installed")
 		buffer.WriteString("</array>\n<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>\n")
-		writePlistString(&buffer, "StandardOutPath", "/var/log/aeris-worker.log")
-		writePlistString(&buffer, "StandardErrorPath", "/var/log/aeris-worker.log")
+		log := filepath.Join(filepath.Dir(paths.root), "logs", "worker.log")
+		writePlistString(&buffer, "StandardOutPath", log)
+		writePlistString(&buffer, "StandardErrorPath", log)
+		writePlistEnvironment(&buffer, config)
 		buffer.WriteString("</dict></plist>\n")
 		return buffer.String(), nil
 	default:
@@ -886,8 +984,10 @@ func renderUpdateService(paths installPaths, config installationConfig) (string,
 		writePlistItem(&buffer, executable)
 		writePlistItem(&buffer, "update-executor")
 		buffer.WriteString("</array>\n<key>RunAtLoad</key><true/><key>KeepAlive</key><false/>\n")
-		writePlistString(&buffer, "StandardOutPath", "/var/log/aeris-worker-update.log")
-		writePlistString(&buffer, "StandardErrorPath", "/var/log/aeris-worker-update.log")
+		log := filepath.Join(filepath.Dir(paths.root), "logs", "worker-update.log")
+		writePlistString(&buffer, "StandardOutPath", log)
+		writePlistString(&buffer, "StandardErrorPath", log)
+		writePlistEnvironment(&buffer, config)
 		buffer.WriteString("</dict></plist>\n")
 		return buffer.String(), nil
 	default:
@@ -905,6 +1005,13 @@ func systemdQuote(value string) string {
 func writePlistString(buffer *bytes.Buffer, key, value string) {
 	buffer.WriteString("<key>" + key + "</key>")
 	writePlistItem(buffer, value)
+}
+
+func writePlistEnvironment(buffer *bytes.Buffer, config installationConfig) {
+	buffer.WriteString("<key>EnvironmentVariables</key><dict>")
+	writePlistString(buffer, "HOME", config.Home)
+	writePlistString(buffer, "PATH", config.Path)
+	buffer.WriteString("</dict>\n")
 }
 
 func writePlistItem(buffer *bytes.Buffer, value string) {
@@ -1005,31 +1112,15 @@ func serveInstalled(ctx context.Context, args []string, stdout, stderr io.Writer
 		"AERIS_TLS_KEY":          filepath.Join(config.CredentialsDir, "worker.key"),
 		"AERIS_TLS_CLIENT_CA":    filepath.Join(config.CredentialsDir, "ca.crt"),
 	}
-	if config.Home == "" {
-		config.Home, err = serviceHome()
-		if err != nil {
-			fmt.Fprintf(stderr, "Error configuring root service home: %v\n", err)
-			return 1
-		}
-	}
-	values["HOME"] = config.Home
 	for name, value := range values {
 		if err := os.Setenv(name, value); err != nil {
 			fmt.Fprintf(stderr, "Error configuring %s: %v\n", name, err)
 			return 1
 		}
 	}
-	if config.Path != "" {
-		if err := os.Setenv("PATH", config.Path); err != nil {
-			fmt.Fprintf(stderr, "Error configuring PATH: %v\n", err)
-			return 1
-		}
-	}
-	for _, name := range []string{
-		"DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_TLS_VERIFY",
-		"DOCKER_CERT_PATH", "CONTAINER_HOST", "CONTAINER_CONNECTION",
-	} {
-		_ = os.Unsetenv(name)
+	if err := configureServiceEnvironment(config); err != nil {
+		fmt.Fprintf(stderr, "Error configuring service environment: %v\n", err)
+		return 1
 	}
 	_ = os.Unsetenv("AERIS_API_TOKEN")
 	return runServer(ctx, []string{"--listen", config.Listen}, stdout, stderr)
@@ -1152,6 +1243,12 @@ func serviceStop(ctx context.Context, paths installPaths, run serviceExecutor) e
 }
 
 func launchDomain() (string, error) {
+	if runtime.GOOS == "darwin" {
+		if os.Geteuid() == 0 {
+			return "", errors.New("macOS worker services must run as the signed-in user")
+		}
+		return "gui/" + strconv.Itoa(os.Getuid()), nil
+	}
 	return "system", nil
 }
 
@@ -1472,7 +1569,7 @@ func buildTaggedRelease(ctx context.Context, root, tag string, config installati
 	source := filepath.Join(work, "source")
 	gitPath, err := findServiceExecutable("git", config.Path)
 	if err != nil {
-		return nil, errors.New("git is required in the root service PATH to fetch a tagged source release")
+		return nil, errors.New("git is required in the worker service PATH to fetch a tagged source release")
 	}
 	gitEnvironment := remoteUpdateEnvironment(config)
 	clone := exec.CommandContext(ctx, gitPath, "clone", "--depth", "1", "--single-branch", "--branch", tag, sourceRepository, source)
@@ -1500,7 +1597,7 @@ func buildTaggedRelease(ctx context.Context, root, tag string, config installati
 	binaryPath := filepath.Join(work, "aeris")
 	goPath, err := findServiceExecutable("go", config.Path)
 	if err != nil {
-		return nil, errors.New("Go 1.22 or later is required in the root service PATH to build a tagged source release")
+		return nil, errors.New("Go 1.22 or later is required in the worker service PATH to build a tagged source release")
 	}
 	cache := filepath.Join(root, ".update-cache")
 	if err := os.MkdirAll(cache, 0700); err != nil {
@@ -1743,6 +1840,10 @@ func runDecommission(ctx context.Context, args []string, input io.Reader, stdout
 		fmt.Fprintf(stderr, "Error: %v\n", err)
 		return 1
 	}
+	if err := configureServiceEnvironment(config); err != nil {
+		fmt.Fprintf(stderr, "Error configuring container engine: %v\n", err)
+		return 1
+	}
 	updateLock, err := reserveNoActiveUpdate(paths.root)
 	if err != nil {
 		fmt.Fprintf(stderr, "Error: decommission refused: %v\n", err)
@@ -1816,6 +1917,10 @@ func runUninstall(ctx context.Context, args []string, input io.Reader, stdout, s
 	paths, config, err := loadInstallation()
 	if err != nil {
 		fmt.Fprintf(stderr, "Error: %v\n", err)
+		return 1
+	}
+	if err := configureServiceEnvironment(config); err != nil {
+		fmt.Fprintf(stderr, "Error configuring container engine: %v\n", err)
 		return 1
 	}
 	updateLock, err := reserveNoActiveUpdate(paths.root)

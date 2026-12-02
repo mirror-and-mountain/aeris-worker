@@ -52,7 +52,9 @@ func TestPortalBundleInstallAndMutualTLSWorker(t *testing.T) {
 	if err != nil || string(versionOutput) != "aeris v1.2.3\n" {
 		t.Fatalf("built bundle version = %q, %v", versionOutput, err)
 	}
-	writeTestFile(t, filepath.Join(bundleRoot, "install.sh"), "#!/bin/sh\nset -eu\nexec ./aeris install --bundle .\n", 0755)
+	if err := copyRegularFile(filepath.Join(repository, "deploy", "bundle", "install.sh"), filepath.Join(bundleRoot, "install.sh"), 0755); err != nil {
+		t.Fatal(err)
+	}
 
 	portListener, err := net.Listen("tcp", "0.0.0.0:0")
 	if err != nil {
@@ -85,6 +87,9 @@ func TestPortalBundleInstallAndMutualTLSWorker(t *testing.T) {
 	installConfig, err := validateBundle(bundleRoot)
 	if err != nil {
 		t.Fatalf("validate exact portal bundle: %v", err)
+	}
+	if runtime.GOOS == "darwin" && os.Getenv("AERIS_TEST_MACOS_AGENT") == "1" {
+		testMacOSUserAgent(t, bundleRoot, binaryPath, port, token, caPEM, portalPEM, portalKeyPEM)
 	}
 
 	paths := installPaths{
@@ -300,6 +305,99 @@ func createSyntheticLeaf(t *testing.T, ca *x509.Certificate, caKey *rsa.PrivateK
 		t.Fatal(err)
 	}
 	return key, der
+}
+
+func testMacOSUserAgent(t *testing.T, bundle, binary string, port int, token string, caPEM, portalPEM, portalKeyPEM []byte) {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Fatal("macOS launch agent test must run as the signed-in user")
+	}
+	domain := fmt.Sprintf("gui/%d", os.Getuid())
+	for _, label := range []string{workerLaunchLabel, workerUpdateLaunchLabel} {
+		err := exec.Command("launchctl", "print", domain+"/"+label).Run()
+		var exitErr *exec.ExitError
+		if err == nil || !errors.As(err, &exitErr) || exitErr.ExitCode() != 113 {
+			t.Fatalf("cannot safely test while launch agent %s exists or cannot be inspected: %v", label, err)
+		}
+	}
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(os.Getenv("HOME"), ".docker"), filepath.Join(home, ".docker")); err != nil {
+		t.Fatal(err)
+	}
+	environment := setEnvironment(os.Environ(), "HOME", home)
+	environment = setEnvironment(environment, "AERIS_INSTALL_PATH", os.Getenv("PATH"))
+	defer func() {
+		for _, label := range []string{workerLaunchLabel, workerUpdateLaunchLabel} {
+			if err := exec.Command("launchctl", "print", domain+"/"+label).Run(); err == nil {
+				if output, err := exec.Command("launchctl", "bootout", domain+"/"+label).CombinedOutput(); err != nil {
+					t.Errorf("stop isolated launch agent %s: %v: %s", label, err, output)
+				}
+			}
+		}
+	}()
+	run := func(input string, args ...string) error {
+		command := exec.Command(binary, args...)
+		command.Env = environment
+		command.Stdin = strings.NewReader(input)
+		output, err := command.CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("%s: %w: %s", strings.Join(args, " "), err, output)
+		}
+		return nil
+	}
+	installer := exec.Command(filepath.Join(bundle, "install.sh"))
+	installer.Dir, installer.Env, installer.Stdin = bundle, environment, strings.NewReader("install\n")
+	if output, err := installer.CombinedOutput(); err != nil {
+		t.Fatalf("run bundle installer: %v: %s", err, output)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(caPEM) {
+		t.Fatal("invalid test CA")
+	}
+	clientCert, err := tls.X509KeyPair(portalPEM, portalKeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := newBundleTestClient(roots, clientCert)
+	defer client.CloseIdleConnections()
+	request, err := http.NewRequest(http.MethodGet, fmt.Sprintf("https://127.0.0.1:%d/v1/worker", port), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer "+token)
+	response, err := client.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("installed launch agent returned HTTP %d", response.StatusCode)
+	}
+	if image := os.Getenv("AERIS_TEST_MOUNT_IMAGE"); image != "" {
+		files := filepath.Join(home, ".aeris", "data", "mount-check", "files")
+		if err := os.MkdirAll(files, 0700); err != nil {
+			t.Fatal(err)
+		}
+		command := exec.Command("docker", "run", "--rm", "--pull=never", "--user", "33:33",
+			"--mount", "type=bind,src="+files+",dst=/probe", "--entrypoint", "/bin/sh", image,
+			"-c", "printf test > /probe/check && test \"$(cat /probe/check)\" = test")
+		if output, err := command.CombinedOutput(); err != nil {
+			t.Fatalf("Docker Desktop cannot mount private user site data: %v: %s", err, output)
+		}
+		if err := os.RemoveAll(filepath.Dir(files)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	workerRoot := filepath.Join(home, ".aeris", "worker")
+	if err := run("uninstall "+workerRoot+"\n", "uninstall"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".aeris", "data")); err != nil {
+		t.Fatalf("uninstall did not preserve site data: %v", err)
+	}
 }
 
 func newBundleTestClient(roots *x509.CertPool, certificate tls.Certificate) *http.Client {

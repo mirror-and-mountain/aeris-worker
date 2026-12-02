@@ -14,6 +14,8 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -31,6 +33,50 @@ func TestValidateListenAddress(t *testing.T) {
 		if err := validateListenAddress(address); err == nil {
 			t.Errorf("validateListenAddress(%q) unexpectedly succeeded", address)
 		}
+	}
+}
+
+func TestMacOSServiceRequiresUnprivilegedPort(t *testing.T) {
+	if err := validateServiceListenAddress("darwin", "0.0.0.0:443"); err == nil {
+		t.Fatal("accepted a privileged macOS user-service port")
+	}
+	for _, platform := range []string{"darwin", "linux"} {
+		if err := validateServiceListenAddress(platform, "0.0.0.0:18081"); err != nil {
+			t.Fatalf("%s rejected an unprivileged port: %v", platform, err)
+		}
+	}
+	if err := validateServiceListenAddress("linux", "0.0.0.0:443"); err != nil {
+		t.Fatalf("Linux root service rejected port 443: %v", err)
+	}
+}
+
+func TestMacOSUserInstallationPaths(t *testing.T) {
+	if runtime.GOOS != "darwin" || os.Geteuid() == 0 {
+		t.Skip("requires a non-root macOS user")
+	}
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	paths, err := currentInstallPaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, got := range map[string]string{
+		"worker": paths.root, "data": paths.data, "credentials": paths.credentials,
+		"command": paths.binLink, "service": paths.service, "update service": paths.updateService,
+	} {
+		if !strings.HasPrefix(got, home+string(os.PathSeparator)) {
+			t.Errorf("%s path %q is outside the user home", name, got)
+		}
+	}
+	if paths.sudo {
+		t.Fatal("macOS service commands must not use sudo")
+	}
+	domain, err := launchDomain()
+	if err != nil || domain != "gui/"+strconv.Itoa(os.Getuid()) {
+		t.Fatalf("launch domain = %q, %v", domain, err)
 	}
 }
 
@@ -140,7 +186,7 @@ func TestRenderServiceEscapesPlatformPaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(plist, "Worker &#34;one&#34;") || !strings.Contains(plist, "/var/log/aeris-worker.log") {
+	if !strings.Contains(plist, "Worker &#34;one&#34;") || !strings.Contains(plist, "/Users/example/logs/worker.log") {
 		t.Fatalf("launchd plist did not XML-escape paths: %s", plist)
 	}
 }
@@ -536,14 +582,19 @@ func TestContainerEngineCheckReportsUnavailableRootDaemon(t *testing.T) {
 		}
 		return []byte("daemon socket unavailable"), errors.New("exit status 1")
 	})
-	if err == nil || !strings.Contains(err.Error(), "root boot service") || !strings.Contains(err.Error(), "daemon socket unavailable") {
+	if err == nil || !strings.Contains(err.Error(), "worker service") || !strings.Contains(err.Error(), "daemon socket unavailable") {
 		t.Fatalf("daemon error = %v; want actionable service-context failure", err)
 	}
 }
 
 func TestServicePATHExcludesUserWritableCallerDirectories(t *testing.T) {
 	untrusted := localTestDir(t)
-	path := serviceSearchPath(untrusted + string(os.PathListSeparator) + "/usr/bin")
+	extra := untrusted + string(os.PathListSeparator) + "/usr/bin"
+	macPath := serviceSearchPathForOS(extra, "darwin")
+	if !strings.Contains(macPath, untrusted) {
+		t.Fatalf("macOS user service PATH does not include the user's directory: %s", macPath)
+	}
+	path := serviceSearchPathForOS(extra, "linux")
 	for _, directory := range filepath.SplitList(path) {
 		if directory == untrusted || !rootOwnedPath(directory) {
 			t.Fatalf("unsafe directory included in root service PATH: %s (%s)", directory, path)

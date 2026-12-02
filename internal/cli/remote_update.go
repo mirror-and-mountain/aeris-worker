@@ -297,11 +297,11 @@ func safeUpdateError(message string) string {
 func updatePrerequisites(config installationConfig) error {
 	gitPath, err := findServiceExecutable("git", config.Path)
 	if err != nil {
-		return errors.New("remote updates are unavailable: install a root-owned Git executable in the root service PATH")
+		return errors.New("remote updates are unavailable: install Git in the worker service PATH")
 	}
 	goPath, err := findServiceExecutable("go", config.Path)
 	if err != nil {
-		return errors.New("remote updates are unavailable: install Go 1.22 or later in the root service PATH")
+		return errors.New("remote updates are unavailable: install Go 1.22 or later in the worker service PATH")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -309,13 +309,13 @@ func updatePrerequisites(config installationConfig) error {
 	git.Env = remoteUpdateEnvironment(config)
 	gitOutput, err := git.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("remote updates are unavailable: run `git --version` as the root service account: %s", strings.TrimSpace(string(gitOutput)))
+		return fmt.Errorf("remote updates are unavailable: run `git --version` as the worker service account: %s", strings.TrimSpace(string(gitOutput)))
 	}
 	command := exec.CommandContext(ctx, goPath, "version")
 	command.Env = serviceEnvironment(config)
 	output, err := command.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("remote updates are unavailable: run `go version` as the root service account (%s): %s", goPath, strings.TrimSpace(string(output)))
+		return fmt.Errorf("remote updates are unavailable: run `go version` as the worker service account (%s): %s", goPath, strings.TrimSpace(string(output)))
 	}
 	match := goVersionPattern.FindStringSubmatch(strings.TrimSpace(string(output)))
 	return validateGoVersion(match)
@@ -323,12 +323,12 @@ func updatePrerequisites(config installationConfig) error {
 
 func validateGoVersion(match []string) error {
 	if len(match) < 3 {
-		return errors.New("remote updates are unavailable: could not determine the root service Go version")
+		return errors.New("remote updates are unavailable: could not determine the worker service Go version")
 	}
 	major, _ := strconv.Atoi(match[1])
 	minor, _ := strconv.Atoi(match[2])
 	if major < 1 || (major == 1 && minor < 22) {
-		return fmt.Errorf("remote updates are unavailable: Go 1.22 or later is required; root service has Go %s", match[1]+"."+match[2])
+		return fmt.Errorf("remote updates are unavailable: Go 1.22 or later is required; worker service has Go %s", match[1]+"."+match[2])
 	}
 	return nil
 }
@@ -421,7 +421,7 @@ func runUpdateExecutor(ctx context.Context, args []string, stdout, stderr io.Wri
 	if config.Home == "" {
 		config.Home, err = serviceHome()
 		if err != nil {
-			fmt.Fprintf(stderr, "Error: configuring root service home: %v\n", err)
+			fmt.Fprintf(stderr, "Error: configuring service home: %v\n", err)
 			return 1
 		}
 	}
