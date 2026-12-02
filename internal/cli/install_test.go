@@ -13,6 +13,7 @@ import (
 	"errors"
 	"math/big"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -498,6 +499,43 @@ func TestServiceStartCallsOnlyUserSystemd(t *testing.T) {
 	for i := range want {
 		if strings.Join(calls[i], " ") != strings.Join(want[i], " ") {
 			t.Errorf("call %d = %#v, want %#v", i, calls[i], want[i])
+		}
+	}
+}
+
+func TestLaunchctlPrintKeepsRoutineStatusQuiet(t *testing.T) {
+	dir := localTestDir(t)
+	writeTestFile(t, filepath.Join(dir, "launchctl"), `#!/bin/sh
+case "$2" in
+  loaded) echo "verbose service status"; exit 0 ;;
+  missing) echo "service not found" >&2; exit 113 ;;
+  *) echo "unexpected launchd error" >&2; exit 42 ;;
+esac
+`, 0755)
+	t.Setenv("PATH", dir)
+	for _, test := range []struct {
+		target string
+		code   int
+	}{
+		{"loaded", 0}, {"missing", 113}, {"broken", 42},
+	} {
+		var stdout, stderr bytes.Buffer
+		err := runServiceProcess(context.Background(), "launchctl", []string{"print", test.target}, &stdout, &stderr)
+		if stdout.Len() != 0 || stderr.Len() != 0 {
+			t.Errorf("%s printed status: stdout=%q stderr=%q", test.target, stdout.String(), stderr.String())
+		}
+		if test.code == 0 {
+			if err != nil {
+				t.Fatalf("loaded service: %v", err)
+			}
+			continue
+		}
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != test.code {
+			t.Fatalf("%s error = %v, want exit %d", test.target, err, test.code)
+		}
+		if test.code == 42 && !strings.Contains(err.Error(), "unexpected launchd error") {
+			t.Fatalf("unexpected failure omitted diagnostics: %v", err)
 		}
 	}
 }

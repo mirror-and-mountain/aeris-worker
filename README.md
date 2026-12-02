@@ -101,6 +101,14 @@ service cannot restart between the check and removal.
 
 Use `sudo` with lifecycle commands on Linux; do not use it on macOS.
 
+Run `aeris status` (or `~/.aeris/bin/aeris status` on macOS) to check the
+installed service without changing it. It exits with status 0 when the service
+manager reports the worker running, and 1 when it is stopped or cannot be
+checked. This does not verify the API listener or portal connectivity. `aeris
+run` starts the installed background service; `aeris serve` instead runs the
+API in the foreground using environment variables and does not start the
+installed service.
+
 To update, stop the worker and run `aeris update --tag v1.2.3`; confirm
 the exact tag. Stable and prerelease tags such as `v1.2.3-rc.1` are accepted;
 branches and moving refs are not. Update requires Git, Go 1.22+, and outbound

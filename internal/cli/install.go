@@ -1127,8 +1127,23 @@ func serveInstalled(ctx context.Context, args []string, stdout, stderr io.Writer
 }
 
 func execService(ctx context.Context, name string, args ...string) error {
+	return runServiceProcess(ctx, name, args, os.Stdout, os.Stderr)
+}
+
+func runServiceProcess(ctx context.Context, name string, args []string, stdout, stderr io.Writer) error {
 	command := exec.CommandContext(ctx, name, args...)
-	command.Stdout, command.Stderr = os.Stdout, os.Stderr
+	if name == "launchctl" && len(args) > 0 && args[0] == "print" {
+		output, err := command.CombinedOutput()
+		if err != nil {
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) && exitErr.ExitCode() == 113 {
+				return err
+			}
+			return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(output)))
+		}
+		return nil
+	}
+	command.Stdout, command.Stderr = stdout, stderr
 	return command.Run()
 }
 

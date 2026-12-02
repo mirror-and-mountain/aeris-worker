@@ -34,6 +34,8 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return runInstall(ctx, args[1:], os.Stdin, stdout, stderr)
 	case "run":
 		return runInstalledService(args[1:], stdout, stderr)
+	case "status":
+		return runStatus(ctx, args[1:], stdout, stderr)
 	case "serve-installed":
 		return serveInstalled(ctx, args[1:], stdout, stderr)
 	case "update-executor":
@@ -60,13 +62,13 @@ func printUsage(w io.Writer) {
 
 Commands:
   install   Install this bundle as a managed worker service
-  run       Start the installed worker service
+  run       Start the installed worker service in the background
+  status    Check whether the installed worker service is running
   stop      Stop the installed worker service
-  update    Build and install a tagged source release
+  update    Update the installed worker to a tagged release
   decommission  Stop only managed site containers; keep site data
   uninstall Remove the worker installation; keep site data
-  serve     Start the private manager API
-  update-executor  Run a durable service-managed update operation
+  serve     Run the API in the foreground using environment configuration
   site      Create and manage development sites
   help      Show this help
   version   Show version information`)

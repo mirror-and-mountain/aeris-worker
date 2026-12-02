@@ -19,6 +19,14 @@ func TestRunHelp(t *testing.T) {
 	if !strings.Contains(stdout.String(), "Usage: aeris <command>") {
 		t.Fatalf("Run() help output = %q, want usage", stdout.String())
 	}
+	for _, text := range []string{"status", "update", "foreground", "background"} {
+		if !strings.Contains(stdout.String(), text) {
+			t.Errorf("help output missing %q", text)
+		}
+	}
+	if strings.Contains(stdout.String(), "update-executor") {
+		t.Fatal("internal update executor should not be listed in user help")
+	}
 	if stderr.Len() != 0 {
 		t.Fatalf("Run() wrote unexpected stderr: %q", stderr.String())
 	}
