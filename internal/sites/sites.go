@@ -94,6 +94,15 @@ func (commandRunner) Run(ctx context.Context, engine string, args, env []string,
 	return cmd.Run()
 }
 
+func (commandRunner) RunInput(ctx context.Context, engine string, args, env []string, input io.Reader, output io.Writer) error {
+	cmd := exec.CommandContext(ctx, engine, args...)
+	cmd.Env = env
+	cmd.Stdin = input
+	cmd.Stdout = output
+	cmd.Stderr = output
+	return cmd.Run()
+}
+
 func (commandRunner) RunSplit(ctx context.Context, engine string, args, env []string, stdout, stderr io.Writer) error {
 	cmd := exec.CommandContext(ctx, engine, args...)
 	cmd.Env = env
@@ -125,6 +134,33 @@ func NewManager(ctx context.Context, root, templates, engine string) (*Manager, 
 }
 
 func newManager(ctx context.Context, root, templates, engine string, runner Runner) (*Manager, error) {
+	return newManagerWithWorkerLock(ctx, root, templates, engine, runner, nil)
+}
+
+// NewManagerWithWorkerDataLock transfers an acquired maintenance lock to the
+// manager so it remains held throughout managed site operations.
+func NewManagerWithWorkerDataLock(ctx context.Context, root, templates, engine string, lock *WorkerDataLock) (*Manager, error) {
+	if lock == nil || lock.file == nil {
+		return nil, errors.New("a live worker data lock is required")
+	}
+	absoluteRoot, err := filepath.Abs(root)
+	if err != nil {
+		return nil, fmt.Errorf("resolve data directory: %w", err)
+	}
+	if lock.root != absoluteRoot {
+		return nil, errors.New("worker data lock belongs to a different directory")
+	}
+	file := lock.file
+	lock.file = nil
+	manager, err := newManagerWithWorkerLock(ctx, root, templates, engine, commandRunner{}, file)
+	if err != nil {
+		_ = file.Close()
+		return nil, err
+	}
+	return manager, nil
+}
+
+func newManagerWithWorkerLock(ctx context.Context, root, templates, engine string, runner Runner, heldLock *os.File) (*Manager, error) {
 	if root == "" || templates == "" || (engine != "podman" && engine != "docker") {
 		return nil, errors.New("set AERIS_DATA_DIR, AERIS_COMPOSE_DIR and a supported AERIS_CONTAINER_ENGINE (podman or docker)")
 	}
@@ -159,13 +195,16 @@ func newManager(ctx context.Context, root, templates, engine string, runner Runn
 	if !info.IsDir() || info.Mode().Perm()&0077 != 0 {
 		return nil, errors.New("data directory must be private (no group or other permissions)")
 	}
-	lock, err := os.OpenFile(filepath.Join(root, ".worker.lock"), os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return nil, fmt.Errorf("open worker lock: %w", err)
-	}
-	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		lock.Close()
-		return nil, fmt.Errorf("data directory is already in use: %w", err)
+	lock := heldLock
+	if lock == nil {
+		lock, err = os.OpenFile(filepath.Join(root, ".worker.lock"), os.O_CREATE|os.O_RDWR, 0600)
+		if err != nil {
+			return nil, fmt.Errorf("open worker lock: %w", err)
+		}
+		if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			lock.Close()
+			return nil, fmt.Errorf("data directory is already in use: %w", err)
+		}
 	}
 	uid, err := siteID("AERIS_SITE_UID")
 	if err != nil {
@@ -500,6 +539,25 @@ func (m *Manager) List() ([]Site, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.listLocked()
+}
+
+func (m *Manager) UpdateBusy() (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.syncRuns) != 0 {
+		return true, nil
+	}
+	sites, err := m.listLocked()
+	if err != nil {
+		return false, err
+	}
+	for _, site := range sites {
+		switch site.Status {
+		case "provisioning", "operating", "purging":
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (m *Manager) listLocked() ([]Site, error) {

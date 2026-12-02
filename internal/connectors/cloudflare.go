@@ -1,6 +1,7 @@
 package connectors
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -25,6 +26,7 @@ var (
 type Status struct {
 	Available bool   `json:"available"`
 	Running   bool   `json:"running"`
+	Enabled   bool   `json:"enabled"`
 	TunnelID  string `json:"tunnel_id,omitempty"`
 	Error     string `json:"error,omitempty"`
 }
@@ -79,7 +81,7 @@ func (m *Manager) Status() Status {
 		default:
 		}
 	}
-	return Status{Available: err == nil, Running: running, TunnelID: m.config.TunnelID, Error: m.err}
+	return Status{Available: err == nil, Running: running, Enabled: m.config.Enabled, TunnelID: m.config.TunnelID, Error: m.err}
 }
 
 func (m *Manager) Configure(id, token string) (Status, error) {
@@ -94,6 +96,21 @@ func (m *Manager) Configure(id, token string) (Status, error) {
 	if _, err := exec.LookPath("cloudflared"); err != nil {
 		m.mu.Unlock()
 		return Status{}, errors.New("install cloudflared on the native worker before deploying a connector")
+	}
+	if m.config.Enabled && m.config.TunnelID == id && m.cmd != nil {
+		select {
+		case <-m.done:
+		default:
+			savedToken, err := os.ReadFile(m.path("token"))
+			if err != nil {
+				m.mu.Unlock()
+				return Status{}, fmt.Errorf("read managed connector credential: %w", err)
+			}
+			if bytes.Equal(savedToken, []byte(token)) {
+				m.mu.Unlock()
+				return m.Status(), nil
+			}
+		}
 	}
 	if err := m.stopLocked(); err != nil {
 		m.mu.Unlock()
@@ -138,6 +155,25 @@ func (m *Manager) Stop(id string) (Status, error) {
 	if err != nil {
 		return Status{}, err
 	}
+	return m.Status(), nil
+}
+
+// Forget removes a disabled connector configuration after its tunnel has been deleted.
+func (m *Manager) Forget(id string) (Status, error) {
+	m.mu.Lock()
+	if !tunnelID.MatchString(id) || m.config.Enabled || (m.config.TunnelID != "" && m.config.TunnelID != id) || m.cmd != nil {
+		m.mu.Unlock()
+		return Status{}, ErrConflict
+	}
+	for _, path := range []string{m.path("connector.json"), m.path("token")} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			m.mu.Unlock()
+			return Status{}, fmt.Errorf("remove disabled connector configuration: %w", err)
+		}
+	}
+	m.config = configuration{}
+	m.err = ""
+	m.mu.Unlock()
 	return m.Status(), nil
 }
 

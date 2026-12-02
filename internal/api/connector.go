@@ -17,12 +17,22 @@ type ConnectorService interface {
 	Status() connectors.Status
 	Configure(string, string) (connectors.Status, error)
 	Stop(string) (connectors.Status, error)
+	Forget(string) (connectors.Status, error)
 }
 
 // WithConnector keeps optional native connector control behind the same private API authentication.
-func WithConnector(token string, service ConnectorService, fallback http.Handler) http.Handler {
+func WithConnector(token string, service ConnectorService, fallback http.Handler, mutationGates ...*MutationGate) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/", fallback)
+	var gate *MutationGate
+	if len(mutationGates) > 0 {
+		gate = mutationGates[0]
+	} else if gateAware, ok := fallback.(interface{ MutationGate() *MutationGate }); ok {
+		gate = gateAware.MutationGate()
+	}
+	if gate == nil {
+		gate = NewMutationGate(nil)
+	}
 	mux.HandleFunc("/v1/cloudflare/connector", func(w http.ResponseWriter, r *http.Request) {
 		provided, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		expectedHash, providedHash := sha256.Sum256([]byte(token)), sha256.Sum256([]byte(provided))
@@ -35,11 +45,16 @@ func WithConnector(token string, service ConnectorService, fallback http.Handler
 			writeJSON(w, http.StatusOK, service.Status())
 			return
 		}
-		if r.Method != http.MethodPut && r.Method != http.MethodDelete {
-			w.Header().Set("Allow", "GET, PUT, DELETE")
+		if r.Method != http.MethodPut && r.Method != http.MethodDelete && r.Method != http.MethodPost {
+			w.Header().Set("Allow", "GET, PUT, POST, DELETE")
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		if !gate.Enter() {
+			http.Error(w, "Worker update in progress", http.StatusConflict)
+			return
+		}
+		defer gate.Leave()
 		var request struct {
 			TunnelID string `json:"tunnel_id"`
 			Token    string `json:"token,omitempty"`
@@ -50,7 +65,7 @@ func WithConnector(token string, service ConnectorService, fallback http.Handler
 			http.Error(w, "Invalid connector request", http.StatusBadRequest)
 			return
 		}
-		if err := decoder.Decode(&struct{}{}); err != io.EOF || (r.Method == http.MethodDelete && request.Token != "") {
+		if err := decoder.Decode(&struct{}{}); err != io.EOF || (r.Method != http.MethodPut && request.Token != "") {
 			http.Error(w, "Invalid connector request", http.StatusBadRequest)
 			return
 		}
@@ -58,8 +73,10 @@ func WithConnector(token string, service ConnectorService, fallback http.Handler
 		var err error
 		if r.Method == http.MethodPut {
 			status, err = service.Configure(request.TunnelID, request.Token)
-		} else {
+		} else if r.Method == http.MethodDelete {
 			status, err = service.Stop(request.TunnelID)
+		} else {
+			status, err = service.Forget(request.TunnelID)
 		}
 		switch {
 		case errors.Is(err, connectors.ErrInvalid):

@@ -1,8 +1,10 @@
 package sites
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -90,6 +92,26 @@ func TestDockerAddressSmoke(t *testing.T) {
 	}
 	if err := wp("core", "install", "--url=https://old.example.test", "--title=Smoke", "--admin_user=smoke", "--admin_password=disposable-admin-password", "--admin_email=smoke@example.test", "--skip-email", "--quiet"); err != nil {
 		t.Fatalf("install disposable WordPress: %v", err)
+	}
+	admin := WordPressAdministratorRequest{Username: "new-admin", Email: "new-admin@example.test", Password: `disposable-$"password\123`}
+	if err := m.CreateWordPressAdministrator(rec.Slug, admin); err != nil {
+		t.Fatalf("create WordPress administrator: %v", err)
+	}
+	if err := m.CreateWordPressAdministrator(rec.Slug, admin); !errors.Is(err, ErrWordPressUserExists) {
+		t.Fatalf("duplicate administrator was not rejected: %v", err)
+	}
+	duplicateEmail := admin
+	duplicateEmail.Username = "another-user"
+	if err := m.CreateWordPressAdministrator(rec.Slug, duplicateEmail); !errors.Is(err, ErrWordPressUserExists) {
+		t.Fatalf("duplicate email was not rejected: %v", err)
+	}
+	check := `$d=json_decode(stream_get_contents(STDIN),true); $u=get_user_by("login",$d["username"]); echo wp_json_encode(["ok"=>$u && $u->user_email===$d["email"] && in_array("administrator",$u->roles,true) && wp_check_password($d["password"],$u->user_pass,$u->ID)]);`
+	input, _ := json.Marshal(admin)
+	outAdmin := &boundedOutput{limit: 4096}
+	args := append(append([]string{}, base...), "exec", "-T", "wordpress", "wp", "--path=/var/www/html/public", "eval", check, "--skip-plugins", "--skip-themes", "--no-color")
+	if err := m.runner.(inputRunner).RunInput(m.ctx, m.engine, args, m.environment(rec, Request{}), bytes.NewReader(input), outAdmin); err != nil ||
+		strings.TrimSpace(outAdmin.buffer.String()) != `{"ok":true}` {
+		t.Fatalf("WordPress administrator identity, role or password was not verified: %v", err)
 	}
 	if err := wp("option", "add", "aeris_smoke", `{"url":"https://old.example.test/path"}`, "--format=json"); err != nil {
 		t.Fatal(err)

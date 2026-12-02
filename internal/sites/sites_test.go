@@ -63,6 +63,39 @@ func validRequest(t *testing.T) Request {
 	return Request{Slug: "example-site", Title: "Example", Port: port, AdminUser: "admin", AdminEmail: "admin@example.test", AdminPassword: "temporary-secret"}
 }
 
+func TestUpdateBusyReportsMutationsAndSynchronization(t *testing.T) {
+	m := newTestManager(t, &fakeRunner{})
+	if busy, err := m.UpdateBusy(); err != nil || busy {
+		t.Fatalf("empty manager busy = %t, %v", busy, err)
+	}
+	if err := os.MkdirAll(filepath.Join(m.root, "example-site"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	err := m.writeRecord(record{
+		Site:    Site{Slug: "example-site", Status: "provisioning"},
+		Project: "aeris-example-site-012345abcdef",
+	})
+	m.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if busy, err := m.UpdateBusy(); err != nil || !busy {
+		t.Fatalf("provisioning manager busy = %t, %v", busy, err)
+	}
+	m.mu.Lock()
+	delete(m.syncRuns, "example-site")
+	if err := os.RemoveAll(filepath.Join(m.root, "example-site")); err != nil {
+		m.mu.Unlock()
+		t.Fatal(err)
+	}
+	m.syncRuns["example-site"] = &portalSyncRun{}
+	m.mu.Unlock()
+	if busy, err := m.UpdateBusy(); err != nil || !busy {
+		t.Fatalf("sync manager busy = %t, %v", busy, err)
+	}
+}
+
 func TestCreateProvisionAndProtectCredentials(t *testing.T) {
 	runner := &fakeRunner{}
 	m := newTestManager(t, runner)

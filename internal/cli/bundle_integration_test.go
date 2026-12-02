@@ -1,0 +1,330 @@
+package cli
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestPortalBundleInstallAndMutualTLSWorker(t *testing.T) {
+	root := localTestDir(t)
+	repository, err := filepath.Abs(filepath.Join(".", "..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundleRoot := filepath.Join(root, "bundle")
+	if err := os.MkdirAll(filepath.Join(bundleRoot, "credentials"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(bundleRoot, "deploy"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	binaryPath := filepath.Join(bundleRoot, "aeris")
+	build := exec.Command("go", "build", "-trimpath", "-ldflags", "-X github.com/mirror-and-mountain/aeris-worker/internal/cli.version=v1.2.3", "-o", binaryPath, "./cmd/aeris")
+	build.Dir = repository
+	build.Env = setEnvironment(os.Environ(), "CGO_ENABLED", "0")
+	build.Env = setEnvironment(build.Env, "GOOS", runtime.GOOS)
+	build.Env = setEnvironment(build.Env, "GOARCH", runtime.GOARCH)
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build portal bundle worker: %v: %s", err, output)
+	}
+	versionOutput, err := exec.Command(binaryPath, "version").Output()
+	if err != nil || string(versionOutput) != "aeris v1.2.3\n" {
+		t.Fatalf("built bundle version = %q, %v", versionOutput, err)
+	}
+	writeTestFile(t, filepath.Join(bundleRoot, "install.sh"), "#!/bin/sh\nset -eu\nexec ./aeris install --bundle .\n", 0755)
+
+	portListener, err := net.Listen("tcp", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := portListener.Addr().(*net.TCPAddr).Port
+	if err := portListener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	bundleJSON, err := json.Marshal(bundleConfig{
+		Listen: net.JoinHostPort("0.0.0.0", fmt.Sprint(port)), Version: "v1.2.3",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(bundleRoot, "bundle.json"), string(bundleJSON), 0644)
+	if err := copyTree(filepath.Join(repository, "deploy", "wordpress"), filepath.Join(bundleRoot, "deploy", "wordpress")); err != nil {
+		t.Fatal(err)
+	}
+	caPEM, workerPEM, workerKeyPEM, portalPEM, portalKeyPEM := createSyntheticMutualTLS(t)
+	token := strings.Repeat("bundle-token-", 4)
+	for name, contents := range map[string][]byte{
+		"worker.crt": workerPEM, "worker.key": workerKeyPEM,
+		"ca.crt": caPEM, "token": []byte(token + "\n"),
+	} {
+		if err := os.WriteFile(filepath.Join(bundleRoot, "credentials", name), contents, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	installConfig, err := validateBundle(bundleRoot)
+	if err != nil {
+		t.Fatalf("validate exact portal bundle: %v", err)
+	}
+
+	paths := installPaths{
+		root:          filepath.Join(root, "installed", "aeris-worker"),
+		data:          filepath.Join(root, "state", "aeris-worker"),
+		credentials:   filepath.Join(root, "etc", "aeris-worker", "credentials"),
+		service:       filepath.Join(root, "services", "aeris-worker.service"),
+		updateService: filepath.Join(root, "services", "aeris-worker-update.service"),
+		binLink:       filepath.Join(root, "bin", "aeris"),
+		serviceOS:     runtime.GOOS,
+	}
+	installConfig.InstallDir, installConfig.DataDir = paths.root, paths.data
+	installConfig.CredentialsDir, installConfig.Engine = paths.credentials, "docker"
+	installConfig.Path = os.Getenv("PATH")
+	if err := installBundle(bundleRoot, paths, installConfig); err != nil {
+		t.Fatalf("install contract bundle into isolated paths: %v", err)
+	}
+
+	fakeEngineDir := filepath.Join(root, "fake-bin")
+	if err := os.MkdirAll(fakeEngineDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	engineMarker := filepath.Join(root, "engine-was-invoked")
+	writeTestFile(t, filepath.Join(fakeEngineDir, "docker"), "#!/bin/sh\nprintf invoked > "+engineMarker+"\n", 0755)
+	env := []string{
+		"PATH=" + fakeEngineDir + ":/usr/bin:/bin",
+		"HOME=" + root,
+		"AERIS_DATA_DIR=" + paths.data,
+		"AERIS_COMPOSE_DIR=" + filepath.Join(paths.root, "deploy", "wordpress"),
+		"AERIS_CONTAINER_ENGINE=docker",
+		"AERIS_API_TOKEN_FILE=" + filepath.Join(paths.credentials, "token"),
+		"AERIS_TLS_CERT=" + filepath.Join(paths.credentials, "worker.crt"),
+		"AERIS_TLS_KEY=" + filepath.Join(paths.credentials, "worker.key"),
+		"AERIS_TLS_CLIENT_CA=" + filepath.Join(paths.credentials, "ca.crt"),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	server := exec.CommandContext(ctx, filepath.Join(paths.root, "aeris"), "serve", "--listen", installConfig.Listen)
+	server.Env, server.Dir = env, root
+	var stdout, stderr synchronizedOutput
+	server.Stdout, server.Stderr = &stdout, &stderr
+	if err := server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waited := make(chan error, 1)
+	done := make(chan struct{})
+	go func() {
+		waited <- server.Wait()
+		close(done)
+	}()
+	defer func() {
+		select {
+		case <-done:
+			return
+		default:
+		}
+		if server.Process != nil {
+			_ = server.Process.Signal(os.Interrupt)
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				_ = server.Process.Kill()
+				<-done
+			}
+		}
+	}()
+
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(caPEM) {
+		t.Fatal("could not load synthetic test CA")
+	}
+	clientCertificate, err := tls.X509KeyPair(portalPEM, portalKeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := newBundleTestClient(roots, clientCertificate)
+	defer client.CloseIdleConnections()
+	if err := waitForWorkerWith(ctx, paths, installConfig, 10*time.Second, func(context.Context, installPaths) (bool, error) {
+		return true, nil
+	}); err != nil {
+		t.Fatalf("readiness probe did not identify this worker's TLS certificate: %v", err)
+	}
+	endpoint := "https://127.0.0.1:" + fmt.Sprint(port)
+	var response *http.Response
+	ready := false
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		request, _ := http.NewRequest(http.MethodGet, endpoint+"/v1/worker", nil)
+		request.Header.Set("Authorization", "Bearer "+token)
+		response, err = client.Do(request)
+		if err == nil && response.StatusCode == http.StatusOK {
+			ready = true
+			break
+		}
+		if response != nil {
+			response.Body.Close()
+		}
+		select {
+		case processErr := <-waited:
+			t.Fatalf("worker exited before becoming ready: %v; stdout=%s stderr=%s", processErr, stdout.String(), stderr.String())
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if !ready || response == nil {
+		t.Fatalf("worker did not accept mTLS connection: %v; stdout=%s stderr=%s", err, stdout.String(), stderr.String())
+	}
+	body, readErr := io.ReadAll(response.Body)
+	response.Body.Close()
+	var identity map[string]any
+	if readErr != nil || response.StatusCode != http.StatusOK || json.Unmarshal(body, &identity) != nil ||
+		identity["service"] != "aeris-worker" || identity["api_version"] != "1" ||
+		identity["version"] != "v1.2.3" || identity["updates_supported"] != false {
+		t.Fatalf("authenticated worker response = %d %s, %v", response.StatusCode, body, readErr)
+	}
+	noClientCertificate := &http.Client{
+		Timeout: 2 * time.Second,
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{
+			RootCAs: roots, ServerName: "worker.example.test", MinVersion: tls.VersionTLS12,
+		}},
+	}
+	if unauthenticated, err := noClientCertificate.Get(endpoint + "/healthz"); err == nil {
+		unauthenticated.Body.Close()
+		t.Fatal("worker accepted a TLS connection without the portal client certificate")
+	}
+	if _, err := os.Stat(engineMarker); !os.IsNotExist(err) {
+		t.Fatalf("worker startup invoked container engine: %v", err)
+	}
+}
+
+func TestWaitForWorkerRejectsUnrelatedTLSListenerWhileServiceIsActive(t *testing.T) {
+	root := localTestDir(t)
+	expectedCA, expectedCert, _, _, _ := createSyntheticMutualTLS(t)
+	_, otherCert, otherKey, _, _ := createSyntheticMutualTLS(t)
+	otherIdentity, err := tls.X509KeyPair(otherCert, otherKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	server.TLS = &tls.Config{
+		Certificates: []tls.Certificate{otherIdentity},
+		ClientAuth:   tls.RequireAnyClientCert,
+	}
+	server.StartTLS()
+	defer server.Close()
+	hostPort := strings.TrimPrefix(server.URL, "https://")
+	certPath, caPath := filepath.Join(root, "worker.crt"), filepath.Join(root, "ca.crt")
+	if err := os.WriteFile(certPath, expectedCert, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(caPath, expectedCA, 0600); err != nil {
+		t.Fatal(err)
+	}
+	paths := installPaths{credentials: root}
+	config := installationConfig{Listen: hostPort}
+	err = waitForWorkerWith(context.Background(), paths, config, time.Second, func(context.Context, installPaths) (bool, error) {
+		return true, nil
+	})
+	if !errors.Is(err, errWorkerTLSIdentityMismatch) {
+		t.Fatalf("readiness check error = %v; want worker identity mismatch", err)
+	}
+}
+
+func createSyntheticMutualTLS(t *testing.T) ([]byte, []byte, []byte, []byte, []byte) {
+	t.Helper()
+	now := time.Now()
+	caKey, err := rsa.GenerateKey(rand.Reader, 3072)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTemplate := &x509.Certificate{
+		SerialNumber: big.NewInt(41), Subject: pkix.Name{CommonName: "Synthetic Aeris CA"},
+		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour),
+		IsCA: true, BasicConstraintsValid: true,
+		KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workerKey, workerDER := createSyntheticLeaf(t, caTemplate, caKey, 42, "worker.example.test", x509.ExtKeyUsageServerAuth)
+	portalKey, portalDER := createSyntheticLeaf(t, caTemplate, caKey, 43, "portal.example.test", x509.ExtKeyUsageClientAuth)
+	workerKeyDER, err := x509.MarshalPKCS8PrivateKey(workerKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	portalKeyDER, err := x509.MarshalPKCS8PrivateKey(portalKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: workerDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: workerKeyDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: portalDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: portalKeyDER})
+}
+
+func createSyntheticLeaf(t *testing.T, ca *x509.Certificate, caKey *rsa.PrivateKey, serial int64, name string, usage x509.ExtKeyUsage) (*rsa.PrivateKey, []byte) {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 3072)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(serial), Subject: pkix.Name{CommonName: name},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
+		DNSNames: []string{name}, ExtKeyUsage: []x509.ExtKeyUsage{usage},
+		KeyUsage: x509.KeyUsageDigitalSignature,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, ca, &key.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key, der
+}
+
+func newBundleTestClient(roots *x509.CertPool, certificate tls.Certificate) *http.Client {
+	return &http.Client{
+		Timeout: 2 * time.Second,
+		Transport: &http.Transport{TLSClientConfig: &tls.Config{
+			RootCAs: roots, Certificates: []tls.Certificate{certificate},
+			ServerName: "worker.example.test", MinVersion: tls.VersionTLS12,
+		}},
+	}
+}
+
+type synchronizedOutput struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (output *synchronizedOutput) Write(value []byte) (int, error) {
+	output.mu.Lock()
+	defer output.mu.Unlock()
+	return output.b.Write(value)
+}
+
+func (output *synchronizedOutput) String() string {
+	output.mu.Lock()
+	defer output.mu.Unlock()
+	return output.b.String()
+}

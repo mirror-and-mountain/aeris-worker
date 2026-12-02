@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/mirror-and-mountain/aeris-worker/internal/sites"
 )
@@ -19,6 +20,7 @@ type SiteService interface {
 	List() ([]sites.Site, error)
 	Operate(string, string) (sites.Site, error)
 	RefreshWordPressInformation(string) (sites.Site, error)
+	CreateWordPressAdministrator(string, sites.WordPressAdministratorRequest) error
 	Purge(string, string) error
 	SSHStatus(string) (sites.SSHStatus, error)
 	ConfigureSSH(string, sites.SSHRequest) (sites.SSHStatus, error)
@@ -34,8 +36,164 @@ type SiteService interface {
 	CancelEnvironmentSync(string, string, sites.EnvironmentSyncCancelRequest) (sites.EnvironmentSyncStatus, error)
 }
 
-func NewHandler(token string, service SiteService) http.Handler {
+type UpdateStatus struct {
+	State   string  `json:"state"`
+	Version *string `json:"version"`
+	Error   *string `json:"error"`
+}
+
+type WorkerUpdateService interface {
+	WorkerVersion() string
+	UpdateSupport() (bool, string)
+	UpdateStatus() UpdateStatus
+	RequestUpdate(string) error
+}
+
+type UpdateBusyService interface {
+	UpdateBusy() (bool, error)
+}
+
+func updateBlocksMutations(status UpdateStatus) bool {
+	return status.State == "accepted" || status.State == "running" ||
+		(status.State == "failed" && status.Version == nil)
+}
+
+var (
+	ErrUpdatesUnavailable = errors.New("remote updates are unavailable")
+	ErrUpdateBusy         = errors.New("worker is busy")
+	ErrInvalidUpdate      = errors.New("invalid update version")
+)
+
+type MutationGate struct {
+	mu       sync.Mutex
+	active   int
+	blocked  bool
+	starting bool
+	updater  WorkerUpdateService
+}
+
+func NewMutationGate(updater WorkerUpdateService) *MutationGate {
+	return &MutationGate{updater: updater}
+}
+
+func (g *MutationGate) setUpdater(updater WorkerUpdateService) {
+	g.mu.Lock()
+	g.updater = updater
+	g.mu.Unlock()
+}
+
+func (g *MutationGate) observeUpdate(active bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if active {
+		g.blocked = true
+		g.starting = false
+	} else if !g.starting {
+		g.blocked = false
+	}
+}
+
+func (g *MutationGate) enter() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.blocked {
+		return false
+	}
+	g.active++
+	return true
+}
+
+func (g *MutationGate) leave() {
+	g.mu.Lock()
+	g.active--
+	g.mu.Unlock()
+}
+
+func (g *MutationGate) block() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.blocked || g.active != 0 {
+		return false
+	}
+	g.blocked = true
+	g.starting = true
+	return true
+}
+
+func (g *MutationGate) accepted() {
+	g.mu.Lock()
+	g.starting = false
+	g.blocked = true
+	g.mu.Unlock()
+}
+
+func (g *MutationGate) unblock() {
+	g.mu.Lock()
+	g.blocked = false
+	g.starting = false
+	g.mu.Unlock()
+}
+
+func (g *MutationGate) Enter() bool {
+	g.mu.Lock()
+	updater := g.updater
+	g.mu.Unlock()
+	updateActive := updater != nil && updateBlocksMutations(updater.UpdateStatus())
+	g.observeUpdate(updateActive)
+	if updateActive {
+		return false
+	}
+	return g.enter()
+}
+
+func (g *MutationGate) Leave() {
+	g.leave()
+}
+
+func (g *MutationGate) BlockForUpdate() bool {
+	g.mu.Lock()
+	updater := g.updater
+	g.mu.Unlock()
+	updateActive := updater != nil && updateBlocksMutations(updater.UpdateStatus())
+	g.observeUpdate(updateActive)
+	if updateActive {
+		return false
+	}
+	return g.block()
+}
+
+func (g *MutationGate) UpdateAccepted() {
+	g.accepted()
+}
+
+func (g *MutationGate) Unblock() {
+	g.unblock()
+}
+
+type gateAwareHandler struct {
+	http.Handler
+	gate *MutationGate
+}
+
+func (h *gateAwareHandler) MutationGate() *MutationGate {
+	return h.gate
+}
+
+func NewHandler(token string, service SiteService, worker ...WorkerUpdateService) http.Handler {
+	var updater WorkerUpdateService
+	if len(worker) > 0 {
+		updater = worker[0]
+	}
+	return NewHandlerWithGate(token, service, updater, NewMutationGate(updater))
+}
+
+func NewHandlerWithGate(token string, service SiteService, updater WorkerUpdateService, gate *MutationGate) http.Handler {
 	mux := http.NewServeMux()
+	if gate == nil {
+		gate = NewMutationGate(updater)
+	} else {
+		gate.setUpdater(updater)
+	}
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
@@ -49,11 +207,101 @@ func NewHandler(token string, service SiteService) http.Handler {
 				http.Error(w, "Unauthorized", http.StatusUnauthorized)
 				return
 			}
+			if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete {
+				if r.Method == http.MethodPost && r.URL.Path == "/v1/worker/updates" {
+					next(w, r)
+					return
+				}
+				if !gate.Enter() {
+					http.Error(w, "Worker update in progress", http.StatusConflict)
+					return
+				}
+				defer gate.Leave()
+			}
 			next(w, r)
 		}
 	}
 	mux.HandleFunc("GET /v1/worker", authorized(func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]string{"service": "aeris-worker", "api_version": "1"})
+		response := map[string]any{"service": "aeris-worker", "api_version": "1"}
+		if updater != nil {
+			supported, reason := updater.UpdateSupport()
+			response["version"] = updater.WorkerVersion()
+			response["updates_supported"] = supported
+			if reason != "" {
+				response["updates_unavailable_reason"] = reason
+			}
+		} else {
+			response["version"] = ""
+			response["updates_supported"] = false
+			response["updates_unavailable_reason"] = "remote updates are available only in an installed worker service"
+		}
+		writeJSON(w, http.StatusOK, response)
+	}))
+	mux.HandleFunc("GET /v1/worker/updates", authorized(func(w http.ResponseWriter, _ *http.Request) {
+		if updater == nil {
+			writeJSON(w, http.StatusOK, UpdateStatus{State: "idle"})
+			return
+		}
+		writeJSON(w, http.StatusOK, updater.UpdateStatus())
+	}))
+	mux.HandleFunc("POST /v1/worker/updates", authorized(func(w http.ResponseWriter, r *http.Request) {
+		if updater == nil {
+			http.Error(w, "Remote updates are available only in an installed worker service", http.StatusServiceUnavailable)
+			return
+		}
+		if supported, reason := updater.UpdateSupport(); !supported {
+			if reason == "" {
+				reason = ErrUpdatesUnavailable.Error()
+			}
+			http.Error(w, reason, http.StatusServiceUnavailable)
+			return
+		}
+		var request struct {
+			Version string `json:"version"`
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&request); err != nil {
+			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+			return
+		}
+		if err := decoder.Decode(&struct{}{}); err != io.EOF {
+			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+			return
+		}
+		if !gate.BlockForUpdate() {
+			http.Error(w, "Worker has active mutations or an update already in progress", http.StatusConflict)
+			return
+		}
+		if busy, ok := service.(UpdateBusyService); ok {
+			active, err := busy.UpdateBusy()
+			if err != nil {
+				gate.Unblock()
+				http.Error(w, "Unable to verify worker activity", http.StatusServiceUnavailable)
+				return
+			}
+			if active {
+				gate.Unblock()
+				http.Error(w, "Worker has active site or synchronization activity", http.StatusConflict)
+				return
+			}
+		}
+		if err := updater.RequestUpdate(request.Version); err != nil {
+			gate.Unblock()
+			switch {
+			case errors.Is(err, ErrUpdatesUnavailable):
+				http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			case errors.Is(err, ErrUpdateBusy):
+				http.Error(w, err.Error(), http.StatusConflict)
+			case errors.Is(err, ErrInvalidUpdate):
+				http.Error(w, err.Error(), http.StatusBadRequest)
+			default:
+				http.Error(w, "Unable to accept worker update", http.StatusServiceUnavailable)
+			}
+			return
+		}
+		gate.UpdateAccepted()
+		writeJSON(w, http.StatusAccepted, map[string]string{"state": "accepted", "version": request.Version})
 	}))
 	mux.HandleFunc("POST /v1/sites", authorized(func(w http.ResponseWriter, r *http.Request) {
 		if service == nil {
@@ -350,6 +598,32 @@ func NewHandler(token string, service SiteService) http.Handler {
 		}
 		writeJSON(w, http.StatusOK, result)
 	}))
+	mux.HandleFunc("POST /v1/sites/{slug}/wordpress-administrators", authorized(func(w http.ResponseWriter, r *http.Request) {
+		if service == nil {
+			http.Error(w, "Site service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		var request sites.WordPressAdministratorRequest
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&request); err != nil {
+			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+			return
+		}
+		if err := decoder.Decode(&struct{}{}); err != io.EOF {
+			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+			return
+		}
+		if err := service.CreateWordPressAdministrator(r.PathValue("slug"), request); err != nil {
+			if errors.Is(err, sites.ErrWordPressUserExists) {
+				writeJSON(w, http.StatusConflict, map[string]string{"error": "wordpress_user_exists"})
+			} else {
+				siteError(w, err)
+			}
+			return
+		}
+		writeJSON(w, http.StatusCreated, map[string]string{"status": "created"})
+	}))
 	mux.HandleFunc("DELETE /v1/sites/{slug}", authorized(func(w http.ResponseWriter, r *http.Request) {
 		if service == nil {
 			http.Error(w, "Site service unavailable", http.StatusServiceUnavailable)
@@ -374,7 +648,7 @@ func NewHandler(token string, service SiteService) http.Handler {
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 	}))
-	return mux
+	return &gateAwareHandler{Handler: mux, gate: gate}
 }
 
 func siteError(w http.ResponseWriter, err error) {

@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-func Serve(ctx context.Context, address string, handler http.Handler, tlsConfig *tls.Config) error {
+func Serve(ctx context.Context, address string, handler http.Handler, tlsConfig *tls.Config, ready func(net.Addr)) error {
 	if tlsConfig == nil {
 		if _, err := ServerTLS(address, "", "", ""); err != nil {
 			return err
@@ -30,6 +30,9 @@ func Serve(ctx context.Context, address string, handler http.Handler, tlsConfig 
 	}
 	if tlsConfig != nil {
 		listener = tls.NewListener(listener, tlsConfig)
+	}
+	if ready != nil {
+		ready(listener.Addr())
 	}
 	serveErr := make(chan error, 1)
 	go func() {

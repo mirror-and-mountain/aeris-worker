@@ -31,6 +31,121 @@ installation, or copy it to a permanent absolute path. The binary does not
 embed those templates. Aeris provisions Meros WordPress themes; it does not
 rename the framework, starter package, theme slug, or `wp meros:*` commands.
 
+### Installable bundles
+
+The worker accepts a bundle containing an executable `aeris`, executable
+`install.sh`, `bundle.json`, `deploy/wordpress/`, and private
+`credentials/worker.crt`, `worker.key`, `ca.crt` and `token` files. The JSON
+contract is `{"listen":"0.0.0.0:8081","version":"v1.2.3"}` (choose an
+available port; ports below 1024 may require elevated privileges). The server
+certificate must be a TLS server certificate with DNS/IP SANs for the URL the
+portal uses. `ca.crt` must be a CA certificate that trusts the portal's
+clientAuth certificate; the server certificate must chain to that CA. The
+portal's client certificate must carry clientAuth usage. Its private key and
+the CA signing key are not in the bundle. The bundle token must be at least 32
+characters.
+Portal URL, token and client credentials are pre-registered: install does not
+perform enrollment or contact the portal.
+
+From the bundle root, run `./install.sh` or `./aeris install --bundle .` and
+type `install` to confirm. Installation requires administrator privileges
+(`install.sh` invokes `sudo` when needed) and is host-wide: the executable and
+WordPress templates are installed under `/opt/aeris-worker`, credentials under
+`/etc/aeris-worker/credentials`, and private site data under
+`/var/lib/aeris-worker`. A systemd system service (Linux) or launchd daemon
+(macOS) starts the worker at boot. The installer refuses an existing Aeris
+installation, data directory, service file, or `/usr/local/bin/aeris` command;
+it never replaces a colliding command. It installs the ordinary `aeris`
+command at `/usr/local/bin/aeris`, copies credentials with mode `0600`, and
+checks the executable's target OS/architecture.
+
+After confirming, the installer registers and starts the service and verifies
+that the service manager reports it active and that its local listener presents
+the exact TLS certificate installed for this worker. It also checks `docker
+info` or `podman info` and the matching `compose version` command as the root
+service will run them, without starting or changing containers. The service
+uses a sanitized root-owned `PATH` and root's own `HOME`; `install.sh` passes
+the invoking `PATH`, but unsafe/user-writable entries are discarded. On macOS,
+Homebrew CLIs are usable only when their binaries and directories are root
+owned and not group/other writable. Docker Desktop's per-user socket/context
+is not inherited by the system launch daemon: if root cannot reach its daemon,
+install fails with instructions to configure a root-accessible engine or use a
+host with a system daemon. This local readiness check does not verify public
+DNS, firewall/routing, portal authentication, or an end-to-end portal request.
+The installed service runs as root to support privileged listener ports such
+as `:443`. Docker or Podman must be installed and available to the service
+account. The fixed host-wide paths prevent a second bundle installation from
+overwriting this one, but cannot detect or stop unrelated legacy/manual Aeris
+processes configured with different data directories.
+
+After uninstall, the private site data directory remains at
+`/var/lib/aeris-worker`. To explicitly reattach it, run
+`sudo ./aeris install --bundle . --reuse-data`; the installer validates the
+private directory, Aeris lock marker, and recorded site/project ownership,
+checks that no worker currently holds the data lock, and asks you to type
+`install reuse /var/lib/aeris-worker`. Unrelated, malformed, writable, or
+symlinked directories are rejected. Reattachment preserves site files and
+databases and holds the worker lock while installation files are created.
+
+Run `sudo aeris decommission` to stop only containers belonging to recorded
+Aeris Compose projects. It disables the worker service and preserves site
+files, databases, volumes, configuration, and credentials. Use `sudo aeris run`
+to re-enable and restart the service. `sudo aeris uninstall` removes only the
+Aeris service, command link, installation, and credentials; it refuses while
+managed containers are running and preserves all site data. The uninstall
+check holds the worker's data lock while it inspects recorded projects, so the
+service cannot restart between the check and removal.
+
+To update, stop the worker and run `sudo aeris update --tag v1.2.3`; confirm
+the exact tag. Stable and prerelease tags such as `v1.2.3-rc.1` are accepted;
+branches and moving refs are not. Update requires Git, Go 1.22+, and outbound
+access to the fixed Aeris GitHub repository plus the Go module, checksum, and
+toolchain origins required by that tag. It sets `GOTOOLCHAIN=auto` so Go can
+bootstrap a newer toolchain when the tagged source requires one. It builds the
+executable and WordPress templates from the same exact source tag, then
+atomically replaces both while preserving credentials, configuration, and site
+data. It starts and checks the updated service; if startup fails, it restores
+the prior executable, templates, and configuration and attempts to restart the
+previous worker.
+The worker verifies the checkout matches the requested Git tag, but does not
+verify signed tags or a commit digest; protect release tags from being moved.
+
+The install also registers an independent update runner (a systemd oneshot
+service or launchd daemon). The authenticated portal API reports the running
+binary's `version` and boolean `updates_supported` at `GET /v1/worker`.
+Updates are unavailable until root's service environment has safe Git and Go
+1.22+ executables; the endpoint includes an actionable
+`updates_unavailable_reason`, and `POST /v1/worker/updates` rejects requests
+without recording acceptance when those prerequisites are missing.
+
+An authenticated `POST /v1/worker/updates` with
+`{"version":"v1.2.3"}` returns HTTP 202. Prerelease targets such as
+`v1.2.4-rc.1` are accepted only when the installed worker is already a
+prerelease version.
+The endpoint returns `{"state":"accepted","version":"v1.2.3"}` after the
+request is durably stored and the independent runner is scheduled.
+`GET /v1/worker/updates` reports `idle`, `accepted`, `running`, `succeeded`, or
+`failed`, with nullable
+`version` and `error` fields. State is stored privately under
+`/opt/aeris-worker` and survives worker service restarts; a successful result
+remains `succeeded` until another update is accepted, rather than resetting to
+`idle`. If the worker restarts with an accepted or running update, startup
+restarts the independent executor even when the requested binary is already
+installed. Only that executor records `succeeded`, after confirming service
+TLS readiness and the exact installed version.
+
+The runner is independent of the worker service so stopping/restarting the API
+does not kill its update job. Update requests are serialized, rejected while
+site provisioning/lifecycle or synchronization work is active, and site plus
+native connector mutation endpoints remain blocked while an update is accepted
+or running.
+The runner stops the worker gracefully before replacing its executable and
+matching WordPress templates, then verifies TLS readiness and the new binary
+version. It restores the prior executable, templates, and configuration if
+readiness fails. Updates still require outbound GitHub and Go module/toolchain
+access; if an accepted job cannot build, its status becomes `failed` and is
+never represented as success.
+
 ### Docker images
 
 Build the standalone worker image from the repository root:
@@ -275,6 +390,14 @@ origin or a public HTTPS origin with the same restrictions below; subdirectory
 installations are not supported. Reading an existing HTTPS URL does not require
 the provisioning opt-in or configure ingress, TLS, redirects or domain ownership.
 The site must be ready. Its slug and worker port remain unchanged.
+
+The authenticated `POST /v1/sites/{slug}/wordpress-administrators` accepts a
+`username`, `email` and initial `password` and creates a new administrator in
+that running environment only. Existing usernames and email addresses return
+HTTP 409 and are not changed. The password is passed to WP-CLI over standard
+input, not stored in the worker record or passed as a command argument. If the
+result is uncertain, inspect WordPress before retrying. Synchronization and
+lifecycle conflicts block the operation.
 
 To change an address, first arrange and verify domain ownership and ingress
 independently, then use:

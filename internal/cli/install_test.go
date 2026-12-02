@@ -1,0 +1,587 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"math/big"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/mirror-and-mountain/aeris-worker/internal/sites"
+)
+
+func TestValidateListenAddress(t *testing.T) {
+	for _, address := range []string{"0.0.0.0:8081", "127.0.0.1:1024", "[::1]:65535", "localhost:8081"} {
+		if err := validateListenAddress(address); err != nil {
+			t.Errorf("validateListenAddress(%q): %v", address, err)
+		}
+	}
+	for _, address := range []string{"example.com:8081", "0.0.0.0:0", "127.0.0.1:65536", "127.0.0.1:http"} {
+		if err := validateListenAddress(address); err == nil {
+			t.Errorf("validateListenAddress(%q) unexpectedly succeeded", address)
+		}
+	}
+}
+
+func TestReleaseTagMustBeVersionTag(t *testing.T) {
+	for _, tag := range []string{"v1.2.3", "v2.0.0-rc.1", "v1.2.3+build.4"} {
+		if !releaseTagPattern.MatchString(tag) {
+			t.Errorf("%q should be accepted", tag)
+		}
+	}
+	for _, tag := range []string{
+		"main", "latest", "v1", "v1.2", "../v1.2.3",
+		"v01.2.3", "v1.2.3-01", "v1.2.3-", "v1.2.3-alpha..one", "v1.2.3+",
+	} {
+		if releaseTagPattern.MatchString(tag) {
+			t.Errorf("%q should be rejected", tag)
+		}
+	}
+}
+
+func TestBundleBinaryMustMatchHostTarget(t *testing.T) {
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateBundleBinary(binary); err != nil {
+		t.Fatalf("current Go test executable did not validate: %v", err)
+	}
+}
+
+func TestBundleCertificatesRequireTrustedServerCertificateWithSAN(t *testing.T) {
+	root := localTestDir(t)
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	caTemplate := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Aeris test CA"},
+		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true,
+		KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workerKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workerTemplate := &x509.Certificate{
+		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "worker.example.test"},
+		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
+		DNSNames:    []string{"worker.example.test"},
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		KeyUsage:    x509.KeyUsageDigitalSignature,
+	}
+	workerDER, err := x509.CreateCertificate(rand.Reader, workerTemplate, caTemplate, &workerKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPath, caPath := filepath.Join(root, "worker.crt"), filepath.Join(root, "ca.crt")
+	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: workerDER}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(caPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateBundleCertificates(certPath, caPath); err != nil {
+		t.Fatalf("valid worker certificate rejected: %v", err)
+	}
+}
+
+func TestConfirmRequiresExactLine(t *testing.T) {
+	for _, test := range []struct {
+		input string
+		want  bool
+	}{
+		{"uninstall /home/example/aeris-worker\n", true},
+		{"uninstall /home/example/aeris-worker-extra\n", false},
+		{"yes\n", false},
+		{"uninstall /home/example/aeris-worker", false},
+	} {
+		var output bytes.Buffer
+		got := confirm(strings.NewReader(test.input), &output, "confirm: ", "uninstall /home/example/aeris-worker")
+		if got != test.want {
+			t.Errorf("confirm(%q) = %t, want %t", test.input, got, test.want)
+		}
+	}
+}
+
+func TestRenderServiceEscapesPlatformPaths(t *testing.T) {
+	paths := installPaths{
+		root:      `/Users/example/Worker "one"`,
+		data:      "/Users/example/data&logs",
+		serviceOS: "linux",
+	}
+	unit, err := renderService(paths, installationConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(unit, `ExecStart="/Users/example/Worker \"one\"/aeris" serve-installed`) {
+		t.Fatalf("systemd unit did not quote executable path: %s", unit)
+	}
+	paths.serviceOS = "darwin"
+	plist, err := renderService(paths, installationConfig{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(plist, "Worker &#34;one&#34;") || !strings.Contains(plist, "/var/log/aeris-worker.log") {
+		t.Fatalf("launchd plist did not XML-escape paths: %s", plist)
+	}
+}
+
+func TestRenderUpdateServiceRunsIndependentlyAndRecoversAtBoot(t *testing.T) {
+	paths := installPaths{
+		root:      `/opt/Aeris "worker"`,
+		serviceOS: "linux",
+	}
+	config := installationConfig{Path: "/usr/bin:/bin", Home: "/root"}
+	unit, err := renderUpdateService(paths, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, expected := range []string{
+		"Type=oneshot", `ExecStart="/opt/Aeris \"worker\"/aeris" update-executor`,
+		"TimeoutStartSec=0", "WantedBy=multi-user.target",
+	} {
+		if !strings.Contains(unit, expected) {
+			t.Errorf("systemd update service missing %q: %s", expected, unit)
+		}
+	}
+	if strings.Contains(unit, "PartOf=aeris-worker.service") || strings.Contains(unit, "BindsTo=aeris-worker.service") {
+		t.Fatalf("update service is coupled to worker service: %s", unit)
+	}
+	paths.serviceOS = "darwin"
+	plist, err := renderUpdateService(paths, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(plist, workerUpdateLaunchLabel) || !strings.Contains(plist, "<key>RunAtLoad</key><true/>") ||
+		!strings.Contains(plist, "<key>KeepAlive</key><false/>") {
+		t.Fatalf("launchd update service does not provide boot recovery: %s", plist)
+	}
+}
+
+func TestInstallationUpdateRestoresBinaryTemplatesAndConfig(t *testing.T) {
+	root := localTestDir(t)
+	wordpress := filepath.Join(root, "deploy", "wordpress")
+	if err := os.MkdirAll(wordpress, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(root, "aeris"), "old binary", 0755)
+	writeTestFile(t, filepath.Join(wordpress, "compose.yaml"), "old template", 0644)
+	oldConfig := `{"version":"v1.0.0"}` + "\n"
+	writeTestFile(t, filepath.Join(root, "config.json"), oldConfig, 0644)
+
+	workspace := filepath.Join(root, ".update")
+	stagedTemplates := filepath.Join(workspace, "wordpress")
+	if err := os.MkdirAll(stagedTemplates, 0700); err != nil {
+		t.Fatal(err)
+	}
+	stagedBinary := filepath.Join(workspace, "aeris")
+	writeTestFile(t, stagedBinary, "new binary", 0755)
+	writeTestFile(t, filepath.Join(stagedTemplates, "compose.yaml"), "new template", 0644)
+	update, err := replaceInstallationArtifacts(root, workspace, stagedBinary, stagedTemplates, installationConfig{
+		Version: "v2.0.0", InstallDir: root,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(root, "aeris")); err != nil || string(got) != "new binary" {
+		t.Fatalf("updated binary = %q, %v", got, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(wordpress, "compose.yaml")); err != nil || string(got) != "new template" {
+		t.Fatalf("updated template = %q, %v", got, err)
+	}
+	updatedConfigData, err := os.ReadFile(filepath.Join(root, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var updatedConfig installationConfig
+	if err := json.Unmarshal(updatedConfigData, &updatedConfig); err != nil || updatedConfig.Version != "v2.0.0" {
+		t.Fatalf("updated config = %q, %v", updatedConfigData, err)
+	}
+	configInfo, err := os.Stat(filepath.Join(root, "config.json"))
+	if err != nil || configInfo.Mode().Perm() != 0644 {
+		t.Fatalf("updated config mode = %v, %v; want readable 0644", configInfo, err)
+	}
+	if err := update.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(root, "aeris")); err != nil || string(got) != "old binary" {
+		t.Fatalf("restored binary = %q, %v", got, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(wordpress, "compose.yaml")); err != nil || string(got) != "old template" {
+		t.Fatalf("restored template = %q, %v", got, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(root, "config.json")); err != nil || string(got) != oldConfig {
+		t.Fatalf("restored config = %q, %v", got, err)
+	}
+}
+
+func TestReplaceInstallationConfigMakesPrivateConfigReadableWithoutMakingItWritable(t *testing.T) {
+	root := localTestDir(t)
+	configPath := filepath.Join(root, "config.json")
+	writeTestFile(t, configPath, `{"version":"v1.0.0"}`, 0600)
+	if err := replaceInstallationConfig(root, installationConfig{Version: "v2.0.0"}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := info.Mode().Perm(), os.FileMode(0644); got != want {
+		t.Fatalf("config mode = %04o, want %04o", got, want)
+	}
+}
+
+func TestInstallExplicitlyReattachesAndPreservesPrivateAerisData(t *testing.T) {
+	root := localTestDir(t)
+	bundle := filepath.Join(root, "bundle")
+	if err := os.MkdirAll(filepath.Join(bundle, "credentials"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(bundle, "deploy", "wordpress"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(bundle, "aeris"), "#!/bin/sh\nexit 0\n", 0755)
+	for _, name := range []string{"worker.crt", "worker.key", "ca.crt", "token"} {
+		writeTestFile(t, filepath.Join(bundle, "credentials", name), strings.Repeat("x", 40), 0600)
+	}
+	for _, name := range []string{"compose.yaml", "compose.setup.yaml", "compose.dev.yaml", "Dockerfile", "setup.sh", "deny-git.conf"} {
+		writeTestFile(t, filepath.Join(bundle, "deploy", "wordpress", name), "template", 0644)
+	}
+	paths := installPaths{
+		root:          filepath.Join(root, "install", "aeris-worker"),
+		data:          filepath.Join(root, "preserved", "aeris-worker"),
+		credentials:   filepath.Join(root, "etc", "aeris-worker", "credentials"),
+		service:       filepath.Join(root, "service", "aeris-worker.service"),
+		updateService: filepath.Join(root, "service", "aeris-worker-update.service"),
+		binLink:       filepath.Join(root, "bin", "aeris"),
+		serviceOS:     "linux",
+	}
+	if err := os.MkdirAll(paths.data, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(paths.data, ".worker.lock"), "", 0600)
+	siteDir := filepath.Join(paths.data, "example")
+	writeTestFile(t, filepath.Join(siteDir, "site.json"), `{"slug":"example","project":"aeris-example-012345abcdef"}`, 0600)
+	writeTestFile(t, filepath.Join(siteDir, "site-data", "database.sql"), "preserve this database", 0600)
+	config := installationConfig{
+		Listen: "0.0.0.0:8081", Version: "v1.2.3",
+		InstallDir: paths.root, DataDir: paths.data,
+		CredentialsDir: paths.credentials, Engine: "docker", ReuseData: true,
+	}
+	if err := ensureNewInstallWithData(paths, false); err == nil {
+		t.Fatal("reattachment was allowed without explicit opt-in")
+	}
+	lock, err := sites.AcquireWorkerDataLock(paths.data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := installBundle(bundle, paths, config); err == nil {
+		t.Fatal("reattached data while another worker held its lock")
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := installBundle(bundle, paths, config); err != nil {
+		t.Fatalf("reattach valid Aeris data: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(siteDir, "site-data", "database.sql")); err != nil || string(got) != "preserve this database" {
+		t.Fatalf("reattached site data = %q, %v", got, err)
+	}
+	lock, err = sites.AcquireWorkerDataLock(paths.data)
+	if err != nil {
+		t.Fatalf("reattachment did not release its data lock: %v", err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInstallBundleCopiesPrivateFilesWithoutHostCommands(t *testing.T) {
+	root := localTestDir(t)
+	bundle := filepath.Join(root, "bundle")
+	if err := os.MkdirAll(filepath.Join(bundle, "credentials"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(bundle, "deploy", "wordpress"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(bundle, "aeris"), "#!/bin/sh\nexit 0\n", 0755)
+	for _, name := range []string{"worker.crt", "worker.key", "ca.crt", "token"} {
+		writeTestFile(t, filepath.Join(bundle, "credentials", name), strings.Repeat("x", 40), 0644)
+	}
+	for _, name := range []string{"compose.yaml", "compose.setup.yaml", "compose.dev.yaml", "Dockerfile", "setup.sh", "deny-git.conf"} {
+		writeTestFile(t, filepath.Join(bundle, "deploy", "wordpress", name), "template", 0644)
+	}
+	paths := installPaths{
+		root:          filepath.Join(root, "install", "aeris-worker"),
+		data:          filepath.Join(root, "data", "aeris-worker"),
+		credentials:   filepath.Join(root, "etc", "aeris-worker", "credentials"),
+		service:       filepath.Join(root, "service", "aeris-worker.service"),
+		updateService: filepath.Join(root, "service", "aeris-worker-update.service"),
+		binLink:       filepath.Join(root, "bin", "aeris"),
+		serviceOS:     "linux",
+	}
+	config := installationConfig{
+		Listen: "0.0.0.0:8081", Version: "v1.2.3", InstallDir: paths.root,
+		DataDir: paths.data, CredentialsDir: paths.credentials, Engine: "docker",
+	}
+	if err := installBundle(bundle, paths, config); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{
+		filepath.Join(paths.root, "aeris"),
+		filepath.Join(paths.credentials, "worker.key"),
+		filepath.Join(paths.root, "config.json"),
+		filepath.Join(paths.root, "deploy", "wordpress", "compose.yaml"),
+		paths.service,
+		paths.updateService,
+		paths.binLink,
+	} {
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("expected installed path %s: %v", path, err)
+		}
+	}
+	for _, path := range []string{paths.data, paths.credentials} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm()&0077 != 0 {
+			t.Errorf("%s is not private: %o", path, info.Mode().Perm())
+		}
+	}
+	info, err := os.Stat(filepath.Join(paths.credentials, "worker.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Errorf("private key mode = %o, want 0600", info.Mode().Perm())
+	}
+}
+
+func TestInstallRefusesExistingDirectory(t *testing.T) {
+	root := localTestDir(t)
+	paths := installPaths{root: filepath.Join(root, "install"), service: filepath.Join(root, "service")}
+	if err := os.MkdirAll(paths.root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(paths.root, "keep")
+	writeTestFile(t, marker, "unchanged", 0600)
+	if err := ensureNewInstall(paths); err == nil {
+		t.Fatal("expected duplicate install to be refused")
+	}
+	if data, err := os.ReadFile(marker); err != nil || string(data) != "unchanged" {
+		t.Fatalf("existing install was modified: %q, %v", data, err)
+	}
+}
+
+func TestInstallRefusesExistingAerisCommandWithoutOverwritingIt(t *testing.T) {
+	root := localTestDir(t)
+	paths := installPaths{
+		root:        filepath.Join(root, "install"),
+		data:        filepath.Join(root, "data"),
+		credentials: filepath.Join(root, "credentials"),
+		service:     filepath.Join(root, "service", "aeris-worker.service"),
+		binLink:     filepath.Join(root, "bin", "aeris"),
+	}
+	writeTestFile(t, paths.binLink, "existing command", 0755)
+	if err := ensureNewInstall(paths); err == nil {
+		t.Fatal("expected an existing aeris command to block installation")
+	}
+	if data, err := os.ReadFile(paths.binLink); err != nil || string(data) != "existing command" {
+		t.Fatalf("existing command was modified: %q, %v", data, err)
+	}
+}
+
+func TestCopyTreeRejectsSymlinks(t *testing.T) {
+	root := localTestDir(t)
+	source, destination := filepath.Join(root, "source"), filepath.Join(root, "destination")
+	if err := os.MkdirAll(source, 0700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(root, "outside")
+	writeTestFile(t, target, "outside", 0600)
+	if err := os.Symlink(target, filepath.Join(source, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyTree(source, destination); err == nil {
+		t.Fatal("copyTree accepted a symlink")
+	}
+	if _, err := os.Lstat(filepath.Join(destination, "link")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("symlink was copied: %v", err)
+	}
+}
+
+func TestServiceStartCallsOnlyUserSystemd(t *testing.T) {
+	paths := installPaths{serviceOS: "linux"}
+	var calls [][]string
+	fake := func(_ context.Context, name string, args ...string) error {
+		calls = append(calls, append([]string{name}, args...))
+		return nil
+	}
+	if err := serviceStart(context.Background(), paths, fake); err != nil {
+		t.Fatal(err)
+	}
+	want := [][]string{
+		{"systemctl", "daemon-reload"},
+		{"systemctl", "enable", "aeris-worker-update.service"},
+		{"systemctl", "enable", "--now", "aeris-worker.service"},
+	}
+	if len(calls) != len(want) {
+		t.Fatalf("calls = %#v, want %#v", calls, want)
+	}
+	for i := range want {
+		if strings.Join(calls[i], " ") != strings.Join(want[i], " ") {
+			t.Errorf("call %d = %#v, want %#v", i, calls[i], want[i])
+		}
+	}
+}
+
+func TestServiceStopDoesNotStopUnrelatedUnits(t *testing.T) {
+	paths := installPaths{serviceOS: "linux"}
+	var calls [][]string
+	fake := func(_ context.Context, name string, args ...string) error {
+		calls = append(calls, append([]string{name}, args...))
+		return nil
+	}
+	if err := serviceStop(context.Background(), paths, fake); err != nil {
+		t.Fatal(err)
+	}
+	want := [][]string{
+		{"systemctl", "is-active", "aeris-worker.service"},
+		{"systemctl", "stop", "aeris-worker.service"},
+	}
+	if len(calls) != len(want) {
+		t.Fatalf("calls = %#v, want %#v", calls, want)
+	}
+	for i := range want {
+		if strings.Join(calls[i], " ") != strings.Join(want[i], " ") {
+			t.Errorf("call %d = %#v, want %#v", i, calls[i], want[i])
+		}
+	}
+}
+
+func TestServiceDisableStopsAndDisablesOnlyAerisUnit(t *testing.T) {
+	paths := installPaths{serviceOS: "linux"}
+	var calls [][]string
+	fake := func(_ context.Context, name string, args ...string) error {
+		calls = append(calls, append([]string{name}, args...))
+		return nil
+	}
+	if err := serviceDisable(context.Background(), paths, fake); err != nil {
+		t.Fatal(err)
+	}
+	want := [][]string{
+		{"systemctl", "stop", "aeris-worker-update.service"},
+		{"systemctl", "disable", "aeris-worker-update.service"},
+		{"systemctl", "is-active", "aeris-worker.service"},
+		{"systemctl", "stop", "aeris-worker.service"},
+		{"systemctl", "disable", "aeris-worker.service"},
+	}
+	if len(calls) != len(want) {
+		t.Fatalf("calls = %#v, want %#v", calls, want)
+	}
+	for i := range want {
+		if strings.Join(calls[i], " ") != strings.Join(want[i], " ") {
+			t.Errorf("call %d = %#v, want %#v", i, calls[i], want[i])
+		}
+	}
+}
+
+func TestContainerEngineCheckUsesRootServiceEnvironmentAndCompose(t *testing.T) {
+	config := installationConfig{
+		Engine: "docker", Path: "/usr/bin:/usr/local/bin", Home: "/root",
+	}
+	var calls [][]string
+	err := checkContainerEngineWith(context.Background(), config, func(_ context.Context, engine string, args, environment []string) ([]byte, error) {
+		calls = append(calls, append([]string{engine}, args...))
+		if strings.Join(environment, "\n") != "PATH=/usr/bin:/usr/local/bin\nHOME=/root" {
+			t.Errorf("engine environment = %#v", environment)
+		}
+		return nil, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := [][]string{{"docker", "info"}, {"docker", "compose", "version"}}
+	if strings.Join(flattenCalls(calls), "|") != strings.Join(flattenCalls(want), "|") {
+		t.Fatalf("engine checks = %#v, want %#v", calls, want)
+	}
+}
+
+func TestContainerEngineCheckReportsUnavailableRootDaemon(t *testing.T) {
+	config := installationConfig{Engine: "docker", Path: "/usr/bin", Home: "/root"}
+	err := checkContainerEngineWith(context.Background(), config, func(_ context.Context, _ string, args, _ []string) ([]byte, error) {
+		if strings.Join(args, " ") != "info" {
+			t.Fatalf("unexpected check after daemon failure: %v", args)
+		}
+		return []byte("daemon socket unavailable"), errors.New("exit status 1")
+	})
+	if err == nil || !strings.Contains(err.Error(), "root boot service") || !strings.Contains(err.Error(), "daemon socket unavailable") {
+		t.Fatalf("daemon error = %v; want actionable service-context failure", err)
+	}
+}
+
+func TestServicePATHExcludesUserWritableCallerDirectories(t *testing.T) {
+	untrusted := localTestDir(t)
+	path := serviceSearchPath(untrusted + string(os.PathListSeparator) + "/usr/bin")
+	for _, directory := range filepath.SplitList(path) {
+		if directory == untrusted || !rootOwnedPath(directory) {
+			t.Fatalf("unsafe directory included in root service PATH: %s (%s)", directory, path)
+		}
+	}
+	if _, err := findServiceExecutable("sh", path); err != nil {
+		t.Fatalf("safe system executable not found: %v", err)
+	}
+}
+
+func flattenCalls(calls [][]string) []string {
+	var flattened []string
+	for _, call := range calls {
+		flattened = append(flattened, strings.Join(call, " "))
+	}
+	return flattened
+}
+
+func localTestDir(t *testing.T) string {
+	t.Helper()
+	dir, err := os.MkdirTemp(".", ".install-test-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err = filepath.Abs(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return dir
+}
+
+func writeTestFile(t *testing.T, path, value string, mode os.FileMode) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(value), mode); err != nil {
+		t.Fatal(err)
+	}
+}

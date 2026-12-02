@@ -37,8 +37,16 @@ func TestConnectorOwnsOnlyItsChildAndRestoresDesiredState(t *testing.T) {
 	}
 	t.Cleanup(func() { manager.Close() })
 	status, err := manager.Configure(testTunnel, testToken(testTunnel))
-	if err != nil || !status.Running || status.TunnelID != testTunnel {
+	if err != nil || !status.Running || !status.Enabled || status.TunnelID != testTunnel {
 		t.Fatalf("configure status=%+v err=%v", status, err)
+	}
+	if _, err := manager.Forget(testTunnel); !errors.Is(err, ErrConflict) {
+		t.Fatal("an enabled connector must not be forgotten")
+	}
+	pid := manager.cmd.Process.Pid
+	status, err = manager.Configure(testTunnel, testToken(testTunnel))
+	if err != nil || !status.Running || manager.cmd.Process.Pid != pid {
+		t.Fatal("repeated configuration of the same running connector must not restart it")
 	}
 	arguments, err := os.ReadFile(argsFile)
 	if err != nil || !strings.Contains(string(arguments), "--token-file\n") || strings.Contains(string(arguments), testToken(testTunnel)) {
@@ -63,7 +71,7 @@ func TestConnectorOwnsOnlyItsChildAndRestoresDesiredState(t *testing.T) {
 		t.Fatal("saved enabled connector did not resume")
 	}
 	status, err = restored.Stop(testTunnel)
-	if err != nil || status.Running {
+	if err != nil || status.Running || status.Enabled {
 		t.Fatalf("stop status=%+v err=%v", status, err)
 	}
 	disabled, err := New(context.Background(), root)
@@ -71,8 +79,21 @@ func TestConnectorOwnsOnlyItsChildAndRestoresDesiredState(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer disabled.Close()
-	if disabled.Status().Running {
+	if disabled.Status().Running || disabled.Status().Enabled {
 		t.Fatal("explicitly stopped connector resumed")
+	}
+	if _, err := disabled.Forget("22345678-1234-1234-1234-123456789abc"); !errors.Is(err, ErrConflict) {
+		t.Fatal("a different deployment must not forget this connector")
+	}
+	status, err = disabled.Forget(testTunnel)
+	if err != nil || status.Enabled || status.Running || status.TunnelID != "" {
+		t.Fatalf("forget status=%+v err=%v", status, err)
+	}
+	if _, err := disabled.Forget(testTunnel); err != nil {
+		t.Fatalf("forget should be safe to repeat: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".cloudflare-token")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("forgotten connector credential remains")
 	}
 }
 

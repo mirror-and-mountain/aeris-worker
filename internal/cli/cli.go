@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 
 	"github.com/mirror-and-mountain/aeris-worker/internal/api"
@@ -12,7 +13,7 @@ import (
 	"github.com/mirror-and-mountain/aeris-worker/internal/sites"
 )
 
-const version = "dev"
+var version = "dev"
 
 func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
@@ -29,6 +30,22 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 0
 	case "serve":
 		return runServer(ctx, args[1:], stdout, stderr)
+	case "install":
+		return runInstall(ctx, args[1:], os.Stdin, stdout, stderr)
+	case "run":
+		return runInstalledService(args[1:], stdout, stderr)
+	case "serve-installed":
+		return serveInstalled(ctx, args[1:], stdout, stderr)
+	case "update-executor":
+		return runUpdateExecutor(ctx, args[1:], stdout, stderr)
+	case "stop":
+		return stopInstalledService(args[1:], stdout, stderr)
+	case "update":
+		return runUpdate(ctx, args[1:], os.Stdin, stdout, stderr)
+	case "decommission":
+		return runDecommission(ctx, args[1:], os.Stdin, stdout, stderr)
+	case "uninstall":
+		return runUninstall(ctx, args[1:], os.Stdin, stdout, stderr)
 	case "site":
 		return runSite(ctx, args[1:], os.Stdin, stdout, stderr)
 	default:
@@ -42,7 +59,14 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, `Usage: aeris <command>
 
 Commands:
+  install   Install this bundle as a host-wide system service
+  run       Start the installed worker service
+  stop      Stop the installed worker service
+  update    Build and install a tagged source release
+  decommission  Stop only managed site containers; keep site data
+  uninstall Remove the worker installation; keep site data
   serve     Start the private manager API
+  update-executor  Run a durable service-managed update operation
   site      Create and manage development sites
   help      Show this help
   version   Show version information`)
@@ -90,7 +114,23 @@ func runServer(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		fmt.Fprintf(stderr, "Error initializing managed connector: %v\n", err)
 		return 1
 	}
-	err = api.Serve(workerCtx, *address, api.WithConnector(token, connector, api.NewHandler(token, manager)), tlsConfig)
+	var updater api.WorkerUpdateService = unavailableUpdater{}
+	if os.Getenv("AERIS_INSTALL_DIR") != "" {
+		paths, config, loadErr := loadInstallation()
+		if loadErr != nil {
+			cancel()
+			_ = connector.Close()
+			_ = manager.Close()
+			fmt.Fprintf(stderr, "Error configuring remote updates: %v\n", loadErr)
+			return 1
+		}
+		updater = &installedUpdater{paths: paths, config: config}
+	}
+	mutationGate := api.NewMutationGate(updater)
+	handler := api.NewHandlerWithGate(token, manager, updater, mutationGate)
+	err = api.Serve(workerCtx, *address, api.WithConnector(token, connector, handler, mutationGate), tlsConfig, func(bound net.Addr) {
+		fmt.Fprintf(stdout, "Aeris API listening on %s\n", bound)
+	})
 	cancel()
 	connectorErr := connector.Close()
 	closeErr := manager.Close()

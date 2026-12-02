@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/mirror-and-mountain/aeris-worker/internal/sites"
@@ -53,6 +54,16 @@ func (*fakeSites) Get(slug string) (sites.Site, error) {
 
 func (*fakeSites) RefreshWordPressInformation(slug string) (sites.Site, error) {
 	return sites.Site{Slug: slug, Title: "WordPress title", Status: "ready"}, nil
+}
+
+func (*fakeSites) CreateWordPressAdministrator(_ string, req sites.WordPressAdministratorRequest) error {
+	if req.Username == "existing" {
+		return sites.ErrWordPressUserExists
+	}
+	if req.Password == "" {
+		return sites.ErrInvalid
+	}
+	return nil
 }
 
 func (*fakeSites) List() ([]sites.Site, error) {
@@ -146,8 +157,38 @@ func TestWordPressRefreshRequiresAuthentication(t *testing.T) {
 		if response.Code != tc.status {
 			t.Fatalf("status = %d, want %d", response.Code, tc.status)
 		}
+
 		if tc.status == http.StatusOK && !bytes.Contains(response.Body.Bytes(), []byte(`"title":"WordPress title"`)) {
 			t.Fatalf("unexpected response %s", response.Body.String())
+		}
+
+	}
+}
+
+func TestWordPressAdministratorRequiresAuthenticationAndStrictJSON(t *testing.T) {
+	handler := NewHandler("test-token", &fakeSites{})
+	for _, tc := range []struct {
+		auth, body string
+		status     int
+	}{
+		{"", `{"username":"new","email":"new@example.test","password":"temporary-password"}`, http.StatusUnauthorized},
+		{"Bearer test-token", `{"username":"new","email":"new@example.test","password":"temporary-password"}`, http.StatusCreated},
+		{"Bearer test-token", `{"username":"existing","email":"new@example.test","password":"temporary-password"}`, http.StatusConflict},
+		{"Bearer test-token", `{"username":"new","password":"temporary-password","role":"editor"}`, http.StatusBadRequest},
+		{"Bearer test-token", `{"username":"new","password":"temporary-password"} {}`, http.StatusBadRequest},
+	} {
+		request := httptest.NewRequest(http.MethodPost, "/v1/sites/example/wordpress-administrators", bytes.NewBufferString(tc.body))
+		request.Header.Set("Authorization", tc.auth)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != tc.status {
+			t.Fatalf("status = %d, want %d", response.Code, tc.status)
+		}
+		if strings.Contains(response.Body.String(), "temporary-password") {
+			t.Fatal("API response exposed administrator password")
+		}
+		if tc.status == http.StatusConflict && !bytes.Contains(response.Body.Bytes(), []byte(`"error":"wordpress_user_exists"`)) {
+			t.Fatal("duplicate account error was not distinguished")
 		}
 	}
 }

@@ -2,8 +2,11 @@ package sites
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -14,6 +17,84 @@ type wordPressRunner struct {
 	calls    int
 	args     []string
 	deadline bool
+	input    []byte
+	env      []string
+}
+
+func (r *wordPressRunner) RunInput(ctx context.Context, _ string, args, env []string, input io.Reader, output io.Writer) error {
+	r.calls++
+	r.args = append([]string(nil), args...)
+	r.env = append([]string(nil), env...)
+	r.input, _ = io.ReadAll(input)
+	_, r.deadline = ctx.Deadline()
+	if r.err != nil {
+		return r.err
+	}
+	_, err := io.WriteString(output, r.output)
+	return err
+}
+
+func TestCreateWordPressAdministrator(t *testing.T) {
+	runner := &wordPressRunner{output: `{"status":"created"}`}
+	m := newTestManager(t, runner)
+	req := validRequest(t)
+	if _, err := m.Create(req); err != nil {
+		t.Fatal(err)
+	}
+	m.jobs.Wait()
+	admin := WordPressAdministratorRequest{Username: "new-admin", Email: "new@example.test", Password: "secret-password-123"}
+	if err := m.CreateWordPressAdministrator(req.Slug, admin); err != nil {
+		t.Fatal(err)
+	}
+	var sent WordPressAdministratorRequest
+	if err := json.Unmarshal(runner.input, &sent); err != nil || sent != admin {
+		t.Fatal("administrator details were not passed through standard input")
+	}
+	if !runner.deadline || !contains(runner.args, "wordpress") || !contains(runner.args, "--skip-plugins") ||
+		strings.Contains(strings.Join(runner.args, " "), admin.Password) || strings.Contains(strings.Join(runner.env, " "), admin.Password) {
+		t.Fatal("password was exposed in command arguments or environment, or command was not bounded")
+	}
+	data, err := os.ReadFile(filepath.Join(m.root, req.Slug, "site.json"))
+	if err != nil || strings.Contains(string(data), admin.Password) {
+		t.Fatal("administrator password was persisted")
+	}
+	for _, tc := range []struct {
+		output string
+		want   error
+	}{
+		{`{"status":"exists"}`, ErrWordPressUserExists},
+		{`{"status":"invalid"}`, ErrInvalid},
+	} {
+		runner.output = tc.output
+		if err := m.CreateWordPressAdministrator(req.Slug, admin); !errors.Is(err, tc.want) {
+			t.Fatalf("output %s: %v", tc.output, err)
+		}
+	}
+	runner.output = `{"status":"unexpected"}`
+	if err := m.CreateWordPressAdministrator(req.Slug, admin); err == nil || !strings.Contains(err.Error(), "not confirmed") {
+		t.Fatalf("unexpected output should be uncertain: %v", err)
+	}
+	runner.err = errors.New("secret-password-123")
+	if err := m.CreateWordPressAdministrator(req.Slug, admin); err == nil || strings.Contains(err.Error(), admin.Password) {
+		t.Fatal("command error exposed a password")
+	}
+	runner.err = nil
+	calls := runner.calls
+	for _, invalid := range []WordPressAdministratorRequest{
+		{Username: "name", Email: "new@example.test", Password: "short"},
+		{Username: "name\nother", Email: "new@example.test", Password: admin.Password},
+		{Username: "name", Email: "invalid", Password: admin.Password},
+	} {
+		if err := m.CreateWordPressAdministrator(req.Slug, invalid); !errors.Is(err, ErrInvalid) || runner.calls != calls {
+			t.Fatalf("invalid input accepted: %v", err)
+		}
+	}
+	if _, err := m.Operate(req.Slug, "stop"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.CreateWordPressAdministrator(req.Slug, admin); !errors.Is(err, ErrConflict) || runner.calls != calls {
+		t.Fatalf("stopped site accepted administrator creation: %v", err)
+	}
 }
 
 func (r *wordPressRunner) Run(ctx context.Context, _ string, args, _ []string, output io.Writer) error {
