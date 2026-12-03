@@ -433,6 +433,71 @@ Changing WordPress does not change DNS, certificates or ingress; remove the
 old route before changing the URL. Reapply managed environment configuration
 after an address change.
 
+### Backup and restore API
+
+Authenticated `GET /v1/worker` advertises `restores_supported` and
+`backup_keep_stopped_supported`; clients must check these before migration.
+
+Authenticated `POST /v1/sites/{slug}/backups` accepts an `operation_id` UUID
+and optional `keep_stopped` (default false). A migration must set
+`keep_stopped:true`: WordPress, development tools and SSH remain stopped from
+the snapshot through cutover. Check that the operation succeeded and the site
+is `stopped`; stopping it separately after an ordinary backup leaves a write
+window. Reusing an operation ID with different options conflicts.
+
+Restore uploads use `PUT /v1/restores/{operation_id}/bundle`, with raw gzip
+bytes and `X-Backup-Size` and lowercase `X-Backup-SHA256` headers. The worker
+verifies both before publishing a private bundle and returns
+`{"operation_id":"...","size":123,"sha256":"..."}`. Compressed uploads are
+limited to 10 GiB; extraction is limited to 100 GiB and one million entries.
+Identical uploads are idempotent. `POST /v1/sites/{slug}/restores` accepts
+`{"operation_id":"...","size":123,"sha256":"..."}` and returns HTTP 202.
+Poll `GET /v1/sites/{slug}/restores/{operation_id}` for `operation_id`,
+`site_slug`, `state` (`queued`, `running`, `succeeded`, `failed`), `phase`
+and a sanitized `error`. Existing destinations must be ready. Same-site
+environment clones may have a different source environment; the theme and
+worker-local site group must match.
+
+For a new destination, add `create` containing `theme_slug`, `environment`,
+`title`, optional `public_url` and `managed_ingress`, and, for staging or
+production, `source_site_slug` naming the ready destination development root.
+When the managed ingress hostname differs from the current public URL, supply
+`managed_ingress_hostname` to preserve the separately owned vanity hostname;
+otherwise it defaults to the public URL's hostname. The field requires
+`managed_ingress:true` and a valid lowercase DNS hostname.
+The worker assigns a port and fresh database/project credentials without a
+repository or Composer setup; SSH is disabled. A missing public URL yields
+`http://localhost:<port>`. Public URLs require the worker opt-in described
+below. New siblings must match their root's theme and occupy an unused slot.
+Cross-worker moves must restore the development root first and preserve the
+environment site slugs; the portal orchestrates stopping source sites and
+cutover. The worker does not delete source sites.
+
+The worker preserves the destination URL, database credentials and worker
+sync/SSH identity, restores the source table prefix and Meros `APP_KEY`, and
+uses WP-CLI serialization-aware URL replacement while deliberately leaving
+`guid` unchanged. Source infrastructure configuration is not executed or
+copied. Review application-specific settings and reapply managed environment
+configuration after a move. The portal must capture a safety backup before
+overwriting an existing destination.
+
+Operation journals survive bundle deletion; an identical retry returns the
+original status and never reruns SQL, while differing payloads conflict.
+`DELETE /v1/restores/{operation_id}/bundle` removes a settled upload, retaining
+its tombstone; active operations cannot be deleted. Failed or interrupted
+restores fence the site as failed and are never automatically replayed; inspect
+the private restore log and retained previous files before manual recovery.
+Protect operation journals, bundles, logs and previous files as sensitive data.
+Repeating a failed operation returns the same failure; a new restore cannot
+overwrite a failed site, and `create` cannot reuse its existing slug. There is
+no API to clear this fence. Keep the migration source stopped, retain the
+safety backup, and have an operator inspect and recover the partial destination.
+If an operator explicitly decides a newly created destination can be discarded,
+first remove and confirm its managed ingress and any dependent children, then
+purge that **destination** (which destroys its files and database) and submit a
+new operation UUID. Only restart a stopped source after verifying cutover has
+not left another writable copy or an active destination route.
+
 If creation sets `managed_ingress: true`, deletion is refused until the caller
 has independently verified removal of that hostname's DNS and ingress and sent
 `DELETE /v1/sites/{slug}/ingress` with
@@ -651,9 +716,11 @@ make build
 
 Docker integration tests remain opt-in: `AERIS_DOCKER_ADDRESS_SMOKE=1`,
 `AERIS_DOCKER_SYNC_SMOKE=1` with `AERIS_DOCKER_FRAMEWORK_SOURCE` pointing to
-the actual Meros framework source, and `AERIS_TEST_REAL_COMPOSE=1` for the
-Podman lifecycle integration. These tests create disposable resources and
-require an appropriate running engine; ordinary Go tests do not.
+the actual Meros framework source, `AERIS_DOCKER_RESTORE_SMOKE=1` for
+disposable MariaDB/WordPress restore (including a WordPress download), and
+`AERIS_TEST_REAL_COMPOSE=1` for the Podman lifecycle integration. These tests
+create disposable resources and require an appropriate running engine;
+ordinary Go tests do not.
 
 ## Planned environment secrets
 

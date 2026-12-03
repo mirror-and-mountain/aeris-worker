@@ -399,6 +399,12 @@ func ValidateWorkerDataDirectory(root string) error {
 			lockFound = true
 			continue
 		}
+		if entry.Name() == ".restores" {
+			if !entryInfo.IsDir() || entryInfo.Mode()&os.ModeSymlink != 0 || entryInfo.Mode().Perm()&0077 != 0 {
+				return errors.New("restore directory must be private and real")
+			}
+			continue
+		}
 		if !entryInfo.IsDir() || entryInfo.Mode()&os.ModeSymlink != 0 || !slugPattern.MatchString(entry.Name()) {
 			return fmt.Errorf("data directory contains an unrelated or unsafe entry: %s", entry.Name())
 		}

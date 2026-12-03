@@ -8,6 +8,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -34,6 +36,29 @@ type SiteService interface {
 	EnvironmentSyncStatus(string, string) (sites.EnvironmentSyncStatus, error)
 	RestoreEnvironmentSync(string, string) (sites.EnvironmentSyncStatus, error)
 	CancelEnvironmentSync(string, string, sites.EnvironmentSyncCancelRequest) (sites.EnvironmentSyncStatus, error)
+}
+
+type backupService interface {
+	StartBackup(string, string) (sites.BackupStatus, error)
+	BackupStatus(string, string) (sites.BackupStatus, error)
+	OpenBackup(string, string) (*os.File, sites.BackupStatus, error)
+	DeleteBackup(string, string) error
+}
+
+type backupOptionsService interface {
+	StartBackupWithOptions(string, string, bool) (sites.BackupStatus, error)
+}
+
+type restoreService interface {
+	UploadRestore(string, int64, string, io.Reader) (sites.RestoreReceipt, error)
+	DeleteRestoreBundle(string) error
+	StartRestore(string, sites.RestoreRequest) (sites.RestoreStatus, error)
+	RestoreStatus(string, string) (sites.RestoreStatus, error)
+}
+
+type backupRestoreCapabilities interface {
+	RestoreSupported() bool
+	BackupKeepStoppedSupported() bool
 }
 
 type UpdateStatus struct {
@@ -222,7 +247,14 @@ func NewHandlerWithGate(token string, service SiteService, updater WorkerUpdateS
 		}
 	}
 	mux.HandleFunc("GET /v1/worker", authorized(func(w http.ResponseWriter, _ *http.Request) {
-		response := map[string]any{"service": "aeris-worker", "api_version": "1"}
+		response := map[string]any{"service": "aeris-worker", "api_version": "1", "restores_supported": false, "backup_keep_stopped_supported": false}
+		if capabilities, ok := service.(backupRestoreCapabilities); ok {
+			_, hasRestores := service.(restoreService)
+			_, hasBackups := service.(backupOptionsService)
+			_, hasBackupService := service.(backupService)
+			response["restores_supported"] = hasRestores && capabilities.RestoreSupported()
+			response["backup_keep_stopped_supported"] = hasBackups && hasBackupService && capabilities.BackupKeepStoppedSupported()
+		}
 		if updater != nil {
 			supported, reason := updater.UpdateSupport()
 			response["version"] = updater.WorkerVersion()
@@ -427,6 +459,145 @@ func NewHandlerWithGate(token string, service SiteService, updater WorkerUpdateS
 			return
 		}
 		writeJSON(w, http.StatusOK, result)
+	}))
+	mux.HandleFunc("POST /v1/sites/{slug}/backups", authorized(func(w http.ResponseWriter, r *http.Request) {
+		backups, ok := service.(backupService)
+		if !ok {
+			http.Error(w, "Backup service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		var request struct {
+			OperationID string `json:"operation_id"`
+			KeepStopped bool   `json:"keep_stopped"`
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&request) != nil || decoder.Decode(&struct{}{}) != io.EOF {
+			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+			return
+		}
+		var status sites.BackupStatus
+		var err error
+		if options, ok := service.(backupOptionsService); ok {
+			status, err = options.StartBackupWithOptions(r.PathValue("slug"), request.OperationID, request.KeepStopped)
+		} else if request.KeepStopped {
+			http.Error(w, "Migration backup unavailable", http.StatusServiceUnavailable)
+			return
+		} else {
+			status, err = backups.StartBackup(r.PathValue("slug"), request.OperationID)
+		}
+		if err != nil {
+			siteError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, status)
+	}))
+	mux.HandleFunc("PUT /v1/restores/{operation}/bundle", authorized(func(w http.ResponseWriter, r *http.Request) {
+		restores, ok := service.(restoreService)
+		if !ok {
+			http.Error(w, "Restore service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		size, err := strconv.ParseInt(r.Header.Get("X-Backup-Size"), 10, 64)
+		if err != nil || size <= 0 || size > sites.MaxRestoreBundleSize {
+			http.Error(w, "Invalid backup size", http.StatusBadRequest)
+			return
+		}
+		receipt, err := restores.UploadRestore(r.PathValue("operation"), size, r.Header.Get("X-Backup-SHA256"), r.Body)
+		if err != nil {
+			siteError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, receipt)
+	}))
+	mux.HandleFunc("DELETE /v1/restores/{operation}/bundle", authorized(func(w http.ResponseWriter, r *http.Request) {
+		restores, ok := service.(restoreService)
+		if !ok {
+			http.Error(w, "Restore service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if err := restores.DeleteRestoreBundle(r.PathValue("operation")); err != nil {
+			siteError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	mux.HandleFunc("POST /v1/sites/{slug}/restores", authorized(func(w http.ResponseWriter, r *http.Request) {
+		restores, ok := service.(restoreService)
+		if !ok {
+			http.Error(w, "Restore service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		var request sites.RestoreRequest
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&request) != nil || decoder.Decode(&struct{}{}) != io.EOF {
+			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+			return
+		}
+		status, err := restores.StartRestore(r.PathValue("slug"), request)
+		if err != nil {
+			siteError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, status)
+	}))
+	mux.HandleFunc("GET /v1/sites/{slug}/restores/{operation}", authorized(func(w http.ResponseWriter, r *http.Request) {
+		restores, ok := service.(restoreService)
+		if !ok {
+			http.Error(w, "Restore service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		status, err := restores.RestoreStatus(r.PathValue("slug"), r.PathValue("operation"))
+		if err != nil {
+			siteError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, status)
+	}))
+	mux.HandleFunc("GET /v1/sites/{slug}/backups/{operation}", authorized(func(w http.ResponseWriter, r *http.Request) {
+		backups, ok := service.(backupService)
+		if !ok {
+			http.Error(w, "Backup service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		status, err := backups.BackupStatus(r.PathValue("slug"), r.PathValue("operation"))
+		if err != nil {
+			siteError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, status)
+	}))
+	mux.HandleFunc("GET /v1/sites/{slug}/backups/{operation}/bundle", authorized(func(w http.ResponseWriter, r *http.Request) {
+		backups, ok := service.(backupService)
+		if !ok {
+			http.Error(w, "Backup service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		file, status, err := backups.OpenBackup(r.PathValue("slug"), r.PathValue("operation"))
+		if err != nil {
+			siteError(w, err)
+			return
+		}
+		defer file.Close()
+		w.Header().Set("Content-Type", "application/gzip")
+		w.Header().Set("Content-Length", strconv.FormatInt(status.Size, 10))
+		w.Header().Set("Cache-Control", "no-store")
+		if _, err := io.Copy(w, file); err != nil {
+			slog.Error("Backup transfer interrupted", "operation", status.OperationID, "error", err)
+		}
+	}))
+	mux.HandleFunc("DELETE /v1/sites/{slug}/backups/{operation}", authorized(func(w http.ResponseWriter, r *http.Request) {
+		backups, ok := service.(backupService)
+		if !ok {
+			http.Error(w, "Backup service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if err := backups.DeleteBackup(r.PathValue("slug"), r.PathValue("operation")); err != nil {
+			siteError(w, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	}))
 	mux.HandleFunc("POST /v1/sites/{slug}/environment-sync", authorized(func(w http.ResponseWriter, r *http.Request) {
 		if service == nil {

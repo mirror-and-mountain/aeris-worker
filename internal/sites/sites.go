@@ -243,6 +243,14 @@ func newManagerWithWorkerLock(ctx context.Context, root, templates, engine strin
 		m.Close()
 		return nil, err
 	}
+	if err := m.recoverBackups(); err != nil {
+		m.Close()
+		return nil, err
+	}
+	if err := m.recoverRestores(); err != nil {
+		m.Close()
+		return nil, err
+	}
 	if err := m.recoverPortalSyncs(); err != nil {
 		m.Close()
 		return nil, err
@@ -567,7 +575,7 @@ func (m *Manager) listLocked() ([]Site, error) {
 	}
 	sites := make([]Site, 0)
 	for _, entry := range entries {
-		if !entry.IsDir() || entry.Name() == ".environment-sync" {
+		if !entry.IsDir() || entry.Name() == ".environment-sync" || entry.Name() == ".restores" {
 			continue
 		}
 		rec, err := m.readRecord(entry.Name())
