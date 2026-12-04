@@ -20,9 +20,13 @@ type fakeRunner struct {
 	err  error
 }
 
-func (r *fakeRunner) Run(_ context.Context, _ string, args []string, env []string, _ io.Writer) error {
+func (r *fakeRunner) Run(_ context.Context, _ string, args []string, env []string, output io.Writer) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if contains(args, "ps") && contains(args, "--format") {
+		_, err := io.WriteString(output, healthyRuntimeJSON)
+		return errors.Join(r.err, err)
+	}
 	r.envs = append(r.envs, env)
 	r.args = append(r.args, append([]string(nil), args...))
 	return r.err
@@ -263,6 +267,38 @@ func TestContainerReadinessUsesProjectContainerAndDoesNotPassWorkerToken(t *test
 	}
 	if contains(runner.envs[0], "AERIS_API_TOKEN=a-secret-worker-token-that-is-long-enough") {
 		t.Fatal("worker token was passed to container readiness command")
+	}
+}
+
+func TestManagedEnvironmentMetadata(t *testing.T) {
+	t.Setenv("AERIS_MANAGED", "false")
+	t.Setenv("AERIS_ENVIRONMENT_TYPE", "incorrect-host-value")
+	m := newTestManager(t, &fakeRunner{})
+	for _, tc := range []struct {
+		environment string
+		want        string
+	}{
+		{"", "dev"},
+		{"development", "dev"},
+		{"staging", "stage"},
+		{"production", "production"},
+	} {
+		t.Run(tc.environment, func(t *testing.T) {
+			env := m.environment(record{Site: Site{Environment: tc.environment}}, Request{})
+			if !contains(env, "AERIS_MANAGED=true") || !contains(env, "AERIS_ENVIRONMENT_TYPE="+tc.want) {
+				t.Fatalf("managed environment metadata missing for %q", tc.environment)
+			}
+			if contains(env, "AERIS_MANAGED=false") || contains(env, "AERIS_ENVIRONMENT_TYPE=incorrect-host-value") {
+				t.Fatal("worker-host metadata leaked into the site environment")
+			}
+			original := tc.environment
+			if original == "" {
+				original = "development"
+			}
+			if !contains(env, "SITE_ENVIRONMENT="+original) {
+				t.Fatal("existing Meros environment name changed")
+			}
+		})
 	}
 }
 

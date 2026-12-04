@@ -57,6 +57,7 @@ func TestEnvironmentAddressAndIngressAPIValidation(t *testing.T) {
 
 func TestPortalAutomationAndSyncAPI(t *testing.T) {
 	handler := NewHandler("test-token", &fakeSites{})
+	selectionRequest := `{"operation_id":"12345678-1234-4234-8234-123456789abc","source":"development","destination":"staging","selection":{"theme":true,"plugins":false,"uploads":false,"database":false,"tables":[]}}`
 	for _, tc := range []struct {
 		method, path, body string
 		want               int
@@ -66,7 +67,8 @@ func TestPortalAutomationAndSyncAPI(t *testing.T) {
 		{"PUT", "/v1/sites/example/ssh/automation", `{"public_key":"key","private_key":"secret"}`, 400},
 		{"PUT", "/v1/sites/example/ssh/automation", `{"public_key":"key"} {}`, 400},
 		{"PUT", "/v1/sites/example/ssh/automation", `{}`, 400},
-		{"POST", "/v1/sites/example/environment-sync", `{"operation_id":"12345678-1234-4234-8234-123456789abc","source":"development","destination":"staging","private_key":"secret","temporary_ssh":true}`, 202},
+		{"POST", "/v1/sites/example/environment-sync", selectionRequest, 202},
+		{"POST", "/v1/sites/example/environment-sync", `{"operation_id":"12345678-1234-4234-8234-123456789abc","source":"development","destination":"staging","private_key":"secret","temporary_ssh":true}`, 400},
 		{"POST", "/v1/sites/example/environment-sync", `{"operation_id":"uuid","command":"whoami"}`, 400},
 		{"POST", "/v1/sites/example/environment-sync", `{"operation_id":"uuid"} {}`, 400},
 		{"POST", "/v1/sites/example/environment-sync", `{}`, 400},
@@ -99,9 +101,39 @@ func TestPortalAutomationAndSyncAPI(t *testing.T) {
 			if authorized && want == 200 && strings.HasSuffix(tc.path, "/ssh/automation") && !strings.Contains(response.Body.String(), `"automation_fingerprint":`) {
 				t.Fatal("automation response missing fingerprint")
 			}
-			if authorized && want == 202 && (!strings.Contains(response.Body.String(), `"error":null`) || !strings.Contains(response.Body.String(), `"ssh_restored":false`)) {
+			if authorized && want == 202 && (!strings.Contains(response.Body.String(), `"error":null`) || !strings.Contains(response.Body.String(), `"ssh_restored":true`)) {
 				t.Fatal("sync response does not match contract")
 			}
 		}
+	}
+}
+
+type tableFakeSites struct{ fakeSites }
+
+func (tableFakeSites) EnvironmentTables(_, _ string) ([]string, error) {
+	return []string{"wp_options", "wp_posts"}, nil
+}
+func (tableFakeSites) SiteTables(string) ([]string, error) {
+	return []string{"wp_options", "wp_posts"}, nil
+}
+func (tableFakeSites) SelectiveSyncSupported() bool { return true }
+
+func TestNativeSyncCapabilitiesAndTableListAPI(t *testing.T) {
+	handler := NewHandler("test-token", &tableFakeSites{})
+	workerRequest := httptest.NewRequest("GET", "/v1/worker", nil)
+	workerRequest.Header.Set("Authorization", "Bearer test-token")
+	workerResponse := httptest.NewRecorder()
+	handler.ServeHTTP(workerResponse, workerRequest)
+	if workerResponse.Code != 200 || !strings.Contains(workerResponse.Body.String(), `"selective_sync_supported":true`) ||
+		!strings.Contains(workerResponse.Body.String(), `/v1/sites/{slug}/tables`) {
+		t.Fatalf("native sync capabilities = %d %s", workerResponse.Code, workerResponse.Body.String())
+	}
+
+	tablesRequest := httptest.NewRequest("GET", "/v1/sites/stage/tables", nil)
+	tablesRequest.Header.Set("Authorization", "Bearer test-token")
+	tablesResponse := httptest.NewRecorder()
+	handler.ServeHTTP(tablesResponse, tablesRequest)
+	if tablesResponse.Code != 200 || tablesResponse.Body.String() != "{\"tables\":[\"wp_options\",\"wp_posts\"]}\n" {
+		t.Fatalf("table list = %d %s", tablesResponse.Code, tablesResponse.Body.String())
 	}
 }

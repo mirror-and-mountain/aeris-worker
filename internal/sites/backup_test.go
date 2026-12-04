@@ -34,6 +34,11 @@ func (r *backupRunner) Run(_ context.Context, _ string, args, _ []string, output
 
 func (r *backupRunner) RunSplit(_ context.Context, _ string, args, _ []string, output, _ io.Writer) error {
 	r.mu.Lock()
+	if contains(args, "ps") && contains(args, "--format") {
+		defer r.mu.Unlock()
+		_, err := io.WriteString(output, healthyRuntimeJSON)
+		return err
+	}
 	r.commands = append(r.commands, strings.Join(args, " "))
 	r.mu.Unlock()
 	if r.started != nil {

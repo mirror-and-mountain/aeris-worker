@@ -12,6 +12,8 @@ services:
       mariadb:
         condition: service_healthy
     environment:
+      AERIS_MANAGED: "true"
+      AERIS_ENVIRONMENT_TYPE: ${AERIS_ENVIRONMENT_TYPE:-dev}
       GIT_TERMINAL_PROMPT: "0"
       GIT_CONFIG_NOSYSTEM: "1"
       GIT_CONFIG_GLOBAL: /dev/null

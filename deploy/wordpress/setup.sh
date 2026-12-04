@@ -109,6 +109,7 @@ if ! printf '%s\n' "$MARIADB_PASSWORD" | wp config create \
     exit 1
 fi
 echo "WordPress configuration created."
+sh /etc/entrypoint.d/20-aeris-wordpress.sh
 
 case "$SITE_URL" in
     https://*)

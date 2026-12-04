@@ -2,648 +2,611 @@ package sites
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"reflect"
-	"regexp"
 	"strings"
 	"sync"
 	"testing"
 	"time"
-
-	"golang.org/x/crypto/ssh"
 )
 
-type portalSyncRunner struct {
+type nativeSyncRunner struct {
 	fakeRunner
-	stateMu      sync.Mutex
-	running      map[string]bool
-	sshCalls     int
-	failCommand  bool
-	failCleanup  bool
-	blockBuild   bool
-	started      chan struct{}
-	release      chan struct{}
-	checkCommand func([]string) error
+	mu        sync.Mutex
+	tableCSV  string
+	started   chan struct{}
+	release   chan struct{}
+	splitArgs [][]string
+	inputArgs [][]string
+	inputs    []string
 }
 
-func (r *portalSyncRunner) Run(ctx context.Context, engine string, args, env []string, out io.Writer) error {
-	if err := r.fakeRunner.Run(ctx, engine, args, env, out); err != nil {
+func (r *nativeSyncRunner) Run(ctx context.Context, engine string, args, env []string, output io.Writer) error {
+	if contains(args, "chown") && r.started != nil {
+		close(r.started)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-r.release:
+		}
+		return nil
+	}
+	if contains(args, "db") && contains(args, "tables") {
+		r.mu.Lock()
+		tables := r.tableCSV
+		r.mu.Unlock()
+		if tables == "" {
+			tables = "wp_options,wp_posts\n"
+		}
+		_, err := io.WriteString(output, tables)
 		return err
 	}
-	if engine == "ssh" {
-		r.stateMu.Lock()
-		r.sshCalls++
-		check, fail, started, release := r.checkCommand, r.failCommand, r.started, r.release
-		r.stateMu.Unlock()
-		if check != nil {
-			if err := check(args); err != nil {
-				return err
-			}
-		}
-		if started != nil {
-			close(started)
-		}
-		if release != nil {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-release:
-			}
-		}
-		if fail {
-			return errors.New("SECRET COMMAND OUTPUT MUST NEVER ESCAPE")
-		}
-		return nil
+	if contains(args, "config") && contains(args, "table_prefix") {
+		_, err := io.WriteString(output, "wp_\n")
+		return err
 	}
-	if !contains(args, "ssh") {
-		return nil
+	return r.fakeRunner.Run(ctx, engine, args, env, output)
+}
+
+func (r *nativeSyncRunner) RunSplit(_ context.Context, _ string, args, _ []string, output, _ io.Writer) error {
+	r.mu.Lock()
+	r.splitArgs = append(r.splitArgs, append([]string(nil), args...))
+	r.mu.Unlock()
+	_, err := io.WriteString(output, "CREATE TABLE wp_posts (ID bigint);\n")
+	return err
+}
+
+func (r *nativeSyncRunner) RunInput(_ context.Context, _ string, args, _ []string, input io.Reader, _ io.Writer) error {
+	data, err := io.ReadAll(input)
+	if err != nil {
+		return err
 	}
-	project := ""
-	for i := range args {
-		if args[i] == "-p" && i+1 < len(args) {
-			project = args[i+1]
-		}
-	}
-	r.stateMu.Lock()
-	if r.running == nil {
-		r.running = map[string]bool{}
-	}
-	switch {
-	case contains(args, "rm"):
-		if r.failCleanup && r.sshCalls > 0 {
-			r.stateMu.Unlock()
-			return errors.New("cleanup failed")
-		}
-		r.running[project] = false
-	case contains(args, "up"):
-		if r.blockBuild {
-			started := r.started
-			r.stateMu.Unlock()
-			close(started)
-			<-ctx.Done()
-			return ctx.Err()
-		}
-		r.running[project] = true
-	case contains(args, "ps") && r.running[project]:
-		_, _ = io.WriteString(out, "ssh\n")
-	}
-	r.stateMu.Unlock()
+	r.mu.Lock()
+	r.inputArgs = append(r.inputArgs, append([]string(nil), args...))
+	r.inputs = append(r.inputs, string(data))
+	r.mu.Unlock()
 	return nil
 }
 
-func testAutomationIdentity(t *testing.T) (string, string) {
-	t.Helper()
-	pub, key, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	public, err := ssh.NewPublicKey(pub)
-	if err != nil {
-		t.Fatal(err)
-	}
-	block, err := ssh.MarshalPrivateKey(key, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(public))), string(pem.EncodeToMemory(block))
-}
-
-func syncTestGroup(t *testing.T, runner *portalSyncRunner) (*Manager, string) {
+func syncTestGroup(t *testing.T, runner Runner, rootEnvironment string) (*Manager, map[string]record) {
 	t.Helper()
 	m := newTestManager(t, runner)
-	for _, spec := range []struct{ slug, env, parent string }{
-		{"dev", "development", ""}, {"stage", "staging", "dev"}, {"prod", "production", "dev"},
-	} {
-		if err := os.MkdirAll(filepath.Join(m.root, spec.slug), 0700); err != nil {
-			t.Fatal(err)
+	specs := []struct{ slug, environment, parent string }{
+		{"root-site", rootEnvironment, ""},
+	}
+	for _, environment := range []string{"development", "staging", "production"} {
+		if environment != rootEnvironment {
+			specs = append(specs, struct{ slug, environment, parent string }{"child-" + environment, environment, "root-site"})
 		}
-		rec := record{Site: Site{Slug: spec.slug, Environment: spec.env, SourceSiteSlug: spec.parent, Status: "ready", URL: "http://" + spec.slug},
-			Project: "aeris-" + spec.slug + "-123456abcdef"}
+	}
+	records := make(map[string]record)
+	for _, spec := range specs {
+		rec := record{
+			Site:    Site{Slug: spec.slug, ThemeSlug: "sample-theme", Environment: spec.environment, SourceSiteSlug: spec.parent, Status: "ready", URL: "http://" + spec.slug + ".example.test"},
+			Project: "aeris-" + spec.slug + "-123456abcdef", DBPassword: "db-secret", RootPassword: "root-secret",
+		}
+		siteFiles := filepath.Join(m.root, rec.Slug, "files", "public", "wp-content")
+		for _, path := range []string{
+			filepath.Join(siteFiles, "themes", "sample-theme"),
+			filepath.Join(siteFiles, "plugins"),
+			filepath.Join(siteFiles, "uploads"),
+		} {
+			if err := os.MkdirAll(path, 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if err := m.writeRecord(rec); err != nil {
 			t.Fatal(err)
 		}
+		records[spec.slug] = rec
 	}
-	if _, err := m.ConfigureEnvironments("dev", EnvironmentConfigRequest{SyncTemplates: json.RawMessage(`{}`)}); err != nil {
-		t.Fatal(err)
-	}
-	public, private := testAutomationIdentity(t)
-	if _, err := m.ConfigureAutomationSSH("dev", AutomationSSHRequest{PublicKey: public}); err != nil {
-		t.Fatal(err)
-	}
-	return m, private
+	return m, records
 }
 
-func syncRequest(private string) EnvironmentSyncRequest {
-	return EnvironmentSyncRequest{OperationID: "12345678-1234-4234-8234-123456789abc", Source: "development", Destination: "staging", PrivateKey: private, TemporarySSH: true}
+func syncRequest(_ string) EnvironmentSyncRequest {
+	return EnvironmentSyncRequest{
+		OperationID: "12345678-1234-4234-8234-123456789abc",
+		Source:      "staging",
+		Destination: "development",
+		Selection:   EnvironmentSyncSelection{Theme: true},
+	}
 }
 
 func awaitSync(t *testing.T, m *Manager, req EnvironmentSyncRequest) EnvironmentSyncStatus {
 	t.Helper()
 	m.jobs.Wait()
-	status, err := m.EnvironmentSyncStatus("dev", req.OperationID)
+	status, err := m.EnvironmentSyncStatus("root-site", req.OperationID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return status
 }
 
-func TestAutomationRotationIsIsolatedAndDoesNotEnableDisabledSSH(t *testing.T) {
-	runner := &portalSyncRunner{}
-	m, _ := syncTestGroup(t, runner)
-	human := testPublicKey(t)
-	if _, err := m.ConfigureSSH("dev", SSHRequest{PublicKeys: []string{human}}); err != nil {
+func TestNativeEnvironmentSyncCopiesOnlySelectedThemeAndIsIdempotent(t *testing.T) {
+	runner := &nativeSyncRunner{}
+	m, records := syncTestGroup(t, runner, "production")
+	sourceTheme := filepath.Join(m.root, "child-staging", "files", "public", "wp-content", "themes", "sample-theme")
+	destinationTheme := filepath.Join(m.root, "root-site", "files", "public", "wp-content", "themes", "sample-theme")
+	if err := os.WriteFile(filepath.Join(sourceTheme, "sync-marker.txt"), []byte("from-source"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	public, _ := testAutomationIdentity(t)
-	status, err := m.ConfigureAutomationSSH("dev", AutomationSSHRequest{PublicKey: public})
-	if err != nil || !status.Enabled || len(status.Fingerprints) != 3 || status.AutomationFingerprint == "" {
-		t.Fatalf("automation = %#v %v", status, err)
-	}
-	if !regexp.MustCompile(`^SHA256:[A-Za-z0-9+/]{43}$`).MatchString(status.AutomationFingerprint) {
-		t.Fatalf("automation fingerprint does not match portal contract: %q", status.AutomationFingerprint)
-	}
-	managed, err := os.ReadFile(filepath.Join(m.root, "dev", "ssh", "managed_key"))
-	if err != nil {
+	if err := os.WriteFile(filepath.Join(destinationTheme, "old.txt"), []byte("destination"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	auth, _ := os.ReadFile(filepath.Join(m.root, "dev", "ssh", "authorized_keys"))
-	for _, key := range []string{human, strings.TrimSpace(string(managed)), public} {
-		if !strings.Contains(string(auth), key) {
-			t.Fatal("unrelated key lost on rotation")
-		}
-	}
-	if _, err := m.DisableSSH("dev"); err != nil {
-		t.Fatal(err)
-	}
-	public, _ = testAutomationIdentity(t)
-	before := len(runner.args)
-	status, err = m.ConfigureAutomationSSH("dev", AutomationSSHRequest{PublicKey: public})
-	if err != nil || status.Enabled || status.AutomationFingerprint == "" || len(runner.args) != before {
-		t.Fatalf("disabled rotation enabled SSH: %#v %v", status, err)
-	}
-	got, err := m.AutomationSSHStatus("dev")
-	if err != nil || got.AutomationFingerprint != status.AutomationFingerprint {
-		t.Fatalf("get automation: %#v %v", got, err)
-	}
-	status, err = m.ConfigureAutomationSSH("dev", AutomationSSHRequest{PublicKey: public, Enable: true})
-	if err != nil || !status.Enabled || len(status.Fingerprints) != 3 {
-		t.Fatalf("reenable: %#v %v", status, err)
-	}
-	replacement := testPublicKey(t)
-	regular, err := m.ConfigureSSH("dev", SSHRequest{PublicKeys: []string{replacement}})
-	if err != nil || len(regular.Fingerprints) != 3 {
-		t.Fatalf("human rotation: %#v %v", regular, err)
-	}
-	auth, _ = os.ReadFile(filepath.Join(m.root, "dev", "ssh", "authorized_keys"))
-	if strings.Contains(string(auth), human) || !strings.Contains(string(auth), public) || !strings.Contains(string(auth), replacement) || !strings.Contains(string(auth), strings.TrimSpace(string(managed))) {
-		t.Fatal("human rotation did not preserve automation and managed identities")
-	}
-}
-
-func TestEnvironmentConfigPreservesDisabledAndStoppedSSH(t *testing.T) {
-	runner := &portalSyncRunner{}
-	m, _ := syncTestGroup(t, runner)
-	for _, slug := range []string{"dev", "stage", "prod"} {
-		status, err := m.SSHStatus(slug)
-		if err != nil || status.Enabled {
-			t.Fatalf("configuration enabled %s: %#v %v", slug, status, err)
-		}
-	}
-	if _, err := m.ConfigureSSH("stage", SSHRequest{PublicKeys: []string{testPublicKey(t)}}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := m.Operate("stage", "stop"); err != nil {
-		t.Fatal(err)
-	}
-	before := len(runner.args)
-	result, err := m.ConfigureEnvironments("dev", EnvironmentConfigRequest{SyncTemplates: json.RawMessage(`{}`)})
-	if err != nil || !result.Configured || len(result.Environments) != 3 {
-		t.Fatalf("config: %#v %v", result, err)
-	}
-	for _, args := range runner.args[before:] {
-		if contains(args, "aeris-stage-123456abcdef") && contains(args, "up") {
-			t.Fatal("stopped environment started")
-		}
-		if contains(args, "ssh") && contains(args, "up") {
-			t.Fatal("SSH implicitly started")
-		}
-	}
-	status, err := m.SSHStatus("stage")
-	if err != nil || status.Enabled {
-		t.Fatalf("stopped SSH enabled: %#v %v", status, err)
-	}
-	rec, _ := m.readRecord("stage")
-	if rec.Status != "stopped" || rec.SSH.State != "enabled" || !rec.SyncConfigured {
-		t.Fatalf("explicit state lost: %#v", rec)
-	}
-	public, _ := testAutomationIdentity(t)
-	before = len(runner.args)
-	automation, err := m.ConfigureAutomationSSH("stage", AutomationSSHRequest{PublicKey: public})
-	if err != nil || automation.Enabled || len(runner.args) != before {
-		t.Fatalf("stopped rotation started SSH: %#v %v", automation, err)
-	}
-	auth, err := os.ReadFile(filepath.Join(m.root, "stage", "ssh", "authorized_keys"))
-	if err != nil || !strings.Contains(string(auth), public) {
-		t.Fatalf("stopped rotation not prepared for explicit restart: %v", err)
-	}
-}
-
-func TestPortalSyncConsentValidationAndIdempotence(t *testing.T) {
-	runner := &portalSyncRunner{}
-	m, private := syncTestGroup(t, runner)
-	req := syncRequest(private)
-	noConsent := req
-	noConsent.TemporarySSH = false
-	if _, err := m.StartEnvironmentSync("dev", noConsent); !errors.Is(err, ErrConflict) {
-		t.Fatalf("missing consent accepted: %v", err)
-	}
-	wrong := req
-	_, wrong.PrivateKey = testAutomationIdentity(t)
-	if _, err := m.StartEnvironmentSync("dev", wrong); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("wrong key accepted: %v", err)
-	}
-	if _, err := m.StartEnvironmentSync("stage", req); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("child root accepted: %v", err)
-	}
-	wrong = req
-	wrong.Destination = "development"
-	if _, err := m.StartEnvironmentSync("dev", wrong); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("self sync accepted: %v", err)
-	}
-	runner.checkCommand = func(args []string) error {
-		if args[len(args)-1] != "wp --path=/var/www/html/public meros:env sync development staging --yes" {
-			return errors.New("incorrect remote command")
-		}
-		if !contains(args, "StrictHostKeyChecking=yes") || !contains(args, "IdentitiesOnly=yes") {
-			return errors.New("SSH host/identity is not pinned")
-		}
-		for i, arg := range args {
-			if strings.Contains(arg, private) {
-				return errors.New("private identity leaked into argv")
+	writeFixture := func(base string, files map[string]string) {
+		t.Helper()
+		for name, contents := range files {
+			path := filepath.Join(base, name)
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
 			}
-			if arg == "-i" {
-				info, err := os.Stat(args[i+1])
-				if err != nil || info.Mode().Perm() != 0600 || !info.Mode().IsRegular() {
-					return errors.New("identity permissions")
-				}
-				data, err := os.ReadFile(args[i+1])
-				if err != nil || string(data) != private {
-					return errors.New("missing supplied identity")
-				}
+			if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+				t.Fatal(err)
 			}
 		}
-		for _, slug := range []string{"dev", "stage"} {
-			status, err := m.SSHStatus(slug)
-			if err != nil || !status.Enabled {
-				return errors.New("SSH endpoint not enabled")
-			}
-		}
-		return nil
 	}
-	first, err := m.StartEnvironmentSync("dev", req)
+	writeFixture(sourceTheme, map[string]string{
+		".env":                       "source-env",
+		".env.production":            "source-production-env",
+		".git/config":                "source-git",
+		".meros-sync/state":          "source-sync-state",
+		"auth.json":                  "source-auth",
+		"bootstrap/cache/config.php": "source-cached-config",
+	})
+	writeFixture(destinationTheme, map[string]string{
+		".env":                       "destination-env",
+		".env.local":                 "destination-local-env",
+		".env.destination-only":      "destination-only-env",
+		".git/config":                "destination-git",
+		".meros-sync/state":          "destination-sync-state",
+		"bootstrap/cache/config.php": "destination-cached-config",
+	})
+	req := syncRequest("")
+	req.Destination = "production"
+	first, err := m.StartEnvironmentSync("root-site", req)
 	if err != nil || first.State != "queued" {
-		t.Fatalf("submit: %#v %v", first, err)
+		t.Fatalf("start = %#v, %v", first, err)
+	}
+	retry, err := m.StartEnvironmentSync("root-site", req)
+	if err != nil || !reflect.DeepEqual(retry, first) {
+		t.Fatalf("idempotent retry = %#v, %v", retry, err)
+	}
+	changed := req
+	changed.Selection = EnvironmentSyncSelection{Plugins: true}
+	if _, err := m.StartEnvironmentSync("root-site", changed); !errors.Is(err, ErrConflict) {
+		t.Fatalf("operation ID reused with a different selection: %v", err)
 	}
 	status := awaitSync(t, m, req)
 	if status.State != "succeeded" || !status.SSHRestored || status.Error != nil {
-		t.Fatalf("sync failed: %#v", status)
+		t.Fatalf("sync result = %#v", status)
 	}
-	for _, slug := range []string{"dev", "stage"} {
-		sshStatus, err := m.SSHStatus(slug)
-		if err != nil || sshStatus.Enabled {
-			t.Fatalf("temporary SSH not restored: %#v %v", sshStatus, err)
+	if marker, err := os.ReadFile(filepath.Join(destinationTheme, "sync-marker.txt")); err != nil || string(marker) != "from-source" {
+		t.Fatalf("selected theme not copied: %q, %v", marker, err)
+	}
+	if _, err := os.Stat(filepath.Join(destinationTheme, "old.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("selected directory was not replaced: %v", err)
+	}
+	for path, want := range map[string]string{
+		".env":                  "destination-env",
+		".env.local":            "destination-local-env",
+		".env.destination-only": "destination-only-env",
+		".git/config":           "destination-git",
+		".meros-sync/state":     "destination-sync-state",
+	} {
+		got, err := os.ReadFile(filepath.Join(destinationTheme, path))
+		if err != nil || string(got) != want {
+			t.Errorf("destination-protected path %s = %q, %v; want %q", path, got, err, want)
 		}
 	}
-	for _, suffix := range []string{".key", ".known_hosts"} {
-		if _, err := os.Stat(m.syncOperationPath(req.OperationID, suffix)); !errors.Is(err, os.ErrNotExist) {
-			t.Fatal("ephemeral file retained")
+	for _, path := range []string{
+		".env.production", "auth.json", "bootstrap/cache/config.php",
+	} {
+		if _, err := os.Lstat(filepath.Join(destinationTheme, path)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("source or destination protected path unexpectedly retained: %s (%v)", path, err)
 		}
 	}
-	// No identity is required to retrieve a previous operation's result.
-	req.PrivateKey = ""
-	again, err := m.StartEnvironmentSync("dev", req)
-	if err != nil || !reflect.DeepEqual(status, again) || runner.sshCalls != 1 {
-		t.Fatalf("operation reran: %#v %v calls=%d", again, err, runner.sshCalls)
+	site, err := m.readRecord(records["root-site"].Slug)
+	if err != nil || site.Status != "ready" {
+		t.Fatalf("destination state changed after success: %#v %v", site, err)
 	}
-	wrong = req
-	wrong.Destination = "production"
-	if _, err := m.StartEnvironmentSync("dev", wrong); !errors.Is(err, ErrConflict) {
-		t.Fatalf("ID reuse accepted: %v", err)
-	}
-	if _, err := m.EnvironmentSyncStatus("stage", req.OperationID); !errors.Is(err, ErrNotFound) {
-		t.Fatal("cross-root status exposed")
-	}
-	data, err := os.ReadFile(m.syncOperationPath(req.OperationID, ".json"))
-	if err != nil || strings.Contains(string(data), "PRIVATE KEY") {
-		t.Fatal("identity persisted in operation record")
+	runner.fakeRunner.mu.Lock()
+	defer runner.fakeRunner.mu.Unlock()
+	commands := strings.Join(func() []string {
+		values := make([]string, len(runner.args))
+		for i := range runner.args {
+			values[i] = strings.Join(runner.args[i], " ")
+		}
+		return values
+	}(), "\n")
+	if !strings.Contains(commands, " stop ") || !strings.Contains(commands, "chown") ||
+		!strings.Contains(commands, " up -d --no-deps wordpress dev-tools") || strings.Contains(commands, "ssh") {
+		t.Fatalf("file-only sync invoked an unexpected command: %v", runner.args)
 	}
 }
 
-func TestPortalSyncFailureAndRestorationFailure(t *testing.T) {
-	for _, restorationFailure := range []bool{false, true} {
-		t.Run(map[bool]string{false: "command", true: "restoration"}[restorationFailure], func(t *testing.T) {
-			runner := &portalSyncRunner{failCommand: true, failCleanup: restorationFailure}
-			m, private := syncTestGroup(t, runner)
-			req := syncRequest(private)
-			if _, err := m.StartEnvironmentSync("dev", req); err != nil {
-				t.Fatal(err)
-			}
-
-			status := awaitSync(t, m, req)
-			if status.State != "failed" || status.Error == nil || status.SSHRestored == restorationFailure || strings.Contains(*status.Error, "SECRET") || len(*status.Error) > 256 {
-				t.Fatalf("unsafe failure: %#v", status)
-			}
-			if restorationFailure {
-				if _, err := m.Operate("stage", "stop"); !errors.Is(err, ErrConflict) {
-					t.Fatalf("uncertain group unblocked: %v", err)
-				}
-				if _, err := m.RestoreEnvironmentSync("stage", req.OperationID); !errors.Is(err, ErrNotFound) {
-					t.Fatalf("cross-root restore accepted: %v", err)
-				}
-				restored, err := m.RestoreEnvironmentSync("dev", req.OperationID)
-				if err != nil || restored.State != "failed" || restored.SSHRestored || runner.sshCalls != 1 {
-					t.Fatalf("failed restore: %#v %v", restored, err)
-				}
-				runner.stateMu.Lock()
-				runner.failCleanup = false
-				runner.stateMu.Unlock()
-				before := len(runner.args)
-				restored, err = m.RestoreEnvironmentSync("dev", req.OperationID)
-				if err != nil || restored.State != "failed" || !restored.SSHRestored || runner.sshCalls != 1 {
-					t.Fatalf("restore reran sync or failed: %#v %v", restored, err)
-				}
-				for _, args := range runner.args[before:] {
-					if contains(args, "up") {
-						t.Fatal("restore-only enabled an endpoint")
-					}
-				}
-				before = len(runner.args)
-				repeated, err := m.RestoreEnvironmentSync("dev", req.OperationID)
-				if err != nil || !reflect.DeepEqual(repeated, restored) || len(runner.args) != before {
-					t.Fatalf("restore not idempotent: %#v %v", repeated, err)
-				}
-				if _, err := m.ConfigureAutomationSSH("dev", AutomationSSHRequest{PublicKey: testPublicKey(t)}); err != nil {
-					t.Fatalf("restored group still blocked: %v", err)
-				}
-			}
-		})
-	}
-}
-
-func TestPortalSyncCancellationAndGroupConflicts(t *testing.T) {
-	for _, cancelSlug := range []string{"dev", "stage"} {
-		t.Run(cancelSlug, func(t *testing.T) {
-			runner := &portalSyncRunner{started: make(chan struct{}), release: make(chan struct{})}
-			m, private := syncTestGroup(t, runner)
-			// Only staging is temporary; the explicitly enabled source must not
-			// be re-enabled if it is the endpoint the user disables.
-			rec, _ := m.readRecord("dev")
-			if _, err := m.ConfigureAutomationSSH("dev", AutomationSSHRequest{PublicKey: rec.SSH.AutomationKey, Enable: true}); err != nil {
-				t.Fatal(err)
-			}
-			req := syncRequest(private)
-			if _, err := m.StartEnvironmentSync("dev", req); err != nil {
-				t.Fatal(err)
-			}
-			select {
-			case <-runner.started:
-			case <-time.After(5 * time.Second):
-				t.Fatal("sync did not start")
-			}
-			for _, action := range []func() error{
-				func() error { _, err := m.Operate("prod", "stop"); return err },
-				func() error { _, err := m.RestoreEnvironmentSync("dev", req.OperationID); return err },
-				func() error { return m.Purge("stage", "stage") },
-				func() error {
-					_, err := m.ConfigureSSH("stage", SSHRequest{PublicKeys: []string{testPublicKey(t)}})
-					return err
-				},
-				func() error {
-					_, err := m.ConfigureAutomationSSH("dev", AutomationSSHRequest{PublicKey: testPublicKey(t)})
-					return err
-				},
-				func() error {
-					_, err := m.ConfigureEnvironments("dev", EnvironmentConfigRequest{SyncTemplates: json.RawMessage(`{}`)})
-					return err
-				},
-				func() error {
-					other := req
-					other.OperationID = "22345678-1234-4234-8234-123456789abc"
-					_, err := m.StartEnvironmentSync("dev", other)
-					return err
-				},
-			} {
-				if err := action(); !errors.Is(err, ErrConflict) {
-					t.Fatalf("group conflict not blocked: %v", err)
-				}
-			}
-			duplicate, err := m.StartEnvironmentSync("dev", req)
-			if err != nil || duplicate.State != "running" {
-				t.Fatalf("running duplicate: %#v %v", duplicate, err)
-			}
-			if _, err := m.DisableSSH(cancelSlug); err != nil {
-				t.Fatal(err)
-			}
-			status := awaitSync(t, m, req)
-			if status.State != "failed" || !status.SSHRestored || status.Error == nil || !strings.Contains(*status.Error, "canceled") {
-				t.Fatalf("cancel: %#v", status)
-			}
-			for _, slug := range []string{cancelSlug, "stage"} {
-				got, err := m.SSHStatus(slug)
-				if err != nil || got.Enabled {
-					t.Fatalf("SSH reenabled %s: %#v %v", slug, got, err)
-				}
-			}
-			if cancelSlug == "stage" {
-				got, err := m.SSHStatus("dev")
-				if err != nil || !got.Enabled {
-					t.Fatalf("explicit enabled source not restored: %#v %v", got, err)
-				}
-			}
-		})
-	}
-}
-
-func TestPortalSyncColdBuildReturnsPromptlyAndCanBeCanceled(t *testing.T) {
-	runner := &portalSyncRunner{blockBuild: true, started: make(chan struct{})}
-	m, private := syncTestGroup(t, runner)
-	req := syncRequest(private)
-	returned := make(chan error, 1)
-	go func() { _, err := m.StartEnvironmentSync("dev", req); returned <- err }()
-	select {
-	case err := <-returned:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("submission blocked on image build")
-	}
-	select {
-	case <-runner.started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("build did not start")
-	}
-	if _, err := m.DisableSSH("stage"); err != nil {
+func TestCopySyncTreeDoesNotFollowSourceSymlinks(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "source")
+	stage := filepath.Join(root, "stage")
+	outside := filepath.Join(root, "outside.txt")
+	if err := os.Mkdir(source, 0700); err != nil {
 		t.Fatal(err)
 	}
-	status := awaitSync(t, m, req)
-	if status.State != "failed" || !status.SSHRestored || runner.sshCalls != 0 {
-		t.Fatalf("cold build cancellation: %#v", status)
+	if err := os.WriteFile(outside, []byte("outside"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(source, "linked.txt")); err != nil {
+		t.Fatal(err)
+	}
+	sourceDir, err := os.Open(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = copySyncTree(sourceDir, nil, stage, &syncCopyBudget{}, false)
+	closeErr := sourceDir.Close()
+	if err == nil || closeErr != nil {
+		t.Fatalf("copy with a source symlink = %v, close: %v", err, closeErr)
+	}
+	if contents, err := os.ReadFile(outside); err != nil || string(contents) != "outside" {
+		t.Fatalf("outside file changed: %q, %v", contents, err)
 	}
 }
 
-func TestPortalSyncInterruptedRecoveryNeverRerunsMutation(t *testing.T) {
-	for _, fail := range []bool{false, true} {
-		t.Run(map[bool]string{false: "restored", true: "uncertain"}[fail], func(t *testing.T) {
-			runner := &portalSyncRunner{}
-			m, private := syncTestGroup(t, runner)
-			req := syncRequest(private)
-			for _, slug := range []string{"dev", "stage"} {
-				rec, _ := m.readRecord(slug)
-				if _, err := m.ConfigureAutomationSSH(slug, AutomationSSHRequest{PublicKey: rec.SSH.AutomationKey, Enable: true}); err != nil {
-					// Destination does not need the portal first-hop identity.
-					if slug != "stage" {
-						t.Fatal(err)
-					}
-
-					if _, err := m.ConfigureSSH(slug, SSHRequest{PublicKeys: []string{testPublicKey(t)}}); err != nil {
-						t.Fatal(err)
-					}
-				}
-			}
-			op := portalSyncOperation{EnvironmentSyncStatus: EnvironmentSyncStatus{OperationID: req.OperationID, State: "running"},
-				Root: "dev", Source: "development", Destination: "staging", SourceSlug: "dev", DestinationSlug: "stage", Temporary: []string{"dev", "stage"}, SourceTouched: true}
-			if err := m.writeSyncOperation(op); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(m.syncOperationPath(req.OperationID, ".key"), []byte(private), 0600); err != nil {
-				t.Fatal(err)
-			}
-			runner.stateMu.Lock()
-			runner.failCleanup, runner.sshCalls = fail, 1
-			runner.stateMu.Unlock()
-			// Invoke the same recovery used by newManager, without releasing
-			// the fixture's directory lock to a second manager.
-			if err := m.recoverPortalSyncs(); err != nil {
-				t.Fatal(err)
-			}
-			status, err := m.EnvironmentSyncStatus("dev", req.OperationID)
-			if err != nil || status.State != "failed" || status.SSHRestored == fail || status.Error == nil || !strings.Contains(*status.Error, "interrupted") {
-				t.Fatalf("recovery: %#v %v", status, err)
-			}
-			if _, err := os.Stat(m.syncOperationPath(req.OperationID, ".key")); !errors.Is(err, os.ErrNotExist) {
-				t.Fatal("interrupted key retained")
-			}
-			again, err := m.StartEnvironmentSync("dev", req)
-			if err != nil || again.State != "failed" || runner.sshCalls != 1 {
-				t.Fatalf("interrupted operation reran: %#v %v", again, err)
-			}
-		})
-	}
-}
-
-func TestPortalSyncRestoresOnlyTemporarilyEnabledEndpoints(t *testing.T) {
-	for _, destinationEnabled := range []bool{false, true} {
-		t.Run(map[bool]string{false: "temporary_destination", true: "explicit_both"}[destinationEnabled], func(t *testing.T) {
-			runner := &portalSyncRunner{}
-			m, private := syncTestGroup(t, runner)
-			rec, _ := m.readRecord("dev")
-			if _, err := m.ConfigureAutomationSSH("dev", AutomationSSHRequest{PublicKey: rec.SSH.AutomationKey, Enable: true}); err != nil {
-				t.Fatal(err)
-			}
-			if destinationEnabled {
-				if _, err := m.ConfigureSSH("stage", SSHRequest{PublicKeys: []string{testPublicKey(t)}}); err != nil {
+func TestCopySyncTreePreservesDestinationMetadataForPluginsAndUploads(t *testing.T) {
+	for _, directory := range []string{"plugins", "uploads"} {
+		t.Run(directory, func(t *testing.T) {
+			root := t.TempDir()
+			sourcePath := filepath.Join(root, "source")
+			destinationPath := filepath.Join(root, "destination")
+			stage := filepath.Join(root, "stage")
+			for _, path := range []string{sourcePath, destinationPath} {
+				if err := os.Mkdir(path, 0700); err != nil {
 					t.Fatal(err)
 				}
 			}
-			req := syncRequest(private)
-			req.TemporarySSH = !destinationEnabled
-			if _, err := m.StartEnvironmentSync("dev", req); err != nil {
+			for path, contents := range map[string]string{
+				filepath.Join(sourcePath, ".env"):                      "source-env",
+				filepath.Join(sourcePath, ".env.production"):           "source-production-env",
+				filepath.Join(sourcePath, ".git", "config"):            "source-git",
+				filepath.Join(sourcePath, ".meros-sync", "state"):      "source-sync-state",
+				filepath.Join(sourcePath, "auth.json"):                 "source-auth",
+				filepath.Join(destinationPath, ".env"):                 "destination-env",
+				filepath.Join(destinationPath, ".git", "config"):       "destination-git",
+				filepath.Join(destinationPath, ".meros-sync", "state"): "destination-sync-state",
+			} {
+				if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(contents), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			source, err := os.Open(sourcePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			destination, err := os.Open(destinationPath)
+			if err != nil {
+				source.Close()
+				t.Fatal(err)
+			}
+			copyErr := copySyncTree(source, destination, stage, &syncCopyBudget{}, false)
+			closeErr := errors.Join(source.Close(), destination.Close())
+			if err := errors.Join(copyErr, closeErr); err != nil {
+				t.Fatal(err)
+			}
+			for path, want := range map[string]string{
+				".env":              "destination-env",
+				".git/config":       "destination-git",
+				".meros-sync/state": "destination-sync-state",
+			} {
+				got, err := os.ReadFile(filepath.Join(stage, path))
+				if err != nil || string(got) != want {
+					t.Errorf("preserved %s = %q, %v; want %q", path, got, err, want)
+				}
+			}
+			for _, path := range []string{".env.production", "auth.json"} {
+				if _, err := os.Lstat(filepath.Join(stage, path)); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("source metadata unexpectedly copied: %s (%v)", path, err)
+				}
+			}
+		})
+	}
+}
+
+func TestEnvironmentSyncSelectionValidationAndTableList(t *testing.T) {
+	runner := &nativeSyncRunner{}
+	m, _ := syncTestGroup(t, runner, "staging")
+	for _, selection := range []EnvironmentSyncSelection{
+		{},
+		{Theme: true, Database: true, Tables: []string{"wp_posts"}},
+		{Tables: []string{"wp_posts", "wp_posts"}},
+		{Tables: []string{"wp_posts;DROP"}},
+	} {
+		req := syncRequest("")
+		req.Selection = selection
+		if _, err := m.StartEnvironmentSync("root-site", req); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("invalid selection accepted: %#v (%v)", selection, err)
+		}
+	}
+	tables, err := m.EnvironmentTables("root-site", "production")
+	if err != nil || !reflect.DeepEqual(tables, []string{"wp_options", "wp_posts"}) {
+		t.Fatalf("table list = %#v, %v", tables, err)
+	}
+	tables, err = m.SiteTables("child-production")
+	if err != nil || !reflect.DeepEqual(tables, []string{"wp_options", "wp_posts"}) {
+		t.Fatalf("site table list = %#v, %v", tables, err)
+	}
+	if _, err := m.EnvironmentTables("root-site", "invalid"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("missing group environment accepted: %v", err)
+	}
+	req := syncRequest("")
+	req.Selection = EnvironmentSyncSelection{Tables: []string{"wp_missing"}}
+	if _, err := m.StartEnvironmentSync("root-site", req); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("unknown source table accepted: %v", err)
+	}
+}
+
+func TestNativeDatabaseSyncUsesComposeAndPreservesDestinationIdentity(t *testing.T) {
+	tests := []struct {
+		name      string
+		selection EnvironmentSyncSelection
+		wantTable string
+	}{
+		{"full", EnvironmentSyncSelection{Database: true}, ""},
+		{"selected-table", EnvironmentSyncSelection{Tables: []string{"wp_posts"}}, "wp_posts"},
+	}
+	for index, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			runner := &nativeSyncRunner{}
+			m, records := syncTestGroup(t, runner, "production")
+			req := syncRequest("")
+			req.Destination, req.Selection = "production", tt.selection
+			if index == 1 {
+				req.OperationID = "bbbbbbbb-1234-4234-8234-123456789abc"
+			}
+			if _, err := m.StartEnvironmentSync("root-site", req); err != nil {
 				t.Fatal(err)
 			}
 			status := awaitSync(t, m, req)
 			if status.State != "succeeded" || !status.SSHRestored {
-				t.Fatalf("sync: %#v", status)
+				t.Fatalf("database sync = %#v", status)
 			}
-			for slug, enabled := range map[string]bool{"dev": true, "stage": destinationEnabled, "prod": false} {
-				status, err := m.SSHStatus(slug)
-				if err != nil || status.Enabled != enabled {
-					t.Fatalf("state changed for %s: %#v %v", slug, status, err)
-				}
+			wantInputs := 1
+			dumpIndex := 0
+			if tt.selection.Database {
+				wantInputs = 2
+				dumpIndex = 1
+			}
+			exportCommand := ""
+			if len(runner.splitArgs) == 1 {
+				exportCommand = strings.Join(runner.splitArgs[0], " ")
+			}
+			if len(runner.splitArgs) != 1 || !strings.Contains(exportCommand, "mariadb-dump") ||
+				len(runner.inputArgs) != wantInputs || tt.selection.Database && !strings.Contains(runner.inputs[0], "DROP DATABASE") ||
+				!strings.Contains(runner.inputs[dumpIndex], "CREATE TABLE wp_posts") {
+				t.Fatalf("database export/import contract: split=%v inputs=%v", runner.splitArgs, runner.inputs)
+			}
+			if tt.wantTable != "" && (!strings.Contains(exportCommand, "--tables") || !contains(runner.splitArgs[0], tt.wantTable)) {
+				t.Fatalf("table export was not narrowly scoped: %v", runner.splitArgs[0])
+			}
+			runner.fakeRunner.mu.Lock()
+			commands := make([]string, len(runner.args))
+			for i := range runner.args {
+				commands[i] = strings.Join(runner.args[i], " ")
+			}
+			runner.fakeRunner.mu.Unlock()
+			commandText := strings.Join(commands, "\n")
+			if !strings.Contains(commandText, "search-replace http://child-staging.example.test http://root-site.example.test") ||
+				!strings.Contains(commandText, "option update home http://root-site.example.test") ||
+				!strings.Contains(commandText, "option update siteurl http://root-site.example.test") {
+				t.Fatalf("destination URLs were not preserved: %s", commandText)
+			}
+			if tt.wantTable != "" && (!strings.Contains(commandText, "--precise wp_posts") || strings.Contains(commandText, "--all-tables-with-prefix --skip-columns")) {
+				t.Fatalf("selected table rewrite widened scope: %s", commandText)
+			}
+			if rec, err := m.readRecord(records["root-site"].Slug); err != nil ||
+				rec.Status != "ready" || rec.DBPassword != records["root-site"].DBPassword ||
+				rec.RootPassword != records["root-site"].RootPassword || rec.URL != records["root-site"].URL {
+				t.Fatalf("destination infrastructure changed: %#v %v", rec, err)
 			}
 		})
 	}
 }
 
-func TestManagerStartupRecoversDurablePortalOperation(t *testing.T) {
-	runner := &portalSyncRunner{}
-	root, templates := filepath.Join(t.TempDir(), "state"), t.TempDir()
-	for _, name := range []string{"compose.yaml", "compose.setup.yaml", "compose.dev.yaml", "Dockerfile", "setup.sh", "deny-git.conf"} {
-		if err := os.WriteFile(filepath.Join(templates, name), nil, 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	m, err := newManager(context.Background(), root, templates, "docker", runner)
-	if err != nil {
+func TestNativeEnvironmentSyncFailureRemainsFencedUntilExplicitRecovery(t *testing.T) {
+	runner := &nativeSyncRunner{}
+	m, _ := syncTestGroup(t, runner, "staging")
+	sourceTheme := filepath.Join(m.root, "child-production", "files", "public", "wp-content", "themes", "sample-theme")
+	if err := os.RemoveAll(sourceTheme); err != nil {
 		t.Fatal(err)
 	}
-	for _, spec := range []struct{ slug, parent, env string }{{"dev", "", "development"}, {"stage", "dev", "staging"}} {
-		if err := os.MkdirAll(filepath.Join(root, spec.slug), 0700); err != nil {
-			t.Fatal(err)
-		}
-		rec := record{Site: Site{Slug: spec.slug, SourceSiteSlug: spec.parent, Environment: spec.env, Status: "ready"}, Project: "aeris-" + spec.slug + "-123456abcdef", SSH: sshRecord{State: "updating", Port: 22222}}
-		if err := m.writeRecord(rec); err != nil {
-			t.Fatal(err)
-		}
+	req := syncRequest("")
+	req.Source = "production"
+	req.Selection = EnvironmentSyncSelection{Theme: true}
+	if _, err := m.StartEnvironmentSync("root-site", req); err != nil {
+		t.Fatal(err)
+	}
+	status := awaitSync(t, m, req)
+	if status.State != "failed" || status.Error == nil || !strings.Contains(*status.Error, "not retried") {
+		t.Fatalf("failed sync result = %#v", status)
+	}
+	sshRequest := SSHRequest{PublicKeys: []string{testPublicKey(t)}}
+	if _, err := m.ConfigureSSH("root-site", sshRequest); !errors.Is(err, ErrConflict) {
+		t.Fatalf("group mutation was not fenced: %v", err)
+	}
+	if _, err := m.StartEnvironmentSync("root-site", req); err != nil {
+		t.Fatalf("failed operation was replayed instead of returning journal: %v", err)
+	}
+	recovered, err := m.CancelEnvironmentSync("root-site", req.OperationID, EnvironmentSyncCancelRequest{Source: req.Source, Destination: req.Destination})
+	if err != nil || recovered.State != "failed" {
+		t.Fatalf("cancel recovery acknowledgement = %#v, %v", recovered, err)
+	}
+	op, err := m.readSyncOperation(req.OperationID)
+	if err != nil || !op.Resolved {
+		t.Fatalf("cancel did not persist recovery acknowledgement: %#v %v", op, err)
+	}
+	if _, err := m.ConfigureSSH("root-site", sshRequest); errors.Is(err, ErrConflict) {
+		t.Fatalf("group remains fenced after explicit recovery: %v", err)
+	}
+}
+
+func TestNativeEnvironmentSyncFencesWholeGroupAndCancellationDoesNotReplay(t *testing.T) {
+	runner := &nativeSyncRunner{started: make(chan struct{}), release: make(chan struct{})}
+	m, _ := syncTestGroup(t, runner, "production")
+	req := syncRequest("")
+	req.Destination = "production"
+	if _, err := m.StartEnvironmentSync("root-site", req); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-runner.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("sync did not reach its selected file operation")
+	}
+	sshRequest := SSHRequest{PublicKeys: []string{testPublicKey(t)}}
+	if _, err := m.ConfigureSSH("child-development", sshRequest); !errors.Is(err, ErrConflict) {
+		t.Fatalf("child mutation did not honor root group fence: %v", err)
+	}
+	if _, err := m.DisableSSH("child-staging"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("SSH disable bypassed group fence: %v", err)
+	}
+	cancelRequest := EnvironmentSyncCancelRequest{Source: req.Source, Destination: req.Destination}
+	if _, err := m.CancelEnvironmentSync("root-site", req.OperationID, cancelRequest); err != nil {
+		t.Fatal(err)
+	}
+	m.jobs.Wait()
+	status, err := m.EnvironmentSyncStatus("root-site", req.OperationID)
+	if err != nil || status.State != "failed" {
+		t.Fatalf("canceled operation = %#v %v", status, err)
+	}
+	if _, err := m.CancelEnvironmentSync("root-site", req.OperationID, cancelRequest); err != nil {
+		t.Fatalf("operator release after inspection failed: %v", err)
+	}
+	op, err := m.readSyncOperation(req.OperationID)
+	if err != nil || !op.Resolved {
+		t.Fatalf("cancellation release did not persist: %#v %v", op, err)
+	}
+}
+
+func TestNativeEnvironmentSyncCancellationAndRestartDoNotReplay(t *testing.T) {
+	runner := &nativeSyncRunner{}
+	m, _ := syncTestGroup(t, runner, "production")
+	req := syncRequest("")
+	status, err := m.CancelEnvironmentSync("root-site", req.OperationID, EnvironmentSyncCancelRequest{Source: req.Source, Destination: req.Destination})
+	if err != nil || status.State != "failed" {
+		t.Fatalf("pre-start cancellation = %#v, %v", status, err)
+	}
+	if _, err := m.StartEnvironmentSync("root-site", req); err != nil {
+		t.Fatalf("cancellation tombstone did not fence the delayed request: %v", err)
+	}
+	repeated, err := m.CancelEnvironmentSync("root-site", req.OperationID, EnvironmentSyncCancelRequest{Source: req.Source, Destination: req.Destination})
+	if err != nil || !reflect.DeepEqual(repeated, status) {
+		t.Fatalf("tombstone changed: %#v, %v", repeated, err)
+	}
+}
+
+func TestEnvironmentSyncRejectsNestedAndSameEnvironmentChildren(t *testing.T) {
+	runner := &nativeSyncRunner{}
+	m, records := syncTestGroup(t, runner, "production")
+	root := records["root-site"]
+	child := records["child-development"]
+	child.SourceSiteSlug = root.Slug
+	child.Environment = root.Environment
+	if err := m.writeRecord(child); err != nil {
+		t.Fatal(err)
 	}
 	req := syncRequest("")
-	op := portalSyncOperation{EnvironmentSyncStatus: EnvironmentSyncStatus{OperationID: req.OperationID, State: "running"},
-		Root: "dev", Source: "development", Destination: "staging", SourceSlug: "dev", DestinationSlug: "stage", Temporary: []string{"dev", "stage"}, SourceTouched: true}
+	req.Source, req.Destination = "production", "development"
+	if _, err := m.StartEnvironmentSync("root-site", req); !errors.Is(err, ErrConflict) {
+		t.Fatalf("invalid group topology accepted: %v", err)
+	}
+}
+
+func TestNativeSyncRecoveryMarksInterruptionWithoutRepeating(t *testing.T) {
+	runner := &nativeSyncRunner{}
+	m, _ := syncTestGroup(t, runner, "development")
+	req := syncRequest("")
+	op := portalSyncOperation{
+		EnvironmentSyncStatus: EnvironmentSyncStatus{OperationID: req.OperationID, State: "running", SSHRestored: true},
+		Root:                  "root-site", Source: req.Source, Destination: req.Destination, SourceSlug: "child-staging",
+		DestinationSlug: "root-site", Selection: req.Selection, Mutated: true, Phase: "copying files",
+	}
 	if err := m.writeSyncOperation(op); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(m.syncOperationPath(req.OperationID, ".key"), []byte("ephemeral private key"), 0600); err != nil {
+	if err := m.recoverPortalSyncs(); err != nil {
 		t.Fatal(err)
 	}
-	canceledID := "32345678-1234-4234-8234-123456789abc"
-	tombstone, err := m.CancelEnvironmentSync("dev", canceledID, EnvironmentSyncCancelRequest{Source: "development", Destination: "staging"})
-	if err != nil {
-		t.Fatal(err)
+	status, err := m.EnvironmentSyncStatus("root-site", req.OperationID)
+	if err != nil || status.State != "failed" || status.Error == nil || !strings.Contains(*status.Error, "restarted") {
+		t.Fatalf("interrupted operation = %#v, %v", status, err)
 	}
-	if err := m.Close(); err != nil {
-		t.Fatal(err)
+	if _, err := m.StartEnvironmentSync("root-site", req); err != nil {
+		t.Fatalf("interrupted operation was not idempotent: %v", err)
 	}
-	m, err = newManager(context.Background(), root, templates, "docker", runner)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer m.Close()
-	got, err := m.EnvironmentSyncStatus("dev", req.OperationID)
-	if err != nil || got.State != "failed" || !got.SSHRestored || got.Error == nil {
-		t.Fatalf("startup recovery: %#v %v", got, err)
-	}
-	for _, slug := range []string{"dev", "stage"} {
-		rec, err := m.readRecord(slug)
-		if err != nil || rec.SSH.State != "disabled" {
-			t.Fatalf("startup SSH restore: %#v %v", rec, err)
-		}
-	}
-	if _, err := os.Stat(m.syncOperationPath(req.OperationID, ".key")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("startup left identity behind")
-	}
-	if _, err := m.StartEnvironmentSync("dev", req); err != nil || runner.sshCalls != 0 {
-		t.Fatalf("startup operation reran: %v", err)
-	}
-	req.OperationID = canceledID
-	delayed, err := m.StartEnvironmentSync("dev", req)
-	if err != nil || !reflect.DeepEqual(delayed, tombstone) || runner.sshCalls != 0 {
-		t.Fatalf("startup lost cancellation fence: %#v %v", delayed, err)
+	if _, err := m.ConfigureSSH("root-site", SSHRequest{PublicKeys: []string{testPublicKey(t)}}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("interrupted group was not fenced: %v", err)
 	}
 }
+
+func TestLegacySyncJournalIsFencedAndNeverReplayed(t *testing.T) {
+	runner := &nativeSyncRunner{}
+	m, _ := syncTestGroup(t, runner, "development")
+	id := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	if err := os.MkdirAll(m.syncOperationDir(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	legacy := map[string]any{
+		"operation_id": id, "state": "running", "root": "root-site",
+		"source": "staging", "destination": "development", "source_slug": "child-staging",
+		"destination_slug": "root-site", "source_touched": true,
+	}
+	data, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writePrivateFile(m.syncOperationPath(id, ".json"), data); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.recoverPortalSyncs(); err != nil {
+		t.Fatal(err)
+	}
+	op, err := m.readSyncOperation(id)
+	if err != nil || !op.Legacy || op.State != "failed" {
+		t.Fatalf("legacy journal migration = %#v %v", op, err)
+	}
+	req := syncRequest("")
+	req.OperationID = id
+	if _, err := m.StartEnvironmentSync("root-site", req); !errors.Is(err, ErrConflict) {
+		t.Fatalf("legacy operation was replayed: %v", err)
+	}
+}
+
+func TestNativeSyncValidationDoesNotRequireManagedConfigOrSSH(t *testing.T) {
+	runner := &nativeSyncRunner{}
+	m, _ := syncTestGroup(t, runner, "staging")
+	req := syncRequest("")
+	req.Source, req.Destination = "staging", "development"
+	if _, err := m.StartEnvironmentSync("root-site", req); err != nil {
+		t.Fatalf("sync required managed JSON config or SSH setup: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		status, err := m.EnvironmentSyncStatus("root-site", req.OperationID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if status.State == "succeeded" {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("native sync did not finish")
+}
+
+var _ Runner = (*nativeSyncRunner)(nil)

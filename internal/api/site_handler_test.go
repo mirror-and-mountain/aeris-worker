@@ -26,7 +26,7 @@ func (*fakeSites) StartEnvironmentSync(_ string, req sites.EnvironmentSyncReques
 	if req.OperationID == "" {
 		return sites.EnvironmentSyncStatus{}, sites.ErrInvalid
 	}
-	return sites.EnvironmentSyncStatus{OperationID: req.OperationID, State: "queued"}, nil
+	return sites.EnvironmentSyncStatus{OperationID: req.OperationID, State: "queued", SSHRestored: true}, nil
 }
 func (*fakeSites) EnvironmentSyncStatus(_ string, id string) (sites.EnvironmentSyncStatus, error) {
 	return sites.EnvironmentSyncStatus{OperationID: id, State: "succeeded", SSHRestored: true}, nil

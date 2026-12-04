@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -164,6 +165,61 @@ func TestRestorePreservesDestinationAndImportsPrefix(t *testing.T) {
 	}
 }
 
+func TestRestoredConfigUsesManagedRuntimeMetadataAndDebug(t *testing.T) {
+	php, err := exec.LookPath("php")
+	if err != nil {
+		t.Skip("PHP is required to exercise the managed PHP bootstrap")
+	}
+	m, bundle, req := restoreFixture(t, &restoreRunner{})
+	uploadFixture(t, m, bundle, req)
+	if _, err := m.StartRestore("example", req); err != nil {
+		t.Fatal(err)
+	}
+	m.jobs.Wait()
+	files := filepath.Join(m.root, "example", "files")
+	if err := os.WriteFile(filepath.Join(files, "public", "wp-settings.php"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	probe := filepath.Join(files, "probe.php")
+	code := `<?php
+require __DIR__ . '/public/wp-config.php';
+echo json_encode([AERIS_MANAGED, AERIS_ENVIRONMENT_TYPE, WP_DEBUG, getenv('AERIS_MANAGED'), getenv('AERIS_ENVIRONMENT_TYPE')]);
+`
+	if err := os.WriteFile(probe, []byte(code), 0600); err != nil {
+		t.Fatal(err)
+	}
+	bootstrap, err := filepath.Abs("../../deploy/wordpress/managed-environment.php")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		environment string
+		managed     string
+		want        string
+	}{
+		{"dev", "true", `["true","dev",true,"true","dev"]`},
+		{"stage", "true", `["true","stage",false,"true","stage"]`},
+		{"production", "true", `["true","production",false,"true","production"]`},
+		{"development", "true", ""},
+		{"", "true", ""},
+		{"dev", "false", ""},
+	} {
+		t.Run(tc.environment+"/"+tc.managed, func(t *testing.T) {
+			t.Setenv("AERIS_MANAGED", tc.managed)
+			t.Setenv("AERIS_ENVIRONMENT_TYPE", tc.environment)
+			cmd := exec.Command(php, "-n", "-d", "auto_prepend_file="+bootstrap, probe)
+			output, err := cmd.CombinedOutput()
+			if tc.want == "" {
+				if err == nil || !strings.Contains(string(output), "Invalid Aeris managed environment configuration") {
+					t.Fatalf("invalid metadata was not rejected explicitly: %s (%v)", output, err)
+				}
+			} else if err != nil || string(output) != tc.want {
+				t.Fatalf("restored runtime metadata/debug = %s (%v), want %s", output, err, tc.want)
+			}
+		})
+	}
+}
+
 func TestRestoreUploadIntegrityAndTombstone(t *testing.T) {
 	m, bundle, req := restoreFixture(t, &restoreRunner{})
 	if _, err := m.UploadRestore("../../escape", req.Size, req.SHA256, bytes.NewReader(bundle)); !errors.Is(err, ErrInvalid) {
@@ -269,7 +325,7 @@ func TestRestoreCreatesCloneSiblingWithFreshIdentity(t *testing.T) {
 	runner := &restoreRunner{}
 	m, _, req := restoreFixture(t, runner)
 	root, _ := m.readRecord("example")
-	root.Environment = "development"
+	root.Environment = "production"
 	if err := m.writeRecord(root); err != nil {
 		t.Fatal(err)
 	}
@@ -277,7 +333,7 @@ func TestRestoreCreatesCloneSiblingWithFreshIdentity(t *testing.T) {
 	bundle := restoreArchive(t, "example", "theme", "development")
 	digest := sha256.Sum256(bundle)
 	req.Size, req.SHA256 = int64(len(bundle)), hex.EncodeToString(digest[:])
-	req.Create = &RestoreCreate{ThemeSlug: "theme", Environment: "production", SourceSiteSlug: "example", Title: "Clone"}
+	req.Create = &RestoreCreate{ThemeSlug: "theme", Environment: "development", SourceSiteSlug: "example", Title: "Clone"}
 	uploadFixture(t, m, bundle, req)
 	if _, err := m.StartRestore("example-prod", req); err != nil {
 		t.Fatal(err)
@@ -285,7 +341,7 @@ func TestRestoreCreatesCloneSiblingWithFreshIdentity(t *testing.T) {
 	m.jobs.Wait()
 	status, _ := m.RestoreStatus("example-prod", req.OperationID)
 	rec, err := m.readRecord("example-prod")
-	if err != nil || status.State != "succeeded" || rec.Status != "ready" || rec.ThemeSlug != "theme" || rec.Environment != "production" ||
+	if err != nil || status.State != "succeeded" || rec.Status != "ready" || rec.ThemeSlug != "theme" || rec.Environment != "development" ||
 		rec.SourceSiteSlug != "example" || rec.SSH.State != "" || !strings.HasPrefix(rec.URL, "http://localhost:") ||
 		rec.DBPassword == "" || rec.DBPassword == root.DBPassword {
 		t.Fatalf("new identity: %#v %#v %v", status, rec, err)
@@ -295,7 +351,7 @@ func TestRestoreCreatesCloneSiblingWithFreshIdentity(t *testing.T) {
 		t.Fatalf("repeated create payload: %#v %v", retry, err)
 	}
 	site, err := m.Get("example-prod")
-	if err != nil || site.ThemeSlug != "theme" || site.Environment != "production" || site.SourceSiteSlug != "example" {
+	if err != nil || site.ThemeSlug != "theme" || site.Environment != "development" || site.SourceSiteSlug != "example" {
 		t.Fatalf("site identity: %#v %v", site, err)
 	}
 	other := req
@@ -314,14 +370,14 @@ func TestRestorePreservesSeparateManagedIngressHostname(t *testing.T) {
 	t.Setenv("AERIS_EXPERIMENTAL_PUBLIC_SITE_URLS", "true")
 	m, _, req := restoreFixture(t, &restoreRunner{})
 	root, _ := m.readRecord("example")
-	root.Environment = "development"
+	root.Environment = "production"
 	if err := m.writeRecord(root); err != nil {
 		t.Fatal(err)
 	}
 	bundle := restoreArchive(t, "example", "theme", "development")
 	digest := sha256.Sum256(bundle)
 	req.Size, req.SHA256 = int64(len(bundle)), hex.EncodeToString(digest[:])
-	req.Create = &RestoreCreate{ThemeSlug: "theme", Environment: "staging", SourceSiteSlug: "example",
+	req.Create = &RestoreCreate{ThemeSlug: "theme", Environment: "development", SourceSiteSlug: "example",
 		Title: "Staging", PublicURL: "https://custom.example.test", ManagedIngress: true, ManagedIngressHostname: "vanity.example.test"}
 	uploadFixture(t, m, bundle, req)
 	if _, err := m.StartRestore("example-stage", req); err != nil {

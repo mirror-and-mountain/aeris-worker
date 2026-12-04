@@ -130,6 +130,15 @@ func runServer(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	}
 	mutationGate := api.NewMutationGate(updater)
 	handler := api.NewHandlerWithGate(token, manager, updater, mutationGate)
+	if bound, gatewayErr := manager.StartEditorGateway(); gatewayErr != nil {
+		cancel()
+		_ = connector.Close()
+		_ = manager.Close()
+		fmt.Fprintf(stderr, "Error configuring browser editor gateway: %v\n", gatewayErr)
+		return 1
+	} else if bound != nil {
+		fmt.Fprintf(stdout, "Aeris browser editor gateway listening on %s (public origin %s)\n", bound, manager.EditorGatewayURL())
+	}
 	err = api.Serve(workerCtx, *address, api.WithConnector(token, connector, handler, mutationGate), tlsConfig, func(bound net.Addr) {
 		fmt.Fprintf(stdout, "Aeris API listening on %s\n", bound)
 	})

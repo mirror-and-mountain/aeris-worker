@@ -246,6 +246,10 @@ func (m *Manager) lifecycleRecord(slug string) (record, error) {
 }
 
 func (m *Manager) runLifecycle(rec record, operation []string) error {
+	return m.runLifecycleContext(m.ctx, rec, operation)
+}
+
+func (m *Manager) runLifecycleContext(ctx context.Context, rec record, operation []string) error {
 	output, err := os.OpenFile(filepath.Join(m.root, rec.Slug, "lifecycle.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		return fmt.Errorf("open lifecycle log: %w", err)
@@ -255,7 +259,7 @@ func (m *Manager) runLifecycle(rec record, operation []string) error {
 		args = append(args, "-f", filepath.Join(m.templates, "compose.sync.yaml"))
 	}
 	args = append(args, operation...)
-	runErr := m.runner.Run(m.ctx, m.engine, args, m.environment(rec, Request{}), output)
+	runErr := m.runner.Run(ctx, m.engine, args, m.environment(rec, Request{}), output)
 	closeErr := output.Close()
 	if runErr != nil || closeErr != nil {
 		return fmt.Errorf("site lifecycle operation failed; inspect lifecycle.log: %w", errors.Join(runErr, closeErr))

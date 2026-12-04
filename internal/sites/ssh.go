@@ -156,7 +156,11 @@ func (m *Manager) authorizedSSHKeys(rec record, keys []byte, fingerprints []stri
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, nil, err
 	}
-	for _, line := range []string{strings.TrimSpace(string(managed)), rec.SSH.AutomationKey} {
+	additional := []string{strings.TrimSpace(string(managed)), rec.SSH.AutomationKey}
+	if rec.Environment == "development" && (rec.Editor.State == "ready" || rec.Editor.State == "starting") {
+		additional = append(additional, rec.Editor.PublicKeys...)
+	}
+	for _, line := range additional {
 		if line == "" {
 			continue
 		}
@@ -229,6 +233,9 @@ func (m *Manager) reservedPorts(sites []Site) ([]Site, error) {
 		if rec.SSH.PreviousPort != 0 && rec.SSH.State != "disabled" {
 			reserved = append(reserved, Site{Slug: site.Slug, Port: rec.SSH.PreviousPort})
 		}
+		if rec.Editor.Port != 0 && editorOpen(rec) {
+			reserved = append(reserved, Site{Slug: site.Slug, Port: rec.Editor.Port})
+		}
 	}
 	return reserved, nil
 }
@@ -244,6 +251,10 @@ func (m *Manager) SSHStatus(slug string) (SSHStatus, error) {
 }
 
 func (m *Manager) sshStatusLocked(rec record) (SSHStatus, error) {
+	return m.sshStatusContextLocked(m.ctx, rec)
+}
+
+func (m *Manager) sshStatusContextLocked(ctx context.Context, rec record) (SSHStatus, error) {
 	status := SSHStatus{Port: rec.SSH.Port, Username: "www-data", Path: "/var/www/html/public", HostKey: rec.SSH.HostKey, Fingerprints: append([]string{}, rec.SSH.Fingerprints...)}
 	switch rec.SSH.State {
 	case "", "disabled":
@@ -255,7 +266,7 @@ func (m *Manager) sshStatusLocked(rec record) (SSHStatus, error) {
 		if rec.Status != "ready" {
 			return SSHStatus{}, fmt.Errorf("%w: site is not ready; SSH state is uncertain", ErrConflict)
 		}
-		running, err := m.sshRunning(rec)
+		running, err := m.sshRunningContext(ctx, rec)
 		if err != nil {
 			return SSHStatus{}, err
 		}
@@ -293,6 +304,10 @@ func (m *Manager) ConfigureSSH(slug string, req SSHRequest) (SSHStatus, error) {
 }
 
 func (m *Manager) configureSSHLocked(rec record, req SSHRequest, keys []byte, fingerprints []string) (SSHStatus, error) {
+	return m.configureSSHContextLocked(m.ctx, rec, req, keys, fingerprints)
+}
+
+func (m *Manager) configureSSHContextLocked(ctx context.Context, rec record, req SSHRequest, keys []byte, fingerprints []string) (SSHStatus, error) {
 	slug := rec.Slug
 	existing, err := m.listLocked()
 	if err != nil {
@@ -336,7 +351,7 @@ func (m *Manager) configureSSHLocked(rec record, req SSHRequest, keys []byte, fi
 		return SSHStatus{}, err
 	}
 	// Stop the old listener before replacing the key file, ending old sessions.
-	if err := m.runSSH(rec, []string{"rm", "-s", "-f", "ssh"}, io.Discard); err != nil {
+	if err := m.runSSHContext(ctx, rec, []string{"rm", "-s", "-f", "ssh"}, io.Discard); err != nil {
 		return SSHStatus{}, fmt.Errorf("stop existing SSH sidecar: %w", err)
 	}
 	rec.SSH.PreviousPort = 0
@@ -356,16 +371,16 @@ func (m *Manager) configureSSHLocked(rec record, req SSHRequest, keys []byte, fi
 	if err := writePrivateFile(filepath.Join(m.root, slug, "ssh", "authorized_keys"), keys); err != nil {
 		return SSHStatus{}, err
 	}
-	if err := m.startSSH(rec); err != nil {
-		cleanup := m.runSSH(rec, []string{"rm", "-s", "-f", "ssh"}, io.Discard)
+	if err := m.startSSHContext(ctx, rec); err != nil {
+		cleanup := m.runSSHContext(ctx, rec, []string{"rm", "-s", "-f", "ssh"}, io.Discard)
 		return SSHStatus{}, errors.Join(fmt.Errorf("start SSH sidecar: %w", err), cleanup)
 	}
 	rec.SSH.State = "enabled"
 	if err := m.writeRecord(rec); err != nil {
-		cleanup := m.runSSH(rec, []string{"rm", "-s", "-f", "ssh"}, io.Discard)
+		cleanup := m.runSSHContext(ctx, rec, []string{"rm", "-s", "-f", "ssh"}, io.Discard)
 		return SSHStatus{}, errors.Join(err, cleanup)
 	}
-	return m.sshStatusLocked(rec)
+	return m.sshStatusContextLocked(ctx, rec)
 }
 
 func (m *Manager) DisableSSH(slug string) (SSHStatus, error) {
@@ -375,7 +390,9 @@ func (m *Manager) DisableSSH(slug string) (SSHStatus, error) {
 	if err != nil {
 		return SSHStatus{}, err
 	}
-	m.cancelSyncLocked(rec)
+	if err := m.syncConflictLocked(rec); err != nil {
+		return SSHStatus{}, err
+	}
 	return m.disableSSHLocked(rec, m.ctx)
 }
 
@@ -495,12 +512,21 @@ func (m *Manager) runSSHContext(ctx context.Context, rec record, operation []str
 		"SSH_BIND_ADDRESS="+bind, "SSH_PORT="+strconv.Itoa(rec.SSH.Port),
 		"SSH_HOST_KEY_PATH="+filepath.Join(m.root, rec.Slug, "ssh", "host_ed25519_key"),
 		"SSH_AUTHORIZED_KEYS_PATH="+filepath.Join(m.root, rec.Slug, "ssh", "authorized_keys"))
+	forwarding := "no"
+	if rec.Environment == "development" && editorOpen(rec) {
+		forwarding = "yes"
+	}
+	env = append(env, "SSH_EDITOR_FORWARDING="+forwarding)
 	return m.runner.Run(ctx, m.engine, args, env, output)
 }
 
 func (m *Manager) sshRunning(rec record) (bool, error) {
+	return m.sshRunningContext(m.ctx, rec)
+}
+
+func (m *Manager) sshRunningContext(ctx context.Context, rec record) (bool, error) {
 	output := &boundedOutput{limit: 4096}
-	if err := m.runSSH(rec, []string{"ps", "--status", "running", "--services", "ssh"}, output); err != nil {
+	if err := m.runSSHContext(ctx, rec, []string{"ps", "--status", "running", "--services", "ssh"}, output); err != nil {
 		return false, fmt.Errorf("inspect SSH sidecar: %w", err)
 	}
 	return strings.TrimSpace(output.buffer.String()) == "ssh", nil

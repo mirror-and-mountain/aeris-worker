@@ -1,0 +1,15 @@
+{
+  "name": "aeris-editor-idle",
+  "publisher": "mirror-and-mountain",
+  "displayName": "Aeris Editor Session",
+  "description": "Reports editor interaction and displays worker-managed idle warnings.",
+  "version": "1.0.0",
+  "engines": { "vscode": "^1.90.0" },
+  "main": "./extension.js",
+  "extensionKind": ["workspace"],
+  "activationEvents": ["onStartupFinished"],
+  "capabilities": {
+    "untrustedWorkspaces": { "supported": true },
+    "virtualWorkspaces": { "supported": false }
+  }
+}

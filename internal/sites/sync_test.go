@@ -14,6 +14,7 @@ func TestSameWorkerThemeCopyAndManagedConfiguration(t *testing.T) {
 	m := newTestManager(t, runner)
 	root := validRequest(t)
 	root.ThemeSlug = "shared-theme"
+	root.Environment = "production"
 	if _, err := m.Create(root); err != nil {
 		t.Fatal(err)
 	}
@@ -31,7 +32,7 @@ func TestSameWorkerThemeCopyAndManagedConfiguration(t *testing.T) {
 		t.Fatal(err)
 	}
 	child := validRequest(t)
-	child.Slug, child.ThemeSource, child.SourceSiteSlug, child.Environment = "stage", "site", root.Slug, "staging"
+	child.Slug, child.ThemeSource, child.SourceSiteSlug, child.Environment = "stage", "site", root.Slug, "development"
 	if _, err := m.Create(child); err != nil {
 		t.Fatal(err)
 	}
@@ -52,7 +53,7 @@ func TestSameWorkerThemeCopyAndManagedConfiguration(t *testing.T) {
 		t.Fatalf("configure = %#v %v", status, err)
 	}
 	data, err := os.ReadFile(filepath.Join(m.root, child.Slug, "sync-input", "environments.json"))
-	if err != nil || !strings.Contains(string(data), `"environment":"staging"`) || !strings.Contains(string(data), `"known_hosts":"/run/meros-sync/known_hosts"`) {
+	if err != nil || !strings.Contains(string(data), `"environment":"development"`) || !strings.Contains(string(data), `"known_hosts":"/run/meros-sync/known_hosts"`) {
 		t.Fatalf("managed config: %s, %v", data, err)
 	}
 	key := testPublicKey(t)

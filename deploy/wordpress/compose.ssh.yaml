@@ -11,9 +11,13 @@ services:
     restart: "no"
     environment:
       MEROS_ENVIRONMENT: ${SITE_ENVIRONMENT:-development}
+      AERIS_MANAGED: "true"
+      AERIS_ENVIRONMENT_TYPE: ${AERIS_ENVIRONMENT_TYPE:-dev}
+      AERIS_EDITOR_FORWARDING: ${SSH_EDITOR_FORWARDING:-no}
     ports:
       - "${SSH_BIND_ADDRESS:?Set SSH_BIND_ADDRESS}:${SSH_PORT:?Set SSH_PORT}:22"
     volumes:
+      - editor_ssh_home:/home/www-data
       - type: bind
         source: ${SITE_FILES_PATH:?Set SITE_FILES_PATH}
         target: /var/www/html
@@ -26,3 +30,6 @@ services:
         target: /etc/ssh/aeris_authorized_keys
         read_only: true
       - sync_data:/run/meros-sync:ro
+
+volumes:
+  editor_ssh_home:

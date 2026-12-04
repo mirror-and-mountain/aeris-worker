@@ -25,9 +25,101 @@ The standalone Dev Container's post-create command remains a Dev Container
 lifecycle hook: it runs after the theme is mounted and creates the local
 WordPress installation. It is not a general-purpose image entrypoint.
 The worker sets `MEROS_ENVIRONMENT` to the site's environment and does not
-invoke the legacy bootstrap. The optional SSH and sync overlays are managed
-by the worker; see the main README for enrollment, host-key pinning and the
-same-worker managed sync contract.
+invoke the legacy bootstrap. SSH and sync overlays remain available for
+compatibility, but native selective environment sync is worker-owned and does
+not require managed SSH or a sync overlay. See the main README for its API
+contract.
+
+## Aeris environment metadata
+
+All managed PHP images expose `AERIS_MANAGED=true` and
+`AERIS_ENVIRONMENT_TYPE=dev|stage|production` as environment variables and PHP
+**string** constants. The worker maps development to `dev`, staging to `stage`
+and production to `production`, overriding inherited worker-host values.
+The existing `MEROS_ENVIRONMENT` values are unchanged. When using Compose
+manually, keep `SITE_ENVIRONMENT` and `AERIS_ENVIRONMENT_TYPE` paired as shown
+in `.env.example`.
+
+PHP loads these constants before application scripts through an image-owned
+`auto_prepend_file`, so Meros, plugins and WP-CLI see the same destination
+metadata after provisioning, cloning, syncing or restoring a site. The values
+are not stored in theme files or copied from the source environment. SSH
+sessions also receive both variables. PHP's direct `-r` snippets do not execute
+`auto_prepend_file`; run a PHP script or use `wp eval` when inspecting constants.
+
+```php
+if (defined('AERIS_MANAGED') && AERIS_MANAGED === 'true') {
+    $environment = AERIS_ENVIRONMENT_TYPE; // dev, stage or production
+}
+```
+
+Rebuild the managed images and recreate existing site containers to apply this
+to already-provisioned sites; no WordPress or Meros configuration edits are needed.
+Setup and runtime startup configure `WP_DEBUG` as a boolean expression based on
+the current environment: enabled for `dev`, disabled for `stage` and `production`.
+Restore generates the same expression, and sync leaves the destination
+WordPress configuration intact. Runtime startup also updates older managed
+configurations, so an existing development site's `WP_DEBUG=false` is corrected
+when its rebuilt container starts.
+
+## Managed theme editor
+
+`compose.editor.yaml` is a standalone, worker-controlled development-only
+sidecar. It builds the `editor` target: code-server 4.146.0 (official arm64/amd64
+tarball with pinned SHA256), PHP/Composer/Git and Node 22/npm. It mounts just
+`EDITOR_THEME_SOURCE` at the exact `EDITOR_THEME_PATH`, a private password file
+read-only, and the per-project `editor_home` volume. Its HTTP listener is
+published to an ephemeral host **loopback** port and always uses password auth.
+Do not expose it directly or change auth to `none`.
+
+The browser terminal runs Bash as the unprivileged `www-data` editor account,
+with `/home/www-data` as its persistent home. This shell is configured only in
+the editor image; it does not enable SSH or change the WordPress runtime account.
+
+The worker's separate gateway authenticates browser sessions, strips its
+`/editor/{slug}/` prefix on the backend hop, supplies a server-only code-server
+cookie and supports WebSocket upgrades. Management API client TLS and bearer
+authentication are unchanged. See the main README for the full endpoint and
+`AERIS_EDITOR_*` configuration contract and the disposable Docker transport test.
+
+SSH additionally uses `editor_ssh_home` for persistent VS Code Remote SSH files
+and includes Node/npm. Forwarding remains off by default. The worker sets
+`SSH_EDITOR_FORWARDING=yes` only for an opened explicit development workspace;
+the entrypoint then permits local TCP forwarding to loopback targets only.
+It independently refuses to enable forwarding in staging/production. Neither
+editor home is mounted into site files or included in backups. Closing editing
+is mandatory before backup, sync, clone, restore or destructive lifecycle work.
+Deleting site data does not delete these separately managed editor home volumes;
+operators may remove only the exact site's volumes if they no longer need them.
+
+Both editor and workspace-enabled development SSH startup install/update the
+bundled dependency-free extension `mirror-and-mountain.aeris-editor-idle` version
+`1.0.0`. Source lives at `/opt/aeris-editor-idle`; only its own extension files
+and registry entries are updated. User settings and unrelated extensions are
+preserved. The versioned extension folder
+`mirror-and-mountain.aeris-editor-idle-1.0.0` is installed in:
+
+- `/home/www-data/.vscode-server/extensions`
+- `/home/www-data/.vscode-server-insiders/extensions`
+- `/home/www-data/.local/share/code-server/extensions`
+- `$VSCODE_AGENT_FOLDER/extensions`, when explicitly configured at startup.
+
+It activates via `onStartupFinished` in the workspace extension host, including
+Remote SSH and code-server. Unsaved document edits, saves and real keyboard/mouse
+selection changes write `/home/www-data/.aeris-editor/activity` at most once per
+ten seconds (with a trailing write for the last interaction). No document
+contents are stored. The worker polls this file's metadata and PTY timestamps,
+and atomically publishes `/home/www-data/.aeris-editor/idle-status.json` every
+monitor cycle. The bridge directory is mode `0700`, files `0600`, and each is
+owned by `www-data`. Status contains `state`, `generation`, UTC `updated_at`,
+`idle_expires_at`, `idle_timeout_seconds`, and `idle_warning_seconds`.
+
+The extension displays a native five-minute warning with **Keep editing**, even
+when no terminal is open. It reports stale/unavailable worker status explicitly;
+polling and worker status/warning writes never count as activity. No marketplace
+download, user shell/profile edits, or theme-tree scans are required. Validate
+these dependency-free behaviors with
+`node --test deploy/wordpress/editor-idle/*.test.js` from the worker repository.
 
 ## Files and permissions
 

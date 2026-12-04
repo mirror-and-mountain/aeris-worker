@@ -334,8 +334,8 @@ func (m *Manager) reserveRestoreSite(slug string, c RestoreCreate) (record, erro
 	if c.ManagedIngressHostname != "" && (!c.ManagedIngress || !validPublicURL("https://"+c.ManagedIngressHostname)) {
 		return record{}, fmt.Errorf("%w: invalid managed ingress hostname", ErrInvalid)
 	}
-	if c.Environment == "development" && c.SourceSiteSlug != "" || c.Environment != "development" && !slugPattern.MatchString(c.SourceSiteSlug) {
-		return record{}, fmt.Errorf("%w: destination requires a development root", ErrInvalid)
+	if c.SourceSiteSlug != "" && !slugPattern.MatchString(c.SourceSiteSlug) {
+		return record{}, fmt.Errorf("%w: invalid source site slug", ErrInvalid)
 	}
 	if c.SourceSiteSlug != "" {
 		root, err := m.lifecycleRecord(c.SourceSiteSlug)
@@ -349,8 +349,12 @@ func (m *Manager) reserveRestoreSite(slug string, c RestoreCreate) (record, erro
 		if theme == "" {
 			theme = root.Slug
 		}
-		if root.Status != "ready" || root.SourceSiteSlug != "" || (root.Environment != "" && root.Environment != "development") || theme != c.ThemeSlug || root.Slug == slug {
-			return record{}, fmt.Errorf("%w: destination root or theme mismatch", ErrConflict)
+		rootEnvironment := root.Environment
+		if rootEnvironment == "" {
+			rootEnvironment = "development"
+		}
+		if root.Status != "ready" || root.SourceSiteSlug != "" || !validEnvironment(rootEnvironment) || rootEnvironment == c.Environment || theme != c.ThemeSlug || root.Slug == slug {
+			return record{}, fmt.Errorf("%w: destination root, environment or theme mismatch", ErrConflict)
 		}
 	}
 	existing, err := m.listLocked()
@@ -661,16 +665,13 @@ func (m *Manager) prepareRestoreFiles(rec record, stage string, manifest backup.
 		config += "define(" + strconv.Quote(name) + ", " + strconv.Quote(salts[i]) + ");\n"
 	}
 	config += "$table_prefix = " + strconv.Quote(manifest.TablePrefix) + ";\n"
+	config += "define('WP_DEBUG', defined('AERIS_ENVIRONMENT_TYPE') && AERIS_ENVIRONMENT_TYPE === 'dev');\n"
 	config += "if (!defined('ABSPATH')) define('ABSPATH', __DIR__ . '/');\nrequire_once ABSPATH . 'wp-settings.php';\n"
 	return os.WriteFile(filepath.Join(public, "wp-config.php"), []byte(config), 0600)
 }
 
 func (m *Manager) restoreCommand(rec record, args []string, input io.Reader, output io.Writer) error {
-	base := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.templates, "compose.yaml"), "-f", filepath.Join(m.templates, "compose.dev.yaml")}
-	if rec.SyncNetwork != "" {
-		base = append(base, "-f", filepath.Join(m.templates, "compose.sync.yaml"))
-	}
-	base = append(base, args...)
+	base := m.siteComposeArgs(rec, args...)
 	if input != nil {
 		return m.runner.(inputRunner).RunInput(m.ctx, m.engine, base, m.environment(rec, Request{}), input, output)
 	}

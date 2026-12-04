@@ -42,8 +42,8 @@ func (m *Manager) ConfigureEnvironments(rootSlug string, req EnvironmentConfigRe
 	if err := m.syncConflictLocked(root); err != nil {
 		return EnvironmentConfigStatus{}, err
 	}
-	if root.SourceSiteSlug != "" || (root.Environment != "" && root.Environment != "development") || (root.Status != "ready" && root.Status != "stopped") {
-		return EnvironmentConfigStatus{}, fmt.Errorf("%w: a ready or stopped development root is required", ErrConflict)
+	if root.SourceSiteSlug != "" || (root.Status != "ready" && root.Status != "stopped") {
+		return EnvironmentConfigStatus{}, fmt.Errorf("%w: a ready or stopped root site is required", ErrConflict)
 	}
 	sites, err := m.listLocked()
 	if err != nil {

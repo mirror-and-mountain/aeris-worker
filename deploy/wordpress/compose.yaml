@@ -10,6 +10,8 @@ services:
     restart: unless-stopped
     environment:
       MEROS_ENVIRONMENT: ${SITE_ENVIRONMENT:-development}
+      AERIS_MANAGED: "true"
+      AERIS_ENVIRONMENT_TYPE: ${AERIS_ENVIRONMENT_TYPE:-dev}
     depends_on:
       mariadb:
         condition: service_healthy

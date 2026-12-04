@@ -294,6 +294,9 @@ prefix with `AERIS_` for these settings:
 | `AERIS_TLS_CLIENT_CA` | Optional PEM CA bundle requiring client certificates |
 | `AERIS_SITE_UID`, `AERIS_SITE_GID` | Site ownership IDs; default `33` each |
 | `AERIS_SSH_BIND_ADDRESS` | Published site SSH bind IP; default `127.0.0.1` |
+| `AERIS_SSH_PUBLIC_HOST` | DNS name or unbracketed IP returned for desktop editing; default `localhost`; does not change binding or configure reachability |
+| `AERIS_EDITOR_LISTEN` | Separate browser gateway, literal loopback IP and port; default `127.0.0.1:8091`; `off` disables browser editing |
+| `AERIS_EDITOR_PUBLIC_URL` | Browser gateway origin; HTTPS for remote access, HTTP only for loopback; default `http://localhost:<gateway-port>` |
 | `AERIS_GIT_ALLOWED_HOSTS` | Comma-separated trusted theme hosts; defaults to `github.com,gitlab.com` |
 | `AERIS_SITE_HEALTH_MODE` | `local` (default) or `container` |
 | `AERIS_EXPERIMENTAL_PUBLIC_SITE_URLS` | Enable experimental public HTTPS addresses; default `false` |
@@ -323,6 +326,14 @@ In another terminal, with the same `AERIS_API_TOKEN`:
 ./bin/aeris site remove example
 ./bin/aeris site start example
 ```
+
+Site status and list requests inspect the owned Compose services for settled
+sites. All required services must be running, with no pending or failed health
+check, to report `ready`; stopped containers report `stopped`, absent containers
+`removed`, and partial/unhealthy runtimes `failed` with an explanation. Engine
+inspection errors are returned, never replaced with a saved ready state.
+Observations preserve pending/failed operations and never start containers.
+Starting the worker API does not automatically start stopped sites.
 
 The create command reads the password from standard input (finish with EOF);
 avoid putting passwords in shell history or command arguments. Set
@@ -459,8 +470,10 @@ environment clones may have a different source environment; the theme and
 worker-local site group must match.
 
 For a new destination, add `create` containing `theme_slug`, `environment`,
-`title`, optional `public_url` and `managed_ingress`, and, for staging or
-production, `source_site_slug` naming the ready destination development root.
+`title`, optional `public_url` and `managed_ingress`, and, for a child
+environment, `source_site_slug` naming its ready root site. The root is the
+record with an empty `source_site_slug`; it can use any valid environment.
+Children must use different, currently unused environment names.
 When the managed ingress hostname differs from the current public URL, supply
 `managed_ingress_hostname` to preserve the separately owned vanity hostname;
 otherwise it defaults to the public URL's hostname. The field requires
@@ -469,7 +482,7 @@ The worker assigns a port and fresh database/project credentials without a
 repository or Composer setup; SSH is disabled. A missing public URL yields
 `http://localhost:<port>`. Public URLs require the worker opt-in described
 below. New siblings must match their root's theme and occupy an unused slot.
-Cross-worker moves must restore the development root first and preserve the
+Cross-worker moves must restore the group root first and preserve the
 environment site slugs; the portal orchestrates stopping source sites and
 cutover. The worker does not delete source sites.
 
@@ -541,8 +554,9 @@ SSH is off by default. Enroll client-generated public keys only:
 sends no private client key to the worker. SSH uses a separate per-site sidecar with that site's
 workspace and private network, `www-data`, `/var/www/html/public`, PHP,
 Composer, WP-CLI, rsync, SFTP and MariaDB client. The sidecar has no Docker
-socket, host-wide filesystem or another site's files. Root/password login, forwarding, agent and
-X11 forwarding are disabled. The per-site Ed25519 host key persists across
+socket, host-wide filesystem or another site's files. Root/password login, agent and
+X11 forwarding are disabled. TCP forwarding is disabled except for the explicitly
+opened development theme workspace described below. The per-site Ed25519 host key persists across
 disable/re-enable. Pin the returned public `host_key` in `known_hosts`; do not
 disable host-key checking. Key replacement restarts the sidecar and ends old
 sessions. Stopping, removing or deleting a site also stops SSH; a stopped
@@ -567,6 +581,180 @@ are not host-wide reservations; bind races and container engine failures are
 reported. The managed sidecar's WP-CLI DB import/export compatibility applies
 only to the site's private `mariadb` target, not arbitrary remote databases.
 
+### Live development theme editing
+
+Authenticated `GET /v1/worker` advertises the optional boolean
+`theme_editor_supported`. All editor management endpoints retain the existing
+management API TLS/client-certificate and bearer-token requirements. No worker
+API token or private SSH key belongs in a browser.
+
+| Method and path (under `/v1/sites/{slug}`) | Result |
+| --- | --- |
+| `GET /theme-editor` | Current workspace status |
+| `POST /theme-editor` | Prepare browser editor asynchronously; HTTP 202 while `starting`, otherwise 200 |
+| `DELETE /theme-editor` | Stop browser and development SSH sidecars, revoke tickets/cookies/open WebSockets and workspace-only SSH keys; preserve independent keys and editor homes |
+| `POST /theme-editor/desktop` with `{"public_key":"ssh-ed25519 ..."}` | Open a desktop workspace even from stopped, add the validated public key to a workspace-only overlay without replacing independent human/automation keys, and synchronously enable SSH |
+| `POST /theme-editor/browser` | Mint `{"url":"https://editor.example/editor/{slug}/bootstrap","ticket":"<one-use-token>"}` for a ready browser editor |
+
+Unified workspace response (all fields are present):
+
+```json
+{
+  "state": "ready",
+  "theme_path": "/var/www/html/public/wp-content/themes/actual-theme-slug",
+  "browser_available": true,
+  "browser_unavailable_reason": null,
+  "desktop_available": true,
+  "desktop_unavailable_reason": null,
+  "ssh_host": "localhost",
+  "ssh": null,
+  "error": null,
+  "idle_timeout_seconds": 1800,
+  "idle_warning_seconds": 300,
+  "idle_expires_at": "2026-12-03T12:45:00Z",
+  "idle_warning": false
+}
+```
+
+`state` is `stopped`, `starting`, `ready`, or `failed`. `ssh` is null or the
+standard SSH status above (including `enabled`, `port`, `username`, `path`,
+trimmed public `host_key`, and `fingerprints`). `browser_available` describes a
+configured gateway and permitted access, not preparation/readiness: it is true
+for stopped, starting, and desktop-only workspaces when the gateway is running
+and access is allowed. Its unavailable reason is null when available; `state`
+and `error` describe preparation or the need to close a failed workspace.
+Desktop can be available before enrollment. Desktop
+POST returns confirmed `ssh.enabled:true`, not a private key. Use strict
+host-key verification and the returned public key in a dedicated `known_hosts`
+file; for nonstandard ports its entry is `[host]:port`. A desktop-only workspace
+can be `ready` without a prepared browser backend; always POST the idempotent
+base endpoint to prepare its browser transport before polling for `ready` and
+requesting a browser ticket. Ticket issuance still requires a healthy prepared
+browser backend, never just `browser_available:true`.
+Browser preparation has a five-minute deadline; desktop
+preparation has a 120-second deadline. A first image build may exceed these
+deadlines: inspect logs, close the failed/interrupted workspace and retry.
+Desktop keys uploaded through this endpoint are leases for the current
+workspace, not permanent enrollment: Close removes them and ends their sessions.
+Reopening with a different administrator's key does not reactivate old keys.
+Only keys already independently enrolled through the existing SSH API retain
+that independent authorization. Browser leases additionally expire after one hour.
+Always close editing when finished or when organization access changes.
+
+Ready workspaces automatically close after **30 minutes without activity across
+either transport**, using the same secure Close operation (including SSH/session
+termination and workspace-key revocation). A five-minute warning appears inside
+the browser editor and in existing browser/desktop terminals. Terminal notices
+do not modify shell profiles. `idle_expires_at` is a UTC ISO timestamp, or null
+when no live idle timer exists; `idle_warning` indicates the final five minutes.
+Portal and gateway status polling, health checks, open connections, and SSH or
+WebSocket keepalives **never** extend the timer.
+
+Trusted keyboard, input, click and scroll events in the browser editor extend
+the shared deadline. The bundled dependency-free first-party VS Code extension
+`mirror-and-mountain.aeris-editor-idle` also reports unsaved document edits,
+saves, and keyboard/mouse selection changes in the active desktop/browser editor.
+Background document reloads and programmatic selection changes are ignored.
+It displays a native five-minute warning even with no terminal open; **Keep
+editing** explicitly renews activity. Its status-bar item shows the deadline
+and reports stale/unavailable worker status as an explicit error.
+
+The private bridge is `/home/www-data/.aeris-editor/activity` (extension-written)
+and `/home/www-data/.aeris-editor/idle-status.json` (worker-written). Status
+contains `state`, `generation`, UTC `updated_at`, and the timeout/warning/expiry
+fields above. Each sidecar has its own persistent-home bridge; activity in
+either extends the common workspace deadline. The worker samples activity-file
+metadata and Linux PTY access/modification timestamps every five seconds, never
+terminal contents or process/network byte counters. It does not recursively
+scan the theme tree. Worker status writes, warning notices, extension status
+polls, Git refreshes, and socket keepalives do not renew activity. Expiry is
+enforced on the monitor cadence plus bounded container cleanup.
+
+The images install/update only this extension at editor/workspace-SSH startup,
+preserving unrelated extension files, registry entries and settings. The
+extension activates on startup in the workspace extension host. Browser status
+failures are visible and logged; neither client claims closure solely because
+its local countdown reached zero. Observation failures are logged and do not
+silently disable expiration; cleanup failures remain fenced and are logged/retried.
+
+The idle timer is process-local. Worker restart fences previously open workspaces
+as `failed` and schedules secure Close on the first monitor tick, rather than
+leaving old SSH sessions outside the timer. Existing desktop sessions are
+disconnected, not resumed or given a new lease. Cleanup failures remain `failed`
+and retry automatically; explicit Close is still available. Coordinate restarts
+with editors and Close them first.
+
+Only an **explicit** `development` environment with observed healthy running
+WordPress/database/dev-tools and no operation/sync/recovery fence can open.
+Theme paths are checked against the real existing theme directory; symlinked
+theme ancestry is rejected. An open, starting, or failed workspace fences the
+whole environment group against worker sync, clone, restore, backup, destructive
+lifecycle and SSH/configuration mutations. Backups also require closing editing:
+they pause site services and SSH to package consistent files. Portal preflight
+can GET the development workspace and require `state == "stopped"` before
+queueing these operations; worker-side checks remain authoritative. Closing a
+workspace remains possible despite a later sync/recovery fence. A never-opened
+workspace's DELETE does not disturb existing user SSH. Interrupted preparation
+or a worker restart leaves a durable `failed` workspace requiring explicit stop,
+never automatic session resumption.
+
+`serve` starts a **separate loopback-only browser gateway**; it does not change
+the mTLS management listener. For local operators, `http://localhost:8091` is
+the default. For remote operators, configure an explicit HTTPS
+`AERIS_EDITOR_PUBLIC_URL` and provision a trusted operator-managed reverse proxy
+to `AERIS_EDITOR_LISTEN`. Preserve the configured public Host header, all
+`/editor/` paths, request bodies and WebSocket upgrades; do not strip the site
+prefix, cache editor content or log POST bodies/cookies. The gateway strips the
+prefix only on its private code-server hop. Do not expose the backend ports.
+The worker does not infer a public URL from site ingress or configure DNS/TLS.
+Likewise, `AERIS_SSH_PUBLIC_HOST` is descriptive: remote SSH needs a reachable
+`AERIS_SSH_BIND_ADDRESS` and appropriate independent firewall/access controls.
+
+The portal should open a new tab containing a minimal auto-submitting HTML
+**POST form**, with `action` equal to the returned `url` and a hidden `ticket`
+field. Never put the ticket in a URL. The 60-second ticket is consumed once and
+exchanged for an HttpOnly, SameSite=Lax, site-path-scoped cookie (Secure for
+HTTPS), expiring after one hour. All assets and WebSockets require that session;
+WebSockets and modifying requests require the exact configured Origin. Session
+expiry and stop close upgraded connections. Tickets/cookies are memory-only,
+cannot survive a worker restart, and carry no management API authority.
+
+The isolated browser service uses code-server **4.146.0**, with official
+amd64/arm64 release tarballs SHA256-verified at build time. Its random private
+workspace password stays in `<data>/<site>/editor/password`, never in the
+bootstrap response; even a local user reaching its ephemeral loopback port must
+authenticate. The gateway logs in server-to-server and injects its backend
+cookie, removing all backend Set-Cookie headers. code-server's arbitrary-port
+proxy routes are disabled. The browser service mounts **only** the actual theme
+tree at the exact `theme_path`, not WordPress credentials or other sites, and
+has no Docker socket. It includes Node/npm, PHP, Composer and Git but needs no
+GitHub account or integration. Fresh browser homes default to AI/chat features
+and telemetry disabled without overwriting later user preferences. The existing
+per-site SSH sidecar includes the same tools and allows only local TCP forwarding to `127.0.0.1`, `localhost`,
+or `::1` while the development workspace is open. Remote forwarding, agent
+forwarding and forwarding in staging/production remain disabled.
+
+Browser preferences/extensions and desktop VS Code server files use separate
+per-project `editor_home` and `editor_ssh_home` named volumes, outside site files
+and backups. Stop/reopen preserves them. Operators can remove these exact
+project-owned volumes after permanently deleting a site; never prune unrelated
+Docker volumes. Browser credentials/state are not included in site backups.
+
+Validation:
+
+```sh
+go test -race ./...
+go vet ./...
+AERIS_TEST_EDITOR_DOCKER=1 go test -v ./internal/sites \
+  -run '^TestEditorDockerTransport$' -count=1 -timeout 9m
+```
+
+The opt-in test creates uniquely named disposable editor/SSH containers and
+project-local fixture files, checks actual code-server HTML/assets/WebSockets
+and SSH forwarding/host verification, then removes only its own resources.
+It simulates surrounding WordPress runtime observation rather than touching a
+real site or requiring database provisioning.
+
 ### Portal automation identity
 
 Authenticated `PUT /v1/sites/{slug}/ssh/automation` accepts
@@ -584,16 +772,18 @@ sync involving that environment. Public enrollments are retained for explicit
 re-enabling; the runtime `authorized_keys` file is removed. Rotation while
 SSH is disabled does not start a listener.
 
-## Same-worker environments and managed sync
+## Same-worker environments and native sync
 
-For a staging or production site, create a unique worker slug on the **same
-worker** using `theme_source:"site"`, `source_site_slug` naming the ready
-development root, and `environment:"staging"` or `"production"`. `theme_slug`
-is inherited from the root (or must match it); it is independent of the worker
-slug. The copy is limited to the source theme, excludes `.git`, `.env*`,
-`.meros-sync` and symlinks, and is bounded to 512 MiB/50,000 entries. The
-destination gets a fresh WordPress install, database and uploads, not a database
-or media clone. Example:
+The first site in a same-worker group is its root: its `source_site_slug` is
+empty, regardless of whether its environment is `development`, `staging`, or
+`production`. Create child sites on the same worker with
+`theme_source:"site"` and `source_site_slug` set to the root's worker slug.
+Children may use either remaining environment, but each environment name may
+appear only once in the group. `theme_slug` is inherited from the root (or must
+match it); it is independent of the worker slug. Initial theme seeding excludes
+`.git`, `.env*`, `.meros-sync` and symlinks, and is bounded to 512 MiB/50,000
+entries. The destination gets a fresh WordPress install, database and uploads.
+For example:
 
 ```sh
 ./bin/aeris site create --slug example-stage --title "Example staging" \
@@ -602,109 +792,84 @@ or media clone. Example:
   --password-stdin
 ```
 
-For ready or stopped sites, authenticated `PUT /v1/sites/{root}/environment-config`
-with `{"sync_templates":{...}}` prepares/reconciles their managed group and
-returns `{"configured":true,"environments":["development","staging"],"pending":[]}`.
-It creates a worker-only Ed25519 identity, per-site host-key pins and an
-isolated group network; no private key is returned or transmitted to the
-portal. Configuration never enables a disabled SSH endpoint or starts a stopped
-site; `configured:true` describes installed configuration, not SSH availability.
-Ready members' runtime/tools are attached to the same-site group network;
-other unfinished members are listed in `pending`. Each site's runtime, tools and SSH sidecar receive read-only
-`/run/meros-sync/environments.json`, `/run/meros-sync/id` and
-`/run/meros-sync/known_hosts`. The JSON contains `portal.environment`,
-`remote_environments` with `url`, `path`, `ssh` (host, port, key,
-known_hosts), `options`, and the supplied `sync_templates`. Reapply after
-children become ready, are deleted, or their address changes. Managed keys
-survive replacement of human or portal automation SSH keys. SSH must be
-explicitly enabled, or temporarily enabled with per-operation consent below,
-before synchronization can run. Root deletion is refused while child environments exist.
-These environments share the current development runtime and remain
-experimental; production hardening, backups, tenant isolation and promotion
-policy are operator responsibilities.
+The native worker sync does not require `environment-config`, managed JSON
+policies, automation credentials, or SSH setup. It uses same-host Compose and
+the worker's site-file/database helpers. Authenticated `GET /v1/worker`
+advertises `selective_sync_supported:true`, version 1, the request selection
+schema, and the table-list route. A portal should preflight that capability and
+take its required full destination safety backup before starting an overwrite.
 
-### Asynchronous portal synchronization
+Use `GET /v1/sites/{slug}/tables` to list database tables for that ready site.
+The response is `{"tables":["wp_options","wp_posts"]}`; up to 500 table names
+are returned, using exact prefixed names that must be submitted unchanged.
 
-Run the worker natively with its container engine's published SSH ports
-reachable from the worker (including the default loopback bind). Use the
-existing HTTPS/mTLS connection and bearer token:
-
-`POST /v1/sites/{developmentRoot}/environment-sync`
+Authenticated `POST /v1/sites/{root_slug}/environment-sync` accepts:
 
 ```json
 {
   "operation_id": "d907bd9c-a740-4753-9020-34d227b19bfe",
-  "source": "development",
-  "destination": "staging",
-  "private_key": "<OpenSSH Ed25519 private key from encrypted portal storage>",
-  "temporary_ssh": true
+  "source": "staging",
+  "destination": "production",
+  "selection": {
+    "theme": true,
+    "plugins": true,
+    "uploads": false,
+    "database": false,
+    "tables": []
+  }
 }
 ```
 
-Only `development`, `staging`, and `production` are accepted; endpoints must
-be different, ready, owned by this root and have managed configuration. The
-private key must match the **source** site's portal automation public key.
-The portal must collect production confirmation before submission.
-There are no caller-controlled commands or paths.
+At least one component must be selected. `database:true` requests the full
+database and cannot be combined with `tables`; a non-empty `tables` array
+requests only those source tables (up to 500). Table names are validated
+against the source. Theme, plugins, and uploads are replaced as selected
+directory trees; uploads are opt-in. Source `.env` variants, `.git`,
+`.meros-sync` and `auth.json` are excluded; destination equivalents are retained.
+The theme's cached `bootstrap/cache/config.php` is discarded, not transferred.
+Database sync requires matching source/destination WordPress table prefixes.
+URL replacement is serialization-aware and scoped to the copied tables;
+the destination address and database connection credentials are preserved.
+The destination's WordPress and tools
+services are paused during replacement and resumed on success; uncertain failures
+leave the destination fenced and stopped. The source and destination must be different, ready
+members of the same root group, with unique environment names. No worker SSH,
+framework command, source URL, or user-controlled filesystem path is accepted.
 
-POST promptly returns HTTP 202, including on cold SSH image builds:
-`{"operation_id":"...","state":"queued","error":null,"ssh_restored":false}`.
-Poll authenticated `GET /v1/sites/{developmentRoot}/environment-sync/{operationUUID}`
-for the same schema; `state` is `queued`, `running`, `succeeded` or `failed`.
-`ssh_restored` indicates whether original SSH state has been restored; it is
-false while temporary listeners may be present, or if cleanup is uncertain.
-Failures have bounded, sanitized `error` strings, never command output.
+POST returns HTTP 202; poll authenticated
+`GET /v1/sites/{root_slug}/environment-sync/{operation_id}` for
+`queued`, `running`, `succeeded` or `failed`. `ssh_restored` remains true
+because native sync does not change SSH configuration.
 
-Both SSH endpoints must be enabled. Without `temporary_ssh:true`, a disabled
-endpoint rejects submission before a data mutation. Consent enables only
-disabled endpoints, then disables exactly those endpoints on success, failure,
-timeout or cancellation. A manual DELETE SSH is never undone. Disabling an
-endpoint cancels its sync and terminates the source's remote process; this
-may leave partial data changes and is **not** a data rollback.
+Operation UUIDs are durable idempotency keys: a retry with the exact same
+root, endpoints, and selection returns the prior status; changing selection
+conflicts. The private `.environment-sync/` directory retains operation
+journals. Only one operation per logical group may run; lifecycle, destructive,
+address, and SSH/configuration mutations in any member conflict while it runs.
+The operation has a 30-minute deadline. Failure, cancellation, or worker restart
+is never replayed. A failed operation conservatively fences the entire group
+until an operator has inspected the destination and its portal safety backup
+and acknowledged recovery through
+`POST /v1/sites/{root_slug}/environment-sync/{operation_id}/cancel` with
+`{"source":"...","destination":"..."}`. For an absent operation, this creates
+a durable tombstone preventing a delayed POST from running. For a failed
+operation, it releases the worker fence only; it never repeats synchronization
+or restores data. The portal's safety backup is the rollback mechanism. The
+destination remains failed after a potentially mutating error. The legacy
+`/restore` endpoint is also restore-only and does not rerun sync work.
 
-The worker uses native SSH with a pinned source host public key and its
-host-bound port, executing only
-`wp --path=/var/www/html/public meros:env sync <source> <destination> --yes`.
-The portal private key is first-hop control only; the worker-owned managed
-group key remains the identity used by the framework's inner SSH transfers.
-The supplied private key is used only in memory and an operation-scoped
-0600 identity file, removed in cleanup and interrupted-startup recovery.
-It is never included in site metadata, operation JSON, logs, responses or argv.
-
-UUIDs are durable idempotency keys: repeated submission returns the prior
-status and never reruns a mutation, even after restart. Reusing an ID with a
-different root/source/destination is a conflict. The worker's private
-`.environment-sync/` directory retains 0600 operation journals independently
-of site deletion; back up this directory and do not delete journals to retry.
-Only one sync per logical group runs at a time; lifecycle, destructive,
-address, enrollment/rotation and configuration changes conflict while it runs.
-Operations have a 30-minute deadline and independent bounded cleanup.
-On restart, interrupted operations restore temporary SSH, are marked failed,
-and are never resumed. Uncertain restoration keeps the group blocked.
-Authenticated `POST /v1/sites/{developmentRoot}/environment-sync/{operationUUID}/restore`
-(empty body or `{}`) retries **only** the originally temporary endpoints'
-SSH shutdown/cleanup and returns HTTP 200 with the same status schema. It
-never executes data synchronization or enables any endpoint; the operation
-remains `failed`, even after `ssh_restored:true`. Repeated successful restore
-is a no-op; an active sync rejects restore with HTTP 409. Correct underlying
-SSH/container failures and retry this endpoint if cleanup remains uncertain.
-If source-session termination on an originally enabled endpoint was uncertain,
-explicitly disable that source's SSH first; restore-only will not restart or
-otherwise mutate non-temporary endpoints.
-There is deliberately no automatic data-mutation retry.
-
-An opt-in disposable Docker smoke uses native portal-key SSH and the actual
-framework managed CLI to transfer a theme marker, then verifies both temporary
-SSH containers were removed:
+An opt-in Docker smoke test uses only two disposable Compose projects and
+verifies full-database and selected-table sync with serialized URL rewriting,
+all selectable file trees, and reverse theme-only sync preserving unselected data:
 
 ```sh
-AERIS_DOCKER_SYNC_SMOKE=1 AERIS_DOCKER_FRAMEWORK_SOURCE=/path/to/meros-framework \
-  go test ./internal/sites -run '^TestDockerManagedGroupSmoke$' -count=1 -v -timeout=15m
+AERIS_DOCKER_NATIVE_SYNC_SMOKE=1 \
+  go test ./internal/sites -run '^TestDockerNativeEnvironmentSyncSmoke$' -count=1 -v -timeout=15m
 ```
 
-It uses UID/GID 33 images, downloads a fresh WordPress install, creates only
-randomly named disposable projects and volumes, and removes its group network
-and project-local scratch directory. It does not use any existing site data.
+It uses UID/GID 33 images, downloads fresh WordPress installs, creates only
+randomly named disposable projects and volumes, and removes its project-local
+scratch directory. It does not inspect or use existing worker sites.
 
 ## Development
 
@@ -715,8 +880,7 @@ make build
 ```
 
 Docker integration tests remain opt-in: `AERIS_DOCKER_ADDRESS_SMOKE=1`,
-`AERIS_DOCKER_SYNC_SMOKE=1` with `AERIS_DOCKER_FRAMEWORK_SOURCE` pointing to
-the actual Meros framework source, `AERIS_DOCKER_RESTORE_SMOKE=1` for
+`AERIS_DOCKER_NATIVE_SYNC_SMOKE=1`, `AERIS_DOCKER_RESTORE_SMOKE=1` for
 disposable MariaDB/WordPress restore (including a WordPress download), and
 `AERIS_TEST_REAL_COMPOSE=1` for the Podman lifecycle integration. These tests
 create disposable resources and require an appropriate running engine;

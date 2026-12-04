@@ -67,17 +67,18 @@ type Site struct {
 
 type record struct {
 	Site
-	Project                string    `json:"project"`
-	DBPassword             string    `json:"db_password"`
-	RootPassword           string    `json:"root_password"`
-	SSH                    sshRecord `json:"ssh,omitempty"`
-	ManagedIngress         bool      `json:"managed_ingress,omitempty"`
-	ManagedIngressHostname string    `json:"managed_ingress_hostname,omitempty"`
-	SyncNetwork            string    `json:"sync_network,omitempty"`
-	SyncAlias              string    `json:"sync_alias,omitempty"`
-	SyncConfigured         bool      `json:"sync_configured,omitempty"`
-	PreviousURL            string    `json:"previous_url,omitempty"`
-	Operation              string    `json:"operation,omitempty"`
+	Project                string       `json:"project"`
+	DBPassword             string       `json:"db_password"`
+	RootPassword           string       `json:"root_password"`
+	SSH                    sshRecord    `json:"ssh,omitempty"`
+	Editor                 editorRecord `json:"theme_editor,omitempty"`
+	ManagedIngress         bool         `json:"managed_ingress,omitempty"`
+	ManagedIngressHostname string       `json:"managed_ingress_hostname,omitempty"`
+	SyncNetwork            string       `json:"sync_network,omitempty"`
+	SyncAlias              string       `json:"sync_alias,omitempty"`
+	SyncConfigured         bool         `json:"sync_configured,omitempty"`
+	PreviousURL            string       `json:"previous_url,omitempty"`
+	Operation              string       `json:"operation,omitempty"`
 }
 
 type Runner interface {
@@ -112,21 +113,29 @@ func (commandRunner) RunSplit(ctx context.Context, engine string, args, env []st
 }
 
 type Manager struct {
-	root       string
-	templates  string
-	engine     string
-	siteUID    string
-	siteGID    string
-	ctx        context.Context
-	runner     Runner
-	lock       *os.File
-	mu         sync.Mutex
-	jobs       sync.WaitGroup
-	checkReady func(context.Context, record) error
-	gitHosts   map[string]bool
-	publicURLs bool
-	sshBind    string
-	syncRuns   map[string]*portalSyncRun
+	root               string
+	templates          string
+	engine             string
+	siteUID            string
+	siteGID            string
+	ctx                context.Context
+	runner             Runner
+	lock               *os.File
+	mu                 sync.Mutex
+	jobs               sync.WaitGroup
+	checkReady         func(context.Context, record) error
+	gitHosts           map[string]bool
+	publicURLs         bool
+	sshBind            string
+	syncRuns           map[string]*portalSyncRun
+	editor             *editorGateway
+	editorBackends     map[string]editorBackend
+	editorPreparations map[string]*editorPreparation
+	editorIdle         map[string]*editorIdleState
+	editorIdleCancel   context.CancelFunc
+	editorIdleDone     chan struct{}
+	sshPublicHost      string
+	checkEditorSSH     func(context.Context, record) error
 }
 
 func NewManager(ctx context.Context, root, templates, engine string) (*Manager, error) {
@@ -230,6 +239,18 @@ func newManagerWithWorkerLock(ctx context.Context, root, templates, engine strin
 		return nil, errors.New("AERIS_SSH_BIND_ADDRESS must be a literal IP address")
 	}
 	m := &Manager{root: root, templates: templates, engine: engine, siteUID: uid, siteGID: gid, ctx: ctx, runner: runner, lock: lock, gitHosts: gitHosts, publicURLs: publicURLs, sshBind: bind, syncRuns: make(map[string]*portalSyncRun)}
+	m.editorBackends = make(map[string]editorBackend)
+	m.editorPreparations = make(map[string]*editorPreparation)
+	m.editorIdle = make(map[string]*editorIdleState)
+	m.checkEditorSSH = m.waitForEditorSSH
+	m.sshPublicHost = os.Getenv("AERIS_SSH_PUBLIC_HOST")
+	if m.sshPublicHost == "" {
+		m.sshPublicHost = "localhost"
+	}
+	if !validEditorSSHHost(m.sshPublicHost) {
+		m.Close()
+		return nil, errors.New("AERIS_SSH_PUBLIC_HOST must be a hostname or IP address")
+	}
 	switch os.Getenv("AERIS_SITE_HEALTH_MODE") {
 	case "", "local":
 		m.checkReady = func(ctx context.Context, rec record) error { return waitForSite(ctx, rec.Port) }
@@ -255,6 +276,11 @@ func newManagerWithWorkerLock(ctx context.Context, root, templates, engine strin
 		m.Close()
 		return nil, err
 	}
+	if err := m.recoverEditors(); err != nil {
+		m.Close()
+		return nil, err
+	}
+	m.startEditorIdleMonitor()
 	return m, nil
 }
 
@@ -271,13 +297,24 @@ func siteID(name string) (string, error) {
 }
 
 func (m *Manager) Close() error {
+	if m.editorIdleCancel != nil {
+		m.editorIdleCancel()
+		<-m.editorIdleDone
+	}
 	m.mu.Lock()
+	gateway := m.editor
+	for _, preparation := range m.editorPreparations {
+		preparation.cancel()
+	}
 	for _, run := range m.syncRuns {
 		if run.cancel != nil {
 			run.cancel()
 		}
 	}
 	m.mu.Unlock()
+	if gateway != nil {
+		gateway.close()
+	}
 	m.jobs.Wait()
 	if err := syscall.Flock(int(m.lock.Fd()), syscall.LOCK_UN); err != nil {
 		_ = m.lock.Close()
@@ -393,8 +430,12 @@ func (m *Manager) Create(req Request) (Site, error) {
 		if err := m.syncConflictLocked(source); err != nil {
 			return Site{}, err
 		}
-		if source.Status != "ready" || source.SourceSiteSlug != "" || (source.Environment != "" && source.Environment != "development") || req.Environment == "development" {
-			return Site{}, fmt.Errorf("%w: source must be a ready development root and destination staging or production", ErrConflict)
+		sourceEnvironment := source.Environment
+		if sourceEnvironment == "" {
+			sourceEnvironment = "development"
+		}
+		if source.Status != "ready" || source.SourceSiteSlug != "" || !validEnvironment(sourceEnvironment) || req.Environment == sourceEnvironment {
+			return Site{}, fmt.Errorf("%w: source must be a ready root and destination must use a different environment", ErrConflict)
 		}
 		theme := source.ThemeSlug
 		if theme == "" {
@@ -417,6 +458,17 @@ func (m *Manager) Create(req Request) (Site, error) {
 			if site.SourceSiteSlug == req.SourceSiteSlug && site.Environment == req.Environment {
 				return Site{}, fmt.Errorf("%w: environment already exists", ErrExists)
 			}
+		}
+		source, err := m.lifecycleRecord(req.SourceSiteSlug)
+		if err != nil {
+			return Site{}, err
+		}
+		sourceEnvironment := source.Environment
+		if sourceEnvironment == "" {
+			sourceEnvironment = "development"
+		}
+		if req.Environment == sourceEnvironment {
+			return Site{}, fmt.Errorf("%w: child environment must differ from its root", ErrInvalid)
 		}
 	}
 	reserved, err := m.reservedPorts(existing)
@@ -540,13 +592,27 @@ func (m *Manager) Get(slug string) (Site, error) {
 	if err != nil {
 		return Site{}, err
 	}
-	return rec.Site, nil
+	return m.observeRuntimeLocked(rec)
 }
 
 func (m *Manager) List() ([]Site, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.listLocked()
+	sites, err := m.listLocked()
+	if err != nil {
+		return nil, err
+	}
+	for i, site := range sites {
+		rec, err := m.readRecord(site.Slug)
+		if err != nil {
+			return nil, err
+		}
+		sites[i], err = m.observeRuntimeLocked(rec)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return sites, nil
 }
 
 func (m *Manager) UpdateBusy() (bool, error) {
@@ -560,6 +626,13 @@ func (m *Manager) UpdateBusy() (bool, error) {
 		return false, err
 	}
 	for _, site := range sites {
+		rec, err := m.readRecord(site.Slug)
+		if err != nil {
+			return false, err
+		}
+		if editorOpen(rec) {
+			return true, nil
+		}
 		switch site.Status {
 		case "provisioning", "operating", "purging":
 			return true, nil
@@ -772,8 +845,17 @@ func (m *Manager) environment(rec record, req Request) []string {
 	if environment == "" {
 		environment = "development"
 	}
+	aerisEnvironment := environment
+	switch environment {
+	case "development":
+		aerisEnvironment = "dev"
+	case "staging":
+		aerisEnvironment = "stage"
+	}
 	values := map[string]string{
 		"COMPOSE_DISABLE_ENV_FILE": "1",
+		"AERIS_MANAGED":            "true",
+		"AERIS_ENVIRONMENT_TYPE":   aerisEnvironment,
 		"SITE_FILES_PATH":          filepath.Join(m.root, rec.Slug, "files"),
 		"HTTP_PORT":                strconv.Itoa(rec.Port), "SITE_UID": m.siteUID, "SITE_GID": m.siteGID,
 		"MARIADB_DATABASE": "wordpress", "MARIADB_USER": "wordpress",

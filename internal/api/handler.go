@@ -61,6 +61,15 @@ type backupRestoreCapabilities interface {
 	BackupKeepStoppedSupported() bool
 }
 
+type environmentTableService interface {
+	EnvironmentTables(string, string) ([]string, error)
+	SiteTables(string) ([]string, error)
+}
+
+type selectiveSyncCapabilities interface {
+	SelectiveSyncSupported() bool
+}
+
 type UpdateStatus struct {
 	State   string  `json:"state"`
 	Version *string `json:"version"`
@@ -246,8 +255,71 @@ func NewHandlerWithGate(token string, service SiteService, updater WorkerUpdateS
 			next(w, r)
 		}
 	}
+	registerThemeEditorRoutes(mux, authorized, service)
 	mux.HandleFunc("GET /v1/worker", authorized(func(w http.ResponseWriter, _ *http.Request) {
-		response := map[string]any{"service": "aeris-worker", "api_version": "1", "restores_supported": false, "backup_keep_stopped_supported": false}
+		_, hasTables := service.(environmentTableService)
+		capabilities, hasSyncCapabilities := service.(selectiveSyncCapabilities)
+		nativeSync := hasTables && hasSyncCapabilities && capabilities.SelectiveSyncSupported()
+		response := map[string]any{
+			"service": "aeris-worker", "api_version": "1", "restores_supported": false,
+			"backup_keep_stopped_supported": false, "environment_sync_supported": nativeSync,
+			"selective_sync_supported": nativeSync,
+			"theme_editor_supported":   false,
+		}
+		if editor, ok := service.(themeEditorService); ok {
+			response["theme_editor_supported"] = editor.ThemeEditorSupported()
+		}
+		if nativeSync {
+			response["environment_sync_version"] = 1
+			response["selective_sync_version"] = 1
+			syncSchema := map[string]any{
+				"type": "object", "additionalProperties": false,
+				"required": []string{"operation_id", "source", "destination", "selection"},
+				"properties": map[string]any{
+					"operation_id": map[string]any{"type": "string", "format": "uuid"},
+					"source":       map[string]any{"type": "string", "enum": []string{"development", "staging", "production"}},
+					"destination":  map[string]any{"type": "string", "enum": []string{"development", "staging", "production"}, "description": "Must differ from source."},
+					"selection": map[string]any{
+						"type": "object", "additionalProperties": false,
+						"required": []string{"theme", "plugins", "uploads", "database", "tables"},
+						"properties": map[string]any{
+							"theme":   map[string]any{"type": "boolean"},
+							"plugins": map[string]any{"type": "boolean"},
+							"uploads": map[string]any{"type": "boolean"},
+							"database": map[string]any{
+								"type": "boolean", "description": "true selects the full database; mutually exclusive with non-empty tables.",
+							},
+							"tables": map[string]any{
+								"type": "array", "maxItems": 500, "uniqueItems": true,
+								"items": map[string]any{"type": "string", "pattern": "^[A-Za-z0-9_]{1,64}$", "description": "Exact prefixed name returned by GET /v1/sites/{slug}/tables."},
+							},
+						},
+						"allOf": []any{
+							map[string]any{"not": map[string]any{
+								"required":   []string{"database", "tables"},
+								"properties": map[string]any{"database": map[string]any{"const": true}, "tables": map[string]any{"minItems": 1}},
+							}},
+							map[string]any{"anyOf": []any{
+								map[string]any{"properties": map[string]any{"theme": map[string]any{"const": true}}},
+								map[string]any{"properties": map[string]any{"plugins": map[string]any{"const": true}}},
+								map[string]any{"properties": map[string]any{"uploads": map[string]any{"const": true}}},
+								map[string]any{"properties": map[string]any{"database": map[string]any{"const": true}}},
+								map[string]any{"properties": map[string]any{"tables": map[string]any{"minItems": 1}}},
+							}},
+						},
+					},
+				},
+			}
+			response["environment_sync_request_schema"] = syncSchema
+			response["selective_sync_request_schema"] = syncSchema
+			response["environment_tables_endpoint"] = "/v1/sites/{slug}/tables"
+			response["environment_tables_endpoint_legacy"] = "/v1/sites/{root_slug}/environment-tables?environment={environment}"
+			response["environment_tables_response_schema"] = map[string]any{
+				"type": "object", "required": []string{"tables"}, "properties": map[string]any{
+					"tables": map[string]any{"type": "array", "maxItems": 500, "items": map[string]any{"type": "string", "pattern": "^[A-Za-z0-9_]{1,64}$"}},
+				},
+			}
+		}
 		if capabilities, ok := service.(backupRestoreCapabilities); ok {
 			_, hasRestores := service.(restoreService)
 			_, hasBackups := service.(backupOptionsService)
@@ -599,13 +671,39 @@ func NewHandlerWithGate(token string, service SiteService, updater WorkerUpdateS
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}))
+	mux.HandleFunc("GET /v1/sites/{slug}/environment-tables", authorized(func(w http.ResponseWriter, r *http.Request) {
+		tables, ok := service.(environmentTableService)
+		if !ok {
+			http.Error(w, "Native environment synchronization is unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		result, err := tables.EnvironmentTables(r.PathValue("slug"), r.URL.Query().Get("environment"))
+		if err != nil {
+			siteError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string][]string{"tables": result})
+	}))
+	mux.HandleFunc("GET /v1/sites/{slug}/tables", authorized(func(w http.ResponseWriter, r *http.Request) {
+		tables, ok := service.(environmentTableService)
+		if !ok {
+			http.Error(w, "Native environment synchronization is unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		result, err := tables.SiteTables(r.PathValue("slug"))
+		if err != nil {
+			siteError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string][]string{"tables": result})
+	}))
 	mux.HandleFunc("POST /v1/sites/{slug}/environment-sync", authorized(func(w http.ResponseWriter, r *http.Request) {
 		if service == nil {
 			http.Error(w, "Site service unavailable", http.StatusServiceUnavailable)
 			return
 		}
 		var request sites.EnvironmentSyncRequest
-		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 24<<10))
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
 		decoder.DisallowUnknownFields()
 		if decoder.Decode(&request) != nil || decoder.Decode(&struct{}{}) != io.EOF {
 			http.Error(w, "Invalid JSON request", http.StatusBadRequest)

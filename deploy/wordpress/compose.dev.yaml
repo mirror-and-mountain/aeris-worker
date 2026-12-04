@@ -11,6 +11,8 @@ services:
     restart: unless-stopped
     environment:
       MEROS_ENVIRONMENT: ${SITE_ENVIRONMENT:-development}
+      AERIS_MANAGED: "true"
+      AERIS_ENVIRONMENT_TYPE: ${AERIS_ENVIRONMENT_TYPE:-dev}
       WP_TESTS_DIR: /home/www-data/meros-testing/wordpress-develop/tests/phpunit
       WP_TESTS_ROOT: /home/www-data/meros-testing/wordpress-develop/src
       MEROS_TEST_DB_NAME: meros_tests
