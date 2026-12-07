@@ -7,7 +7,9 @@ db_command=false
 db_operation=false
 managed_path=false
 remote=false
-if [ "$PWD" = /var/www/html/public ]; then managed_path=true; fi
+case "$PWD" in
+    /var/www/html/public|/var/www/html/public/*) managed_path=true ;;
+esac
 for arg in "$@"; do
     case "$arg" in
         db) db_command=true ;;

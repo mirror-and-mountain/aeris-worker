@@ -79,6 +79,13 @@ func TestEditorDockerTransport(t *testing.T) {
 	if err := os.Chmod(filepath.Join(theme, "fixture.txt"), 0666); err != nil {
 		t.Fatal(err)
 	}
+	siteFile := filepath.Join(root, rec.Slug, "files", "site-fixture.txt")
+	if err := os.WriteFile(siteFile, []byte("site-fixture\n"), 0666); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(siteFile, 0666); err != nil {
+		t.Fatal(err)
+	}
 	if err := m.writeRecord(rec); err != nil {
 		t.Fatal(err)
 	}
@@ -134,12 +141,15 @@ if (result.status !== 0 || result.stdout !== "terminal-ready") {
 	if !strings.Contains(extensions.String(), "mirror-and-mountain.aeris-editor-idle") {
 		t.Fatalf("browser editor did not discover idle warning extension: %s", extensions.String())
 	}
-	writeScript := `printf 'edited-through-editor\n' > "$EDITOR_THEME_PATH/fixture.txt"; printf 'persisted-browser-home\n' > "$HOME/editor-home-fixture"`
+	writeScript := `printf 'edited-through-editor\n' > "$EDITOR_THEME_PATH/fixture.txt"; printf 'site-edited-through-editor\n' > /var/www/html/site-fixture.txt; printf 'persisted-browser-home\n' > "$HOME/editor-home-fixture"`
 	if err := m.runEditor(ctx, latest, []string{"exec", "-T", "--user", "www-data", "editor", "sh", "-c", writeScript}, io.Discard); err != nil {
 		t.Fatalf("edit live theme as nonroot editor user: %v", err)
 	}
 	if data, err := os.ReadFile(filepath.Join(theme, "fixture.txt")); err != nil || string(data) != "edited-through-editor\n" {
 		t.Fatalf("editor was not editing the actual theme tree: %q %v", data, err)
+	}
+	if data, err := os.ReadFile(siteFile); err != nil || string(data) != "site-edited-through-editor\n" {
+		t.Fatalf("editor could not edit the site outside the theme: %q %v", data, err)
 	}
 	backendURL := fmt.Sprintf("http://127.0.0.1:%d", latest.Editor.Port)
 	client := &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}

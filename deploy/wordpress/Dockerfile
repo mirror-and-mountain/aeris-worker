@@ -91,6 +91,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certifi
     && mkdir /opt/code-server \
     && tar -xzf /opt/code-server.tar.gz --strip-components=1 -C /opt/code-server \
     && rm /opt/code-server.tar.gz
+RUN mv /usr/local/bin/wp /usr/local/bin/wp-real
+COPY --chmod=755 wp-ssh.sh /usr/local/bin/wp
+COPY --chmod=755 ssh-db-client.sh /usr/local/bin/aeris-db-client
+RUN ln -s aeris-db-client /usr/local/bin/mysql \
+    && ln -s aeris-db-client /usr/local/bin/mariadb \
+    && ln -s aeris-db-client /usr/local/bin/mysqldump \
+    && ln -s aeris-db-client /usr/local/bin/mariadb-dump
 COPY --chmod=755 editor-entrypoint.sh /usr/local/bin/aeris-editor-entrypoint
 COPY --chmod=644 editor-idle/package.json editor-idle/extension.js editor-idle/install.js /opt/aeris-editor-idle/
 RUN install -d -m 755 -o www-data -g www-data /home/www-data/.local/share/code-server/User

@@ -501,7 +501,7 @@ func (m *Manager) createBackup(ctx context.Context, rec record, op *BackupStatus
 		return errors.Join(err, db.Close())
 	}
 	script := `export MYSQL_PWD="$MARIADB_PASSWORD"; exec mariadb-dump --skip-ssl --host=127.0.0.1 --user="$MARIADB_USER" --single-transaction --routines --triggers --events -- "$MARIADB_DATABASE"`
-	args := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.templates, "compose.yaml"), "exec", "-T", "mariadb", "sh", "-c", script}
+	args := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.yaml"), "exec", "-T", "mariadb", "sh", "-c", script}
 	runErr := m.runner.(splitRunner).RunSplit(ctx, m.engine, args, m.environment(rec, Request{}), db, log)
 	closeErr := errors.Join(db.Close(), log.Close())
 	if err := errors.Join(runErr, closeErr); err != nil {
@@ -523,7 +523,10 @@ func (m *Manager) createBackup(ctx context.Context, rec record, op *BackupStatus
 	if theme == "" {
 		theme = rec.Slug
 	}
-	manifest := backup.Manifest{Version: backup.FormatVersion, SiteSlug: rec.Slug, ThemeSlug: theme, Environment: env, URL: rec.URL, TablePrefix: tablePrefix, CreatedAt: time.Now().UTC()}
+	manifest := backup.Manifest{Version: backup.FormatVersion, SiteSlug: rec.Slug, ThemeSlug: theme, Environment: env, URL: rec.URL, TablePrefix: tablePrefix, CreatedAt: time.Now().UTC(), RuntimeRecorded: true}
+	if rec.Runtime != nil {
+		manifest.Runtime = &backup.Runtime{Release: rec.Runtime.Release, SiteUID: rec.Runtime.SiteUID, SiteGID: rec.Runtime.SiteGID}
+	}
 	writeErr := backup.Write(&contextWriter{ctx: ctx, writer: io.MultiWriter(output, hash)}, filepath.Join(m.root, rec.Slug, "files"), db.Name(), manifest)
 	info, statErr := output.Stat()
 	syncErr := output.Sync()

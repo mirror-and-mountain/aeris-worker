@@ -32,6 +32,8 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return runServer(ctx, args[1:], stdout, stderr)
 	case "install":
 		return runInstall(ctx, args[1:], os.Stdin, stdout, stderr)
+	case "configure":
+		return runConfigure(ctx, args[1:], stdout, stderr)
 	case "run":
 		return runInstalledService(args[1:], stdout, stderr)
 	case "status":
@@ -66,6 +68,7 @@ func printUsage(w io.Writer) {
 
 Commands:
   install   Install this bundle as a managed worker service
+  configure Change installed worker budgets while stopped
   run       Start the installed worker service in the background
   status    Check whether the installed worker service is running
   inspect   Show observed resources for this worker's running environments

@@ -18,11 +18,23 @@ import (
 
 // EnvironmentUsage is a snapshot of running containers in one owned project.
 type EnvironmentUsage struct {
-	Slug, Environment string
-	Containers        int
-	CPUPercent        float64
-	MemoryBytes       float64
-	MemoryLimitBytes  float64
+	Slug             string  `json:"slug"`
+	Environment      string  `json:"environment"`
+	Containers       int     `json:"containers"`
+	CPUPercent       float64 `json:"cpu_percent"`
+	MemoryBytes      float64 `json:"memory_bytes"`
+	MemoryLimitBytes float64 `json:"memory_limit_bytes"`
+}
+
+func (m *Manager) UsageSupported() bool {
+	return m.engine == "docker"
+}
+
+func (m *Manager) InspectUsage(ctx context.Context) ([]EnvironmentUsage, error) {
+	if !m.UsageSupported() {
+		return nil, errors.New("usage inspection requires Docker")
+	}
+	return inspectUsage(ctx, m.root, m.engine, os.Environ(), m.runner)
 }
 
 // InspectUsage reads worker metadata and Docker state without taking the worker

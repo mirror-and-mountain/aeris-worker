@@ -18,7 +18,6 @@ func TestDockerProvisionPreparesFileOwnership(t *testing.T) {
 	t.Setenv("AERIS_SITE_GID", "33")
 	t.Setenv("AERIS_HOST_CPU_MILLIS", "")
 	t.Setenv("AERIS_HOST_MEMORY_MB", "")
-	t.Setenv("AERIS_HOST_MAX_SITES", "")
 	t.Setenv("AERIS_XFS_QUOTAS", "")
 	m := newTestManager(t, commandRunner{})
 	m.engine = "docker"

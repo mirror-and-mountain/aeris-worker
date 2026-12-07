@@ -113,30 +113,21 @@ func (a ResourceAllocation) total(environment string) (ServiceLimit, error) {
 }
 
 type ResourceStatus struct {
-	HostID                 string        `json:"host_id"`
-	Hostname               string        `json:"hostname,omitempty"`
-	Configured             bool          `json:"configured"`
-	Budget                 ServiceLimit  `json:"budget"`
-	Reserved               ServiceLimit  `json:"reserved"`
-	Remaining              ServiceLimit  `json:"remaining"`
-	DiskQuota              bool          `json:"disk_quota_supported"`
-	DiskBudgetMB           int64         `json:"disk_budget_mb"`
-	DiskReservedMB         int64         `json:"disk_reserved_mb"`
-	DiskRemainingMB        int64         `json:"disk_remaining_mb"`
-	Error                  string        `json:"error,omitempty"`
-	Capacity               *ServiceLimit `json:"capacity,omitempty"`
-	Overhead               *ServiceLimit `json:"overhead,omitempty"`
-	FullSiteReservations   bool          `json:"full_site_reservations"`
-	HybridReservations     bool          `json:"hybrid_reservations"`
-	SiteLimit              int64         `json:"site_limit"`
-	SitesReserved          int64         `json:"sites_reserved"`
-	SitesRemaining         int64         `json:"sites_remaining"`
-	LegacySites            int64         `json:"legacy_sites"`
-	EnvironmentsRegistered int64         `json:"environments_registered"`
-	EnvironmentLimit       *int64        `json:"environment_limit"`
-	EnvironmentsRemaining  *int64        `json:"environments_remaining"`
-	SizeProfiles           SizeProfiles  `json:"size_profiles,omitempty"`
-	SizePresets            string        `json:"size_presets,omitempty"`
+	HostID                  string        `json:"host_id"`
+	Hostname                string        `json:"hostname,omitempty"`
+	Configured              bool          `json:"configured"`
+	Budget                  ServiceLimit  `json:"budget"`
+	Reserved                ServiceLimit  `json:"reserved"`
+	Remaining               ServiceLimit  `json:"remaining"`
+	DiskQuota               bool          `json:"disk_quota_supported"`
+	DiskBudgetMB            int64         `json:"disk_budget_mb"`
+	DiskReservedMB          int64         `json:"disk_reserved_mb"`
+	DiskRemainingMB         int64         `json:"disk_remaining_mb"`
+	Error                   string        `json:"error,omitempty"`
+	Capacity                *ServiceLimit `json:"capacity,omitempty"`
+	Overhead                *ServiceLimit `json:"overhead,omitempty"`
+	EnvironmentReservations bool          `json:"environment_reservations"`
+	EnvironmentsRegistered  int64         `json:"environments_registered"`
 }
 
 // ReservationCredit is the capacity already charged for an installed environment.
@@ -153,38 +144,30 @@ func environmentName(rec record) string {
 	return rec.Environment
 }
 
-func reservationCredit(rec, root record) (ReservationCredit, error) {
+func reservationCredit(rec record) (ReservationCredit, error) {
 	environment := environmentName(rec)
 	allocation := rec.Resources
-	if root.ReserveAllEnvironments && root.ResourcePlan != nil {
-		allocation = root.ResourcePlan[environment]
-	}
 	total, err := allocation.total(environment)
 	if err != nil {
 		return ReservationCredit{}, err
 	}
-	if !root.ReserveAllEnvironments && environment != "production" && rec.ConfirmedStopped && (rec.Status == "stopped" || rec.Status == "removed") {
+	if environment != "production" && rec.ConfirmedStopped && (rec.Status == "stopped" || rec.Status == "removed") {
 		total = ServiceLimit{}
 	}
 	return ReservationCredit{total.CPUMillis, total.MemoryMB, allocation.DiskMB}, nil
 }
 
 func (m *Manager) siteWithReservationLocked(rec record) (Site, error) {
-	root := rec
-	if rec.SourceSiteSlug != "" {
-		var err error
-		root, err = m.readRecord(rec.SourceSiteSlug)
-		if err != nil {
-			return Site{}, err
-		}
-	}
-	credit, err := reservationCredit(rec, root)
-	if err != nil {
-		return rec.Site, nil
-	}
 	site := rec.Site
-	site.ReserveAllEnvironments = root.ReserveAllEnvironments
-	site.ResourcePlan = root.ResourcePlan
+	if rec.Demo != nil {
+		site.IsDemo = true
+		site.DemoExpiresAt = rec.Demo.ExpiresAt
+		site.DemoProvisionBy = &rec.Demo.ProvisionDeadline
+	}
+	credit, err := reservationCredit(rec)
+	if err != nil {
+		return site, nil
+	}
 	site.ReservedResources = &credit
 	return site, nil
 }
@@ -199,6 +182,29 @@ type quotaBackend interface {
 	close() error
 }
 
+// ValidateConfiguredBudgetLocked checks existing reservations while the worker is stopped.
+func ValidateConfiguredBudgetLocked(lock *WorkerDataLock, budget ServiceLimit) (err error) {
+	if lock == nil || lock.file == nil {
+		return errors.New("a live worker data lock is required")
+	}
+	quota, diskBudget, err := configureDiskQuota(lock.root)
+	if err != nil {
+		return fmt.Errorf("inspect disk quota configuration: %w", err)
+	}
+	if quota != nil {
+		defer func() { err = errors.Join(err, quota.close()) }()
+	}
+	manager := &Manager{root: lock.root, hostBudget: budget, quota: quota, diskBudgetMB: diskBudget}
+	status, err := manager.resourceStatusLocked()
+	if err != nil {
+		return fmt.Errorf("inspect existing reservations: %w", err)
+	}
+	if status.Remaining.CPUMillis < 0 || status.Remaining.MemoryMB < 0 {
+		return errors.New("site budget cannot be reduced below existing reservations")
+	}
+	return nil
+}
+
 func (m *Manager) ResourceStatus() (ResourceStatus, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -207,7 +213,7 @@ func (m *Manager) ResourceStatus() (ResourceStatus, error) {
 
 func (m *Manager) resourceStatusLocked() (ResourceStatus, error) {
 	s := ResourceStatus{HostID: m.hostID, Hostname: m.hostname, Configured: m.hostBudget != (ServiceLimit{}), Budget: m.hostBudget, DiskQuota: m.quota != nil, DiskBudgetMB: m.diskBudgetMB,
-		HybridReservations: true, SiteLimit: m.maximumSites(), SizeProfiles: cloneSizeProfiles(m.sizeProfiles), SizePresets: m.sizePresets}
+		EnvironmentReservations: true}
 	if m.hostCapacity != (ServiceLimit{}) {
 		capacity, overhead := m.hostCapacity, m.hostOverhead
 		s.Capacity, s.Overhead = &capacity, &overhead
@@ -217,18 +223,11 @@ func (m *Manager) resourceStatusLocked() (ResourceStatus, error) {
 		return s, err
 	}
 	s.EnvironmentsRegistered = int64(len(sites))
-	if m.environmentLimit != nil {
-		limit := *m.environmentLimit
-		remaining := max(int64(0), limit-s.EnvironmentsRegistered)
-		s.EnvironmentLimit, s.EnvironmentsRemaining = &limit, &remaining
-	}
-	records := make(map[string]record, len(sites))
 	for _, site := range sites {
 		rec, err := m.readRecord(site.Slug)
 		if err != nil {
 			return s, err
 		}
-		records[site.Slug] = rec
 		if rec.Resources.DiskMB > 0 {
 			if m.quota == nil || rec.QuotaProjectID == 0 || rec.QuotaState != "active" {
 				return s, fmt.Errorf("site %s has an unresolved disk quota reservation", site.Slug)
@@ -237,57 +236,17 @@ func (m *Manager) resourceStatusLocked() (ResourceStatus, error) {
 				return s, fmt.Errorf("verify site %s disk quota: %w", site.Slug, err)
 			}
 		}
-	}
-	for _, rec := range records {
-		root := rec
-		if rec.SourceSiteSlug != "" {
-			var ok bool
-			root, ok = records[rec.SourceSiteSlug]
-			if !ok || root.SourceSiteSlug != "" || rec.ResourcePlan != nil {
-				return s, fmt.Errorf("site %s has no valid root reservation", rec.Slug)
-			}
-		} else {
-			s.SitesReserved++
-			if rec.ResourcePlan == nil {
-				s.LegacySites++
-			}
+		credit, err := reservationCredit(rec)
+		if err != nil {
+			return s, fmt.Errorf("site %s has no valid resource reservation: %w", rec.Slug, err)
 		}
-		environment := environmentName(rec)
-		if root.ResourcePlan != nil {
-			total, disk, err := root.ResourcePlan.total()
-			if err != nil {
-				return s, err
-			}
-			if root.ReserveAllEnvironments {
-				if err := allocationWithin(rec.Resources, root.ResourcePlan[environment], environment); err != nil {
-					return s, fmt.Errorf("site %s exceeds its reservation: %w", rec.Slug, err)
-				}
-			}
-			if rec.SourceSiteSlug == "" {
-				if root.ReserveAllEnvironments && disk > 0 && m.quota == nil {
-					return s, fmt.Errorf("site %s has an unavailable disk quota reservation", rec.Slug)
-				}
-				if root.ReserveAllEnvironments {
-					s.Reserved.CPUMillis += total.CPUMillis
-					s.Reserved.MemoryMB += total.MemoryMB
-					s.DiskReservedMB += disk
-				}
-			}
-		}
-		if !root.ReserveAllEnvironments || root.ResourcePlan == nil {
-			credit, err := reservationCredit(rec, root)
-			if err != nil {
-				return s, fmt.Errorf("site %s has no valid resource reservation: %w", rec.Slug, err)
-			}
-			s.Reserved.CPUMillis += credit.CPUMillis
-			s.Reserved.MemoryMB += credit.MemoryMB
-			s.DiskReservedMB += credit.DiskMB
-		}
+		s.Reserved.CPUMillis += credit.CPUMillis
+		s.Reserved.MemoryMB += credit.MemoryMB
+		s.DiskReservedMB += credit.DiskMB
 	}
 	s.Remaining.CPUMillis = s.Budget.CPUMillis - s.Reserved.CPUMillis
 	s.Remaining.MemoryMB = s.Budget.MemoryMB - s.Reserved.MemoryMB
 	s.DiskRemainingMB = s.DiskBudgetMB - s.DiskReservedMB
-	s.SitesRemaining = s.SiteLimit - s.SitesReserved
 	return s, nil
 }
 
@@ -320,11 +279,12 @@ func (m *Manager) applyQuotaReservation(rec *record) error {
 		return nil
 	}
 	dirs := m.quotaDirectories(*rec)
-	uid, err := strconv.Atoi(m.siteUID)
+	siteUID, siteGID := m.runtimeIDs(*rec)
+	uid, err := strconv.Atoi(siteUID)
 	if err != nil {
 		return err
 	}
-	gid, err := strconv.Atoi(m.siteGID)
+	gid, err := strconv.Atoi(siteGID)
 	if err != nil {
 		return err
 	}
@@ -367,14 +327,6 @@ func (m *Manager) assertReservationsWithinBudget() error {
 }
 
 func (m *Manager) admitStartLocked(rec record) error {
-	root := rec
-	if rec.SourceSiteSlug != "" {
-		var err error
-		root, err = m.lifecycleRecord(rec.SourceSiteSlug)
-		if err != nil {
-			return err
-		}
-	}
 	status, err := m.resourceStatusLocked()
 	if err != nil {
 		return err
@@ -385,7 +337,7 @@ func (m *Manager) admitStartLocked(rec record) error {
 	if status.Remaining.CPUMillis < 0 || status.Remaining.MemoryMB < 0 || status.DiskRemainingMB < 0 {
 		return ErrInsufficientResources
 	}
-	credit, err := reservationCredit(rec, root)
+	credit, err := reservationCredit(rec)
 	if err != nil {
 		return err
 	}
@@ -432,30 +384,15 @@ func (m *Manager) UpdateResources(slug string, allocation ResourceAllocation) (S
 	if !status.Configured {
 		return Site{}, fmt.Errorf("%w: host resource budget is not configured", ErrConflict)
 	}
-	root := rec
-	if rec.SourceSiteSlug != "" {
-		root, err = m.lifecycleRecord(rec.SourceSiteSlug)
-		if err != nil {
-			return Site{}, err
-		}
-	}
-	credit, err := reservationCredit(rec, root)
+	credit, err := reservationCredit(rec)
 	if err != nil {
 		return Site{}, err
 	}
-	if root.ReserveAllEnvironments && root.ResourcePlan != nil {
-		environment := rec.Environment
-		if environment == "" {
-			environment = "development"
-		}
-		if err := allocationWithin(allocation, root.ResourcePlan[environment], environment); err != nil {
-			return Site{}, err
-		}
-	} else if !status.Configured || next.CPUMillis > status.Remaining.CPUMillis+credit.CPUMillis ||
+	if next.CPUMillis > status.Remaining.CPUMillis+credit.CPUMillis ||
 		next.MemoryMB > status.Remaining.MemoryMB+credit.MemoryMB {
 		return Site{}, ErrInsufficientResources
 	}
-	if !root.ReserveAllEnvironments && allocation.DiskMB > status.DiskRemainingMB+credit.DiskMB {
+	if allocation.DiskMB > status.DiskRemainingMB+credit.DiskMB {
 		return Site{}, ErrInsufficientResources
 	}
 	if allocation.DiskMB != rec.Resources.DiskMB {
@@ -471,14 +408,6 @@ func (m *Manager) UpdateResources(slug string, allocation ResourceAllocation) (S
 	rec.Status = observed.Status
 	rec.ConfirmedStopped = true
 	rec.Resources = allocation
-	if !root.ReserveAllEnvironments && root.ResourcePlan != nil {
-		root.ResourcePlan[environmentName(rec)] = allocation
-		if root.Slug == rec.Slug {
-			rec.ResourcePlan = root.ResourcePlan
-		} else if err := m.writeRecord(root); err != nil {
-			return Site{}, err
-		}
-	}
 	if err := m.writeRecord(rec); err != nil {
 		return Site{}, err
 	}
@@ -516,16 +445,6 @@ func hostIdentity(root string) (string, error) {
 
 func (m *Manager) configureHostBudget() error {
 	cpu, memory := os.Getenv("AERIS_HOST_CPU_MILLIS"), os.Getenv("AERIS_HOST_MEMORY_MB")
-	if value := os.Getenv("AERIS_HOST_MAX_SITES"); value != "" {
-		limit, err := strconv.ParseInt(value, 10, 64)
-		if err != nil || limit <= 0 || limit > 100000 {
-			return errors.New("AERIS_HOST_MAX_SITES must be an integer between 1 and 100000")
-		}
-		if cpu == "" || memory == "" {
-			return errors.New("AERIS_HOST_MAX_SITES requires a configured CPU and memory budget")
-		}
-		m.siteLimit = limit
-	}
 	if cpu == "" && memory == "" {
 		return nil
 	}

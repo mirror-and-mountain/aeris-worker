@@ -1,0 +1,321 @@
+package runtimerelease
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+// Snapshot identifies an immutable set of release templates retained by a worker.
+type Snapshot struct {
+	Reference    string   `json:"reference"`
+	Manifest     Manifest `json:"manifest"`
+	Fingerprint  string   `json:"fingerprint"`
+	BuildVersion int      `json:"build_version,omitempty"`
+}
+
+// Build definitions are part of retained snapshots; preserve old generators
+// and use a new version and directory when their output changes.
+const currentBuildVersion = 1
+
+func snapshotDirectory(root string, snapshot Snapshot) string {
+	digest := strings.TrimPrefix(snapshot.Reference, releaseImagePrefix+"sha256:")
+	if snapshot.BuildVersion != 0 {
+		digest += fmt.Sprintf("-v%d", snapshot.BuildVersion)
+	}
+	return filepath.Join(root, ".runtime-releases", digest)
+}
+
+// TemplatesPath returns the template path of a previously verified snapshot.
+func TemplatesPath(root string, snapshot Snapshot) string {
+	return filepath.Join(snapshotDirectory(root, snapshot), "templates")
+}
+
+// Retain atomically stores a validated bundle in a private worker data directory.
+// The caller must hold the worker data lock while retaining or using a snapshot.
+func Retain(root, reference string, bundle Bundle) (Snapshot, error) {
+	var snapshot Snapshot
+	if !validReference(reference, bundle.Manifest.Version) {
+		return snapshot, ErrInvalidRelease
+	}
+	if err := validateBundle(bundle); err != nil {
+		return snapshot, err
+	}
+	dockerfile, err := DerivedDockerfile(bundle)
+	if err != nil {
+		return snapshot, err
+	}
+	files := make(map[string]File, len(bundle.Templates)+1)
+	for name, file := range bundle.Templates {
+		files[filepath.Join("templates", filepath.FromSlash(name))] = File{
+			Data: file.Data,
+			Mode: 0600 | (file.Mode & 0100),
+		}
+	}
+	if _, exists := files[filepath.Join("templates", "Dockerfile.aeris-runtime")]; exists {
+		return Snapshot{}, errors.New("runtime bundle conflicts with the generated Dockerfile")
+	}
+	// Published templates are retained intact; the generated Dockerfile is an
+	// additional build definition based solely on their digest-pinned images.
+	files[filepath.Join("templates", "Dockerfile.aeris-runtime")] = File{Data: []byte(dockerfile), Mode: 0600}
+	manifest, err := json.Marshal(bundle.Manifest)
+	if err != nil {
+		return snapshot, err
+	}
+	files["manifest.json"] = File{Data: manifest, Mode: 0600}
+	snapshot = Snapshot{Reference: reference, Manifest: bundle.Manifest, Fingerprint: fingerprint(files), BuildVersion: currentBuildVersion}
+
+	info, err := os.Lstat(root)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 {
+		return Snapshot{}, errors.New("runtime release root must be a private real directory")
+	}
+	cache := filepath.Join(root, ".runtime-releases")
+	if err := os.Mkdir(cache, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		return Snapshot{}, fmt.Errorf("create runtime release directory: %w", err)
+	}
+	info, err = os.Lstat(cache)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 {
+		return Snapshot{}, errors.New("runtime release directory must be private")
+	}
+	destination := snapshotDirectory(root, snapshot)
+	if _, err := os.Lstat(destination); err == nil {
+		if err := verifyFiles(destination, files); err != nil {
+			return Snapshot{}, fmt.Errorf("retained runtime release does not match: %w", err)
+		}
+		return snapshot, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return Snapshot{}, err
+	}
+	stage, err := os.MkdirTemp(cache, ".stage-")
+	if err != nil {
+		return Snapshot{}, fmt.Errorf("stage runtime release: %w", err)
+	}
+	defer os.RemoveAll(stage)
+	for name, file := range files {
+		filename := filepath.Join(stage, name)
+		if err := os.MkdirAll(filepath.Dir(filename), 0700); err != nil {
+			return Snapshot{}, err
+		}
+		f, err := os.OpenFile(filename, os.O_WRONLY|os.O_CREATE|os.O_EXCL, fs.FileMode(file.Mode))
+		if err != nil {
+			return Snapshot{}, err
+		}
+		writeErr := f.Chmod(fs.FileMode(file.Mode))
+		if writeErr == nil {
+			_, writeErr = f.Write(file.Data)
+		}
+		if writeErr == nil {
+			writeErr = f.Sync()
+		}
+		if err := errors.Join(writeErr, f.Close()); err != nil {
+			return Snapshot{}, fmt.Errorf("write retained runtime file: %w", err)
+		}
+	}
+	var directories []string
+	err = filepath.WalkDir(stage, func(name string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			directories = append(directories, name)
+		}
+		return nil
+	})
+	if err != nil {
+		return Snapshot{}, err
+	}
+	for i := len(directories) - 1; i >= 0; i-- {
+		if err := syncDirectory(directories[i]); err != nil {
+			return Snapshot{}, err
+		}
+	}
+	if err := os.Rename(stage, destination); err != nil {
+		return Snapshot{}, fmt.Errorf("publish retained runtime release: %w", err)
+	}
+	if err := syncDirectory(cache); err != nil {
+		return Snapshot{}, err
+	}
+	if err := syncDirectory(root); err != nil {
+		return Snapshot{}, err
+	}
+	return snapshot, nil
+}
+
+// Verify checks that a retained snapshot still matches its recorded fingerprint.
+func Verify(root string, snapshot Snapshot) (string, error) {
+	if !validReference(snapshot.Reference, snapshot.Manifest.Version) || snapshot.BuildVersion < 0 ||
+		snapshot.BuildVersion > currentBuildVersion ||
+		len(snapshot.Fingerprint) != 64 || strings.Trim(snapshot.Fingerprint, "0123456789abcdef") != "" {
+		return "", ErrInvalidRelease
+	}
+	cache := filepath.Join(root, ".runtime-releases")
+	destination := snapshotDirectory(root, snapshot)
+	for _, directory := range []string{root, cache, destination} {
+		info, err := os.Lstat(directory)
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 {
+			return "", errors.New("retained runtime release directory is missing or unsafe")
+		}
+	}
+	files := make(map[string]File)
+	var total int64
+	err := filepath.WalkDir(destination, func(name string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			if info.Mode().Perm()&0077 != 0 {
+				return errors.New("runtime directory is not private")
+			}
+			return nil
+		}
+		if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 1<<20 || info.Size() < 0 || len(files) >= 1002 {
+			return errors.New("retained runtime file is unsafe")
+		}
+		total += info.Size()
+		if total > maxBundleSize+(1<<20) {
+			return errors.New("retained runtime files exceed size limit")
+		}
+		relative, err := filepath.Rel(destination, name)
+		if err != nil {
+			return err
+		}
+		content, err := os.ReadFile(name)
+		if err != nil {
+			return err
+		}
+		files[relative] = File{Data: content, Mode: int64(info.Mode().Perm())}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	if fingerprint(files) != snapshot.Fingerprint {
+		return "", errors.New("retained runtime fingerprint differs")
+	}
+	manifest, err := json.Marshal(snapshot.Manifest)
+	if err != nil || !bytes.Equal(files["manifest.json"].Data, manifest) {
+		return "", errors.New("retained runtime manifest differs")
+	}
+	bundle := Bundle{Manifest: snapshot.Manifest, Templates: make(map[string]File)}
+	for name, file := range files {
+		if name == "manifest.json" || name == filepath.Join("templates", "Dockerfile.aeris-runtime") {
+			continue
+		}
+		relative, err := filepath.Rel("templates", name)
+		if err != nil || relative == "." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
+			return "", errors.New("unexpected retained runtime file")
+		}
+		bundle.Templates[filepath.ToSlash(relative)] = file
+	}
+	dockerfile, err := derivedDockerfile(bundle, snapshot.BuildVersion != 0)
+	if err != nil || !bytes.Equal(files[filepath.Join("templates", "Dockerfile.aeris-runtime")].Data, []byte(dockerfile)) {
+		return "", errors.New("retained runtime build definition differs")
+	}
+	return filepath.Join(destination, "templates"), nil
+}
+
+// VerifyForUse also requires Compose templates to support immutable image selection.
+func VerifyForUse(root string, snapshot Snapshot) (string, error) {
+	dir, err := Verify(root, snapshot)
+	if err != nil {
+		return "", err
+	}
+	required := map[string][]string{
+		"compose.yaml":        {"${AERIS_WORDPRESS_IMAGE", "${AERIS_MARIADB_IMAGE", "${AERIS_RUNTIME_DOCKERFILE"},
+		"compose.dev.yaml":    {"${AERIS_DEV_TOOLS_IMAGE", "${AERIS_MARIADB_IMAGE", "${AERIS_RUNTIME_DOCKERFILE"},
+		"compose.setup.yaml":  {"${AERIS_SETUP_IMAGE", "${AERIS_RUNTIME_DOCKERFILE"},
+		"compose.ssh.yaml":    {"${AERIS_SSH_IMAGE", "${AERIS_RUNTIME_DOCKERFILE"},
+		"compose.editor.yaml": {"${AERIS_EDITOR_IMAGE", "${AERIS_RUNTIME_DOCKERFILE"},
+	}
+	for name, markers := range required {
+		content, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			return "", err
+		}
+		for _, marker := range markers {
+			if !bytes.Contains(content, []byte(marker)) {
+				return "", fmt.Errorf("runtime template %s does not support immutable image selection", name)
+			}
+		}
+	}
+	return dir, nil
+}
+
+func syncDirectory(path string) error {
+	dir, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	return errors.Join(dir.Sync(), dir.Close())
+}
+
+func fingerprint(files map[string]File) string {
+	names := make([]string, 0, len(files))
+	for name := range files {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var buffer bytes.Buffer
+	for _, name := range names {
+		file := files[name]
+		sum := sha256.Sum256(file.Data)
+		fmt.Fprintf(&buffer, "%d:%s:%o:%x\n", len(name), name, file.Mode, sum)
+	}
+	sum := sha256.Sum256(buffer.Bytes())
+	return hex.EncodeToString(sum[:])
+}
+
+func verifyFiles(root string, expected map[string]File) error {
+	remaining := make(map[string]File, len(expected))
+	for name, file := range expected {
+		remaining[name] = file
+	}
+	err := filepath.WalkDir(root, func(name string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			if info.Mode().Perm()&0077 != 0 {
+				return errors.New("runtime directory is not private")
+			}
+			return nil
+		}
+		relative, err := filepath.Rel(root, name)
+		if err != nil {
+			return err
+		}
+		file, ok := remaining[relative]
+		if !ok || !info.Mode().IsRegular() || info.Mode().Perm() != fs.FileMode(file.Mode) || info.Size() != int64(len(file.Data)) {
+			return errors.New("runtime file is missing, unexpected or unsafe")
+		}
+		data, err := os.ReadFile(name)
+		if err != nil || !bytes.Equal(data, file.Data) {
+			return errors.New("runtime file content differs")
+		}
+		delete(remaining, relative)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(remaining) != 0 {
+		return errors.New("runtime files are missing")
+	}
+	return nil
+}

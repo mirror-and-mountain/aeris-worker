@@ -75,6 +75,25 @@ func TestEmergencyStopRejectsMismatchedContainerOwnership(t *testing.T) {
 	}
 }
 
+func TestEmergencyStopDoesNotDependOnRetainedRuntimeFiles(t *testing.T) {
+	runner := &emergencyRunner{running: true}
+	m := newTestManager(t, runner)
+	if err := os.Mkdir(filepath.Join(m.root, "example"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	rec := record{Site: Site{Slug: "example", Environment: "production", Status: "ready"},
+		Project: "aeris-example-012345abcdef", Runtime: &runtimeBinding{SiteUID: "33", SiteGID: "33"}}
+	if err := m.writeRecord(rec); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.readRecord("example"); err == nil {
+		t.Fatal("broken runtime was accepted for normal operations")
+	}
+	if err := m.EmergencyStop("example", "example"); err != nil || runner.running {
+		t.Fatalf("emergency stop could not stop owned containers: %v", err)
+	}
+}
+
 func TestEmergencyStopCancelsProvisioningBeforeRecordExists(t *testing.T) {
 	m := newTestManager(t, &emergencyRunner{})
 	op, err := m.emergency.begin(context.Background(), "example")

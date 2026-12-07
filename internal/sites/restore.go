@@ -15,8 +15,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/mirror-and-mountain/aeris-worker/internal/backup"
+	"github.com/mirror-and-mountain/aeris-worker/internal/runtimerelease"
 )
 
 const MaxRestoreBundleSize int64 = 10 << 30
@@ -31,6 +33,14 @@ func (m *Manager) RestoreSupported() bool {
 
 func (m *Manager) ExternalRestoreSupported() bool {
 	return m.RestoreSupported()
+}
+
+func (m *Manager) DemoRestoreSupported() bool {
+	if m == nil || !m.publicURLs || !m.ExternalRestoreSupported() {
+		return false
+	}
+	_, ok := m.runner.(privateInputRunner)
+	return ok
 }
 
 func (m *Manager) BackupKeepStoppedSupported() bool {
@@ -56,8 +66,6 @@ type RestoreCreate struct {
 	ManagedIngress         bool                `json:"managed_ingress"`
 	ManagedIngressHostname string              `json:"managed_ingress_hostname,omitempty"`
 	Resources              *ResourceAllocation `json:"resources,omitempty"`
-	ResourcePlan           ResourcePlan        `json:"resource_plan,omitempty"`
-	ReserveAllEnvironments bool                `json:"reserve_all_environments,omitempty"`
 	RestoreStopped         bool                `json:"restore_stopped,omitempty"`
 }
 
@@ -68,6 +76,18 @@ type RestoreRequest struct {
 	Create         *RestoreCreate         `json:"create,omitempty"`
 	KeepStopped    bool                   `json:"keep_stopped,omitempty"`
 	ExternalSource *RestoreExternalSource `json:"external_source,omitempty"`
+	Demo           *DemoRestoreOptions    `json:"demo,omitempty"`
+}
+
+type DemoRestoreOptions struct {
+	LifetimeSeconds int64    `json:"lifetime_seconds"`
+	ResetTables     []string `json:"reset_tables"`
+}
+
+type DemoRestoreRequest struct {
+	Restore       RestoreRequest                `json:"restore"`
+	Options       DemoRestoreOptions            `json:"options"`
+	Administrator WordPressAdministratorRequest `json:"administrator"`
 }
 
 type RestoreExternalSource struct {
@@ -317,6 +337,42 @@ func (m *Manager) RestoreStatus(slug, id string) (RestoreStatus, error) {
 }
 
 func (m *Manager) StartRestore(slug string, req RestoreRequest) (RestoreStatus, error) {
+	if req.Demo != nil {
+		return RestoreStatus{}, fmt.Errorf("%w: demo restores require the dedicated operation", ErrInvalid)
+	}
+	return m.startRestore(slug, req, nil)
+}
+
+// StartDemoRestore prepares a standalone demo without persisting its administrator password.
+func (m *Manager) StartDemoRestore(slug string, request DemoRestoreRequest) (RestoreStatus, error) {
+	req := request.Restore
+	if req.Demo != nil || req.Create == nil || req.Create.Environment != "development" ||
+		req.Create.SourceSiteSlug != "" || !req.Create.ManagedIngress || req.Create.PublicURL == "" ||
+		req.Create.RestoreStopped || req.KeepStopped || req.ExternalSource == nil ||
+		request.Options.LifetimeSeconds <= 0 || request.Options.LifetimeSeconds > int64((time.Duration(1<<63-1))/time.Second) ||
+		len(request.Options.ResetTables) > 500 {
+		return RestoreStatus{}, fmt.Errorf("%w: invalid demo restore", ErrInvalid)
+	}
+	seen := make(map[string]bool)
+	for _, table := range request.Options.ResetTables {
+		if !databaseTableName.MatchString(table) || seen[table] {
+			return RestoreStatus{}, fmt.Errorf("%w: invalid or duplicate demo table", ErrInvalid)
+		}
+		seen[table] = true
+	}
+	if err := validateWordPressAdministrator(request.Administrator); err != nil {
+		return RestoreStatus{}, err
+	}
+	if _, ok := m.runner.(privateInputRunner); !ok {
+		return RestoreStatus{}, errors.New("worker command runner cannot provide private input with separate output")
+	}
+	options := request.Options
+	options.ResetTables = append([]string(nil), request.Options.ResetTables...)
+	req.Demo = &options
+	return m.startRestore(slug, req, &request.Administrator)
+}
+
+func (m *Manager) startRestore(slug string, req RestoreRequest, administrator *WordPressAdministratorRequest) (RestoreStatus, error) {
 	req.OperationID = strings.ToLower(req.OperationID)
 	if !slugPattern.MatchString(slug) || !validRestoreReceipt(req.OperationID, req.Size, req.SHA256) {
 		return RestoreStatus{}, ErrInvalid
@@ -354,6 +410,9 @@ func (m *Manager) StartRestore(slug string, req RestoreRequest) (RestoreStatus, 
 		return RestoreStatus{}, fmt.Errorf("%w: bundle is reserved for a theme seed", ErrConflict)
 	}
 	if j.Request != nil {
+		if req.Demo != nil {
+			return RestoreStatus{}, fmt.Errorf("%w: inspect the existing demo restore instead of resubmitting credentials", ErrConflict)
+		}
 		old, _ := json.Marshal(j.Request)
 		newRequest, _ := json.Marshal(req)
 		if j.Status.SiteSlug != slug || !bytes.Equal(old, newRequest) {
@@ -380,6 +439,9 @@ func (m *Manager) StartRestore(slug string, req RestoreRequest) (RestoreStatus, 
 		if err != nil {
 			return RestoreStatus{}, err
 		}
+		if rec.Demo != nil {
+			return RestoreStatus{}, fmt.Errorf("%w: demo sites only permit cleanup", ErrConflict)
+		}
 		if err := m.syncConflictLocked(rec); err != nil {
 			return RestoreStatus{}, err
 		}
@@ -387,7 +449,11 @@ func (m *Manager) StartRestore(slug string, req RestoreRequest) (RestoreStatus, 
 			return RestoreStatus{}, fmt.Errorf("%w: ready site and settled SSH required", ErrConflict)
 		}
 	} else {
-		rec, err = m.reserveRestoreSite(slug, *req.Create)
+		var demo *demoRecord
+		if req.Demo != nil {
+			demo = &demoRecord{ProvisionDeadline: time.Now().UTC().Add(2 * time.Hour)}
+		}
+		rec, err = m.reserveRestoreSite(slug, *req.Create, demo)
 		if err != nil {
 			return RestoreStatus{}, err
 		}
@@ -414,23 +480,21 @@ func (m *Manager) StartRestore(slug string, req RestoreRequest) (RestoreStatus, 
 	go func() {
 		defer m.jobs.Done()
 		defer m.emergency.finish(operation)
-		m.runRestore(operation.ctx, rec, j)
+		m.runRestore(operation.ctx, rec, j, administrator)
 	}()
 	return status, nil
 }
 
-func (m *Manager) reserveRestoreSite(slug string, c RestoreCreate) (record, error) {
+func (m *Manager) reserveRestoreSite(slug string, c RestoreCreate, demo *demoRecord) (record, error) {
 	if !slugPattern.MatchString(c.ThemeSlug) || !validEnvironment(c.Environment) || strings.TrimSpace(c.Title) == "" || len(c.Title) > 160 || strings.ContainsAny(c.Title, "\x00\r\n") {
 		return record{}, ErrInvalid
 	}
 	if c.Resources == nil {
 		return record{}, fmt.Errorf("%w: explicit service resource limits are required", ErrInvalid)
 	}
-	plan, err := m.admitSiteResourcesWithPolicy(c.Environment, *c.Resources, c.SourceSiteSlug, c.ResourcePlan, c.ReserveAllEnvironments)
-	if err != nil {
+	if err := m.admitEnvironmentResources(c.Environment, *c.Resources); err != nil {
 		return record{}, err
 	}
-	c.ResourcePlan = plan
 	quotaProjectID, err := m.reserveQuotaProject(*c.Resources)
 	if err != nil {
 		return record{}, err
@@ -461,7 +525,7 @@ func (m *Manager) reserveRestoreSite(slug string, c RestoreCreate) (record, erro
 			rootEnvironment = "development"
 		}
 		settledRoot := root.Status == "ready" || ((root.Status == "stopped" || root.Status == "removed") && root.ConfirmedStopped)
-		if !settledRoot || root.SourceSiteSlug != "" || !validEnvironment(rootEnvironment) || rootEnvironment == c.Environment || theme != c.ThemeSlug || root.Slug == slug {
+		if !settledRoot || root.Demo != nil || root.SourceSiteSlug != "" || !validEnvironment(rootEnvironment) || rootEnvironment == c.Environment || theme != c.ThemeSlug || root.Slug == slug {
 			return record{}, fmt.Errorf("%w: destination root, environment or theme mismatch", ErrConflict)
 		}
 	}
@@ -494,21 +558,16 @@ func (m *Manager) reserveRestoreSite(slug string, c RestoreCreate) (record, erro
 	if err != nil {
 		return record{}, err
 	}
-	dir := filepath.Join(m.root, slug)
-	if err := os.Mkdir(dir, 0700); err != nil {
-		if errors.Is(err, os.ErrExist) {
-			return record{}, ErrExists
-		}
-		return record{}, err
-	}
-	if err := os.Mkdir(filepath.Join(dir, "files"), 0700); err != nil {
-		return record{}, err
-	}
 	url := fmt.Sprintf("http://localhost:%d", port)
 	if c.PublicURL != "" {
 		url = c.PublicURL
 	}
-	rec := record{Site: Site{Slug: slug, ThemeSlug: c.ThemeSlug, Environment: c.Environment, SourceSiteSlug: c.SourceSiteSlug, Title: c.Title, Port: port, URL: url, Status: "provisioning", Resources: *c.Resources, ResourcePlan: c.ResourcePlan, ReserveAllEnvironments: c.SourceSiteSlug == "" && c.ReserveAllEnvironments}, Project: "aeris-" + slug + "-" + suffix, DBPassword: db, RootPassword: rootPassword, ManagedIngress: c.ManagedIngress, QuotaProjectID: quotaProjectID}
+	rec := record{Site: Site{Slug: slug, ThemeSlug: c.ThemeSlug, Environment: c.Environment, SourceSiteSlug: c.SourceSiteSlug, Title: c.Title, Port: port, URL: url, Status: "provisioning", Resources: *c.Resources}, Project: "aeris-" + slug + "-" + suffix, DBPassword: db, RootPassword: rootPassword, ManagedIngress: c.ManagedIngress, QuotaProjectID: quotaProjectID, Demo: demo}
+	if demo == nil {
+		if err := m.applyRuntimeDefault(&rec); err != nil {
+			return record{}, err
+		}
+	}
 	if quotaProjectID != 0 {
 		rec.QuotaState = "applying"
 	}
@@ -518,12 +577,49 @@ func (m *Manager) reserveRestoreSite(slug string, c RestoreCreate) (record, erro
 			rec.ManagedIngressHostname = c.ManagedIngressHostname
 		}
 	}
-	if err := m.writeRecord(rec); err != nil {
-		return record{}, err
-	}
-	if err := m.recordInstalledPlanLocked(rec); err != nil {
-		rec.Status, rec.Error = "failed", "Resource plan update failed; inspect the site before recovery."
-		return record{}, errors.Join(err, m.writeRecord(rec))
+	dir := filepath.Join(m.root, slug)
+	if demo == nil {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return record{}, ErrExists
+			}
+			return record{}, err
+		}
+		if err := os.Mkdir(filepath.Join(dir, "files"), 0700); err != nil {
+			return record{}, err
+		}
+		if err := m.writeRecord(rec); err != nil {
+			return record{}, err
+		}
+	} else {
+		stage, err := os.MkdirTemp(m.restoreDir(), ".demo-reservation-")
+		if err != nil {
+			return record{}, err
+		}
+		defer os.RemoveAll(stage)
+		if err := os.Mkdir(filepath.Join(stage, "files"), 0700); err != nil {
+			return record{}, err
+		}
+		if err := writePrivateJSON(stage, "site.json", rec); err != nil {
+			return record{}, err
+		}
+		if _, err := os.Lstat(dir); err == nil {
+			return record{}, ErrExists
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return record{}, err
+		}
+		if err := os.Rename(stage, dir); err != nil {
+			return record{}, fmt.Errorf("publish demo reservation: %w", err)
+		}
+		for _, path := range []string{m.root, m.restoreDir()} {
+			parent, err := os.Open(path)
+			if err != nil {
+				return record{}, err
+			}
+			if err := errors.Join(parent.Sync(), parent.Close()); err != nil {
+				return record{}, err
+			}
+		}
 	}
 	if err := m.applyQuotaReservation(&rec); err != nil {
 		rec.Status, rec.Error = "failed", "Disk quota setup is uncertain; inspect the project quota before recovery."
@@ -542,8 +638,8 @@ func (m *Manager) restorePhase(ctx context.Context, j *restoreJournal, phase str
 	return m.writeRestore(*j)
 }
 
-func (m *Manager) runRestore(ctx context.Context, rec record, j restoreJournal) {
-	err := m.applyRestore(ctx, rec, &j)
+func (m *Manager) runRestore(ctx context.Context, rec record, j restoreJournal, administrator *WordPressAdministratorRequest) {
+	err := m.applyRestore(ctx, rec, &j, administrator)
 	keepStopped := j.Request.KeepStopped || (j.Request.Create != nil && j.Request.Create.RestoreStopped)
 	if err == nil && keepStopped {
 		if rec.SSH.State == "enabled" {
@@ -557,6 +653,21 @@ func (m *Manager) runRestore(ctx context.Context, rec record, j restoreJournal) 
 	defer m.mu.Unlock()
 	err = errors.Join(err, ctx.Err())
 	current, readErr := m.lifecycleRecord(rec.Slug)
+	demoSaved := false
+	if err == nil && readErr == nil && j.Request.Demo != nil {
+		m.emergency.mu.Lock()
+		now := time.Now().UTC()
+		if ctx.Err() != nil || current.Demo == nil || current.demoExpired(now) {
+			err = errors.New("demo provisioning deadline elapsed before readiness")
+		} else {
+			expires := now.Add(time.Duration(j.Request.Demo.LifetimeSeconds) * time.Second)
+			current.Demo.ExpiresAt = &expires
+			current.Status, current.Error, current.Operation = "ready", "", ""
+			err = m.writeRecord(current)
+			demoSaved = err == nil
+		}
+		m.emergency.mu.Unlock()
+	}
 	if err != nil || readErr != nil {
 		slog.Error("restore failed", "site", rec.Slug, "operation", j.OperationID, "error", errors.Join(err, readErr))
 		message := "Restore failed or was interrupted; inspect the site before recovery."
@@ -564,6 +675,8 @@ func (m *Manager) runRestore(ctx context.Context, rec record, j restoreJournal) 
 		if readErr == nil {
 			m.fenceRestore(current, message)
 		}
+	} else if demoSaved {
+		j.Status.State, j.Status.Phase = "succeeded", "complete"
 	} else {
 		current.Status, current.Error, current.Operation = "ready", "", ""
 		if keepStopped {
@@ -618,7 +731,7 @@ func (m *Manager) recoverRestores() error {
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		if strings.HasPrefix(name, ".upload-") || strings.HasPrefix(name, ".journal-") || strings.HasPrefix(name, ".stage-") || strings.HasPrefix(name, ".theme-seed-") {
+		if strings.HasPrefix(name, ".upload-") || strings.HasPrefix(name, ".journal-") || strings.HasPrefix(name, ".stage-") || strings.HasPrefix(name, ".theme-seed-") || strings.HasPrefix(name, ".demo-reservation-") {
 			if err := os.RemoveAll(filepath.Join(m.restoreDir(), name)); err != nil {
 				return err
 			}
@@ -840,7 +953,38 @@ func (m *Manager) restoreCommandContext(ctx context.Context, rec record, args []
 	return m.runner.Run(ctx, m.engine, base, m.environment(rec, Request{}), output)
 }
 
-func (m *Manager) applyRestore(ctx context.Context, rec record, j *restoreJournal) (result error) {
+func (m *Manager) bindDemoRuntime(ctx context.Context, rec *record, source *backup.Runtime) error {
+	var binding *runtimeBinding
+	if source != nil {
+		if !validRuntimeID(source.SiteUID) || !validRuntimeID(source.SiteGID) {
+			return errors.New("demo backup has invalid runtime ownership")
+		}
+		if _, err := runtimerelease.VerifyForUse(m.root, source.Release); err != nil {
+			return fmt.Errorf("verify demo source runtime: %w", err)
+		}
+		binding = &runtimeBinding{Release: source.Release, SiteUID: source.SiteUID, SiteGID: source.SiteGID}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	current, err := m.lifecycleRecord(rec.Slug)
+	if err != nil {
+		return err
+	}
+	if current.Demo == nil || current.Status != "operating" || current.Operation != "restore" {
+		return fmt.Errorf("%w: demo restore reservation changed", ErrConflict)
+	}
+	current.Runtime = binding
+	if err := m.writeRecord(current); err != nil {
+		return fmt.Errorf("save demo source runtime: %w", err)
+	}
+	*rec = current
+	return nil
+}
+
+func (m *Manager) applyRestore(ctx context.Context, rec record, j *restoreJournal, administrator *WordPressAdministratorRequest) (result error) {
 	if err := m.restorePhase(ctx, j, "validating"); err != nil {
 		return err
 	}
@@ -858,8 +1002,21 @@ func (m *Manager) applyRestore(ctx context.Context, rec record, j *restoreJourna
 	if err := m.validateRestoreIdentity(rec, manifest, j.Request.ExternalSource); err != nil {
 		return err
 	}
+	if j.Request.Demo != nil {
+		if !manifest.RuntimeRecorded {
+			return errors.New("demo backup does not identify its source runtime; create a new source backup")
+		}
+		if err := m.bindDemoRuntime(ctx, &rec, manifest.Runtime); err != nil {
+			return err
+		}
+	}
 	if err := m.prepareRestoreFiles(ctx, rec, stage, manifest); err != nil {
 		return err
+	}
+	if j.Request.Demo != nil {
+		if err := validateDemoRestoreFiles(stage); err != nil {
+			return err
+		}
 	}
 	if err := m.restorePhase(ctx, j, "pausing"); err != nil {
 		return err
@@ -946,7 +1103,7 @@ func (m *Manager) applyRestore(ctx context.Context, rec record, j *restoreJourna
 	}
 
 	// The engine owns the bind mount mapping, including rootless and desktop engines.
-	if err := m.restoreCommandContext(ctx, rec, m.siteFilesOwnershipArgs(), nil, log); err != nil {
+	if err := m.restoreCommandContext(ctx, rec, m.siteFilesOwnershipArgs(rec), nil, log); err != nil {
 		return fmt.Errorf("set restored file ownership: %w", err)
 	}
 	if err := m.restorePhase(ctx, j, "rewriting URLs"); err != nil {
@@ -962,6 +1119,17 @@ func (m *Manager) applyRestore(ctx context.Context, rec record, j *restoreJourna
 		args = append(args, command...)
 		if err := m.restoreCommandContext(ctx, rec, args, nil, log); err != nil {
 			return fmt.Errorf("rewrite WordPress URLs: %w", err)
+		}
+	}
+	if j.Request.Demo != nil {
+		if err := m.restorePhase(ctx, j, "resetting demo data"); err != nil {
+			return err
+		}
+		if administrator == nil {
+			return errors.New("demo administrator credentials are unavailable")
+		}
+		if err := m.resetDemoData(ctx, rec, j.Request.Demo.ResetTables, *administrator); err != nil {
+			return err
 		}
 	}
 	if err := m.restorePhase(ctx, j, "starting site"); err != nil {

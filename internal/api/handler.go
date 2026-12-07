@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
@@ -12,7 +13,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/mirror-and-mountain/aeris-worker/internal/runtimerelease"
 	"github.com/mirror-and-mountain/aeris-worker/internal/sites"
 )
 
@@ -56,6 +59,11 @@ type restoreService interface {
 	RestoreStatus(string, string) (sites.RestoreStatus, error)
 }
 
+type demoRestoreService interface {
+	DemoRestoreSupported() bool
+	StartDemoRestore(string, sites.DemoRestoreRequest) (sites.RestoreStatus, error)
+}
+
 type backupRestoreCapabilities interface {
 	RestoreSupported() bool
 	BackupKeepStoppedSupported() bool
@@ -83,8 +91,22 @@ type resourceService interface {
 	UpdateResources(string, sites.ResourceAllocation) (sites.Site, error)
 }
 
-type environmentLimitService interface {
-	SetEnvironmentLimit(*int64) error
+type usageService interface {
+	UsageSupported() bool
+	InspectUsage(context.Context) ([]sites.EnvironmentUsage, error)
+}
+
+type runtimeReleaseInspector interface {
+	InspectRuntimeRelease(context.Context, string, string) (runtimerelease.Manifest, error)
+}
+
+type runtimeReleaseResolver interface {
+	ResolveRuntimeRelease(context.Context, string) (sites.RuntimeReleaseCandidate, error)
+}
+
+type runtimeDefaultService interface {
+	DefaultRuntimeRelease() (*runtimerelease.Snapshot, error)
+	SetDefaultRuntimeRelease(context.Context, string, string) (*runtimerelease.Snapshot, error)
 }
 
 type emergencySiteService interface {
@@ -97,12 +119,8 @@ type emergencyInspectionService interface {
 	ReleaseEmergency(string, sites.EmergencyProof) error
 }
 
-type resourcePlanService interface {
-	UpdateResourcePlan(string, sites.ResourcePlan, sites.ResourcePlan) (sites.Site, error)
-}
-
-type resourcePlanPolicyService interface {
-	UpdateResourcePlanWithPolicy(string, sites.ResourcePlan, sites.ResourcePlan, *bool, *bool) (sites.Site, error)
+type demoCleanupService interface {
+	TrackSiteCleanup(string) (func(), error)
 }
 
 type UpdateStatus struct {
@@ -292,7 +310,12 @@ func NewHandlerWithGate(token string, service SiteService, updater WorkerUpdateS
 				defer gate.Leave()
 				if slug := r.PathValue("slug"); slug != "" && r.URL.Path != "/v1/sites/"+slug+"/abort/release" {
 					if emergency, ok := service.(emergencySiteService); ok {
-						finish, err := emergency.TrackSiteRequest(slug)
+						track := emergency.TrackSiteRequest
+						if cleanup, ok := service.(demoCleanupService); ok && r.Method == http.MethodDelete &&
+							(r.URL.Path == "/v1/sites/"+slug || r.URL.Path == "/v1/sites/"+slug+"/ingress") {
+							track = cleanup.TrackSiteCleanup
+						}
+						finish, err := track(slug)
 						if err != nil {
 							siteError(w, err)
 							return
@@ -307,6 +330,8 @@ func NewHandlerWithGate(token string, service SiteService, updater WorkerUpdateS
 	registerThemeEditorRoutes(mux, authorized, service)
 	registerDistributedSyncRoutes(mux, authorized, service)
 	registerUptimeRoutes(mux, authorized, service)
+	usageInProgress := make(chan struct{}, 1)
+	runtimeReleaseInProgress := make(chan struct{}, 1)
 	mux.HandleFunc("GET /v1/worker", authorized(func(w http.ResponseWriter, _ *http.Request) {
 		_, hasTables := service.(environmentTableService)
 		capabilities, hasSyncCapabilities := service.(selectiveSyncCapabilities)
@@ -316,8 +341,10 @@ func NewHandlerWithGate(token string, service SiteService, updater WorkerUpdateS
 		_, hasThemeSeed := service.(themeSeedService)
 		themeSeedGroup, hasThemeSeedGroup := service.(themeSeedGroupCapabilities)
 		_, hasRestore := service.(restoreService)
+		demoRestore, hasDemoRestore := service.(demoRestoreService)
 		response := map[string]any{
 			"service": "aeris-worker", "api_version": "1", "restores_supported": false, "external_restore_supported": false,
+			"demo_restore_supported":        hasRestore && hasDemoRestore && demoRestore.DemoRestoreSupported(),
 			"backup_keep_stopped_supported": false, "environment_sync_supported": nativeSync,
 			"selective_sync_supported":             nativeSync,
 			"retained_sync_cancellation_supported": nativeSync && hasRetainedCancellation && retainedCancellation.RetainedSyncCancellationSupported(),
@@ -326,7 +353,11 @@ func NewHandlerWithGate(token string, service SiteService, updater WorkerUpdateS
 			"theme_seed_group_supported":           nativeSync && hasDistributedSync && hasThemeSeed && hasRestore && hasThemeSeedGroup && themeSeedGroup.ThemeSeedGroupSupported(),
 			"theme_editor_supported":               false,
 		}
-		_, response["environment_limit_supported"] = service.(environmentLimitService)
+		usage, hasUsage := service.(usageService)
+		response["usage_supported"] = hasUsage && usage.UsageSupported()
+		_, response["runtime_release_inspection_supported"] = service.(runtimeReleaseInspector)
+		_, response["runtime_release_resolution_supported"] = service.(runtimeReleaseResolver)
+		_, response["runtime_default_supported"] = service.(runtimeDefaultService)
 		_, response["uptime_supported"] = service.(uptimeService)
 		_, response["emergency_stop_supported"] = service.(emergencySiteService)
 		_, response["emergency_release_supported"] = service.(emergencyInspectionService)
@@ -418,32 +449,30 @@ func NewHandlerWithGate(token string, service SiteService, updater WorkerUpdateS
 		}
 		writeJSON(w, http.StatusOK, response)
 	}))
-	mux.HandleFunc("PUT /v1/worker/environment-limit", authorized(func(w http.ResponseWriter, r *http.Request) {
-		limiter, ok := service.(environmentLimitService)
-		if !ok {
-			http.Error(w, "Environment limit is not supported", http.StatusNotImplemented)
+	mux.HandleFunc("GET /v1/worker/usage", authorized(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		usage, ok := service.(usageService)
+		if !ok || !usage.UsageSupported() {
+			writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "usage_unsupported"})
 			return
 		}
-		var fields map[string]json.RawMessage
-		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10))
-		if err := decoder.Decode(&fields); err != nil || len(fields) != 1 || fields["limit"] == nil {
-			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+		select {
+		case usageInProgress <- struct{}{}:
+			defer func() { <-usageInProgress }()
+		default:
+			w.Header().Set("Retry-After", "1")
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "usage_busy"})
 			return
 		}
-		if err := decoder.Decode(&struct{}{}); err != io.EOF {
-			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+		rows, err := usage.InspectUsage(r.Context())
+		if err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "usage_unavailable"})
 			return
 		}
-		var limit *int64
-		if err := json.Unmarshal(fields["limit"], &limit); err != nil {
-			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
-			return
+		if rows == nil {
+			rows = []sites.EnvironmentUsage{}
 		}
-		if err := limiter.SetEnvironmentLimit(limit); err != nil {
-			siteError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"limit": limit})
+		writeJSON(w, http.StatusOK, map[string]any{"environments": rows})
 	}))
 	mux.HandleFunc("GET /v1/worker/updates", authorized(func(w http.ResponseWriter, _ *http.Request) {
 		if updater == nil {
@@ -451,6 +480,149 @@ func NewHandlerWithGate(token string, service SiteService, updater WorkerUpdateS
 			return
 		}
 		writeJSON(w, http.StatusOK, updater.UpdateStatus())
+	}))
+	mux.HandleFunc("POST /v1/worker/runtime-releases/inspect", authorized(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		inspector, ok := service.(runtimeReleaseInspector)
+		if !ok {
+			writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "runtime_release_inspection_unsupported"})
+			return
+		}
+		var request struct {
+			Version   string `json:"version"`
+			Reference string `json:"reference"`
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&request); err != nil {
+			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+			return
+		}
+		if err := decoder.Decode(&struct{}{}); err != io.EOF {
+			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+			return
+		}
+		select {
+		case runtimeReleaseInProgress <- struct{}{}:
+			defer func() { <-runtimeReleaseInProgress }()
+		default:
+			w.Header().Set("Retry-After", "1")
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "runtime_release_inspection_busy"})
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
+		defer cancel()
+		manifest, err := inspector.InspectRuntimeRelease(ctx, request.Reference, request.Version)
+		if errors.Is(err, sites.ErrInvalid) {
+			http.Error(w, "Invalid runtime release", http.StatusBadRequest)
+			return
+		}
+		if err != nil {
+			slog.Error("runtime release inspection failed", "error", err)
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "runtime_release_inspection_failed"})
+			return
+		}
+		writeJSON(w, http.StatusOK, manifest)
+	}))
+	mux.HandleFunc("POST /v1/worker/runtime-releases/resolve", authorized(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		resolver, ok := service.(runtimeReleaseResolver)
+		if !ok {
+			writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "runtime_release_resolution_unsupported"})
+			return
+		}
+		var request struct {
+			Version string `json:"version"`
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&request); err != nil {
+			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+			return
+		}
+		if err := decoder.Decode(&struct{}{}); err != io.EOF {
+			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+			return
+		}
+		select {
+		case runtimeReleaseInProgress <- struct{}{}:
+			defer func() { <-runtimeReleaseInProgress }()
+		default:
+			w.Header().Set("Retry-After", "1")
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "runtime_release_inspection_busy"})
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
+		defer cancel()
+		candidate, err := resolver.ResolveRuntimeRelease(ctx, request.Version)
+		if errors.Is(err, sites.ErrInvalid) {
+			http.Error(w, "Invalid runtime release", http.StatusBadRequest)
+			return
+		}
+		if err != nil {
+			slog.Error("runtime release resolution failed", "error", err)
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "runtime_release_resolution_failed"})
+			return
+		}
+		writeJSON(w, http.StatusOK, candidate)
+	}))
+	mux.HandleFunc("GET /v1/worker/runtime-default", authorized(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		runtime, ok := service.(runtimeDefaultService)
+		if !ok {
+			writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "runtime_default_unsupported"})
+			return
+		}
+		snapshot, err := runtime.DefaultRuntimeRelease()
+		if err != nil {
+			slog.Error("default runtime inspection failed", "error", err)
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "runtime_default_unavailable"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"release": snapshot})
+	}))
+	mux.HandleFunc("PUT /v1/worker/runtime-default", authorized(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		runtime, ok := service.(runtimeDefaultService)
+		if !ok {
+			writeJSON(w, http.StatusNotImplemented, map[string]string{"error": "runtime_default_unsupported"})
+			return
+		}
+		var request struct {
+			Version   string `json:"version"`
+			Reference string `json:"reference"`
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&request); err != nil {
+			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+			return
+		}
+		if err := decoder.Decode(&struct{}{}); err != io.EOF {
+			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+			return
+		}
+		select {
+		case runtimeReleaseInProgress <- struct{}{}:
+			defer func() { <-runtimeReleaseInProgress }()
+		default:
+			w.Header().Set("Retry-After", "1")
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "runtime_release_inspection_busy"})
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
+		defer cancel()
+		snapshot, err := runtime.SetDefaultRuntimeRelease(ctx, request.Reference, request.Version)
+		if errors.Is(err, sites.ErrInvalid) {
+			http.Error(w, "Invalid runtime release", http.StatusBadRequest)
+			return
+		}
+		if err != nil {
+			slog.Error("default runtime selection failed", "error", err)
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "runtime_default_selection_failed"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"release": snapshot})
 	}))
 	mux.HandleFunc("POST /v1/worker/updates", authorized(func(w http.ResponseWriter, r *http.Request) {
 		if updater == nil {
@@ -550,40 +722,6 @@ func NewHandlerWithGate(token string, service SiteService, updater WorkerUpdateS
 		site, err := resources.UpdateResources(r.PathValue("slug"), allocation)
 		if err != nil {
 			resourceAdmissionError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, site)
-	}))
-	mux.HandleFunc("PUT /v1/sites/{slug}/resource-plan", authorized(func(w http.ResponseWriter, r *http.Request) {
-		resources, ok := service.(resourcePlanService)
-		if !ok {
-			http.Error(w, "Site reservation service unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		var request struct {
-			Expected       sites.ResourcePlan `json:"expected_plan"`
-			Plan           sites.ResourcePlan `json:"plan"`
-			ExpectedPolicy *bool              `json:"expected_reserve_all_environments,omitempty"`
-			Policy         *bool              `json:"reserve_all_environments,omitempty"`
-		}
-		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
-		decoder.DisallowUnknownFields()
-		if decoder.Decode(&request) != nil || decoder.Decode(&struct{}{}) != io.EOF {
-			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
-			return
-		}
-		var site sites.Site
-		var err error
-		if policyService, ok := service.(resourcePlanPolicyService); ok {
-			site, err = policyService.UpdateResourcePlanWithPolicy(r.PathValue("slug"), request.Expected, request.Plan, request.ExpectedPolicy, request.Policy)
-		} else if request.ExpectedPolicy != nil || request.Policy != nil {
-			http.Error(w, "Reservation policy service unavailable", http.StatusServiceUnavailable)
-			return
-		} else {
-			site, err = resources.UpdateResourcePlan(r.PathValue("slug"), request.Expected, request.Plan)
-		}
-		if err != nil {
-			siteError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, site)
@@ -766,6 +904,26 @@ func NewHandlerWithGate(token string, service SiteService, updater WorkerUpdateS
 			return
 		}
 		status, err := restores.StartRestore(r.PathValue("slug"), request)
+		if err != nil {
+			siteError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, status)
+	}))
+	mux.HandleFunc("POST /v1/sites/{slug}/demo-restores", authorized(func(w http.ResponseWriter, r *http.Request) {
+		demo, ok := service.(demoRestoreService)
+		if !ok || !demo.DemoRestoreSupported() {
+			http.Error(w, "Demo restore service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		var request sites.DemoRestoreRequest
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 48<<10))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&request) != nil || decoder.Decode(&struct{}{}) != io.EOF {
+			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+			return
+		}
+		status, err := demo.StartDemoRestore(r.PathValue("slug"), request)
 		if err != nil {
 			siteError(w, err)
 			return

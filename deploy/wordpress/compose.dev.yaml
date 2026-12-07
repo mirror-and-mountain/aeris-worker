@@ -2,10 +2,11 @@ services:
   dev-tools:
     cpus: ${AERIS_DEV_TOOLS_CPUS:?Set AERIS_DEV_TOOLS_CPUS}
     mem_limit: ${AERIS_DEV_TOOLS_MEMORY:?Set AERIS_DEV_TOOLS_MEMORY}
-    image: aeris-site-dev-tools:${SITE_UID:-33}-${SITE_GID:-33}
+    image: ${AERIS_DEV_TOOLS_IMAGE:-aeris-site-dev-tools:${SITE_UID:-33}-${SITE_GID:-33}}
     profiles: ["development"]
     build:
       context: .
+      dockerfile: ${AERIS_RUNTIME_DOCKERFILE:-Dockerfile}
       target: development-tools
       args:
         WWW_UID: ${SITE_UID:-33}
@@ -31,7 +32,7 @@ services:
   test-db:
     cpus: ${AERIS_TEST_DB_CPUS:?Set AERIS_TEST_DB_CPUS}
     mem_limit: ${AERIS_TEST_DB_MEMORY:?Set AERIS_TEST_DB_MEMORY}
-    image: mariadb:10.11
+    image: ${AERIS_MARIADB_IMAGE:-mariadb:10.11}
     profiles: ["testing"]
     environment:
       MARIADB_DATABASE: meros_tests

@@ -2,9 +2,10 @@ services:
   editor:
     cpus: ${AERIS_EDITOR_CPUS:?Set AERIS_EDITOR_CPUS}
     mem_limit: ${AERIS_EDITOR_MEMORY:?Set AERIS_EDITOR_MEMORY}
-    image: aeris-site-editor:4.146.0-${SITE_UID:-33}-${SITE_GID:-33}
+    image: ${AERIS_EDITOR_IMAGE:-aeris-site-editor:4.146.0-${SITE_UID:-33}-${SITE_GID:-33}}
     build:
       context: .
+      dockerfile: ${AERIS_RUNTIME_DOCKERFILE:-Dockerfile}
       target: editor
       args:
         WWW_UID: ${SITE_UID:-33}
@@ -20,8 +21,8 @@ services:
       - "127.0.0.1:${EDITOR_PORT:?Set EDITOR_PORT}:8080"
     volumes:
       - type: bind
-        source: ${EDITOR_THEME_SOURCE:?Set EDITOR_THEME_SOURCE}
-        target: ${EDITOR_THEME_PATH:?Set EDITOR_THEME_PATH}
+        source: ${SITE_FILES_PATH:?Set SITE_FILES_PATH}
+        target: /var/www/html
         bind:
           create_host_path: false
       - type: bind
@@ -31,8 +32,10 @@ services:
         bind:
           create_host_path: false
       - ${SITE_EDITOR_HOME_STORAGE:-editor_home}:/home/www-data
+      - sync_data:/run/meros-sync:ro
     security_opt:
       - no-new-privileges:true
 
 volumes:
   editor_home:
+  sync_data:

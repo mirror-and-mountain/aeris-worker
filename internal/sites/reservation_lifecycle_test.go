@@ -11,7 +11,7 @@ import (
 	"testing"
 )
 
-func TestHybridReservationsReleaseOnlyConfirmedNonproduction(t *testing.T) {
+func TestReservationsReleaseOnlyConfirmedNonproduction(t *testing.T) {
 	runner := &fakeRunner{}
 	m := newTestManager(t, runner)
 	req := validRequest(t)
@@ -21,15 +21,15 @@ func TestHybridReservationsReleaseOnlyConfirmedNonproduction(t *testing.T) {
 	m.jobs.Wait()
 	allocation, _ := req.Resources.total("development")
 	status, err := m.ResourceStatus()
-	if err != nil || status.Reserved != allocation || !status.HybridReservations || status.FullSiteReservations {
-		t.Fatalf("initial hybrid reservation: %#v %v", status, err)
+	if err != nil || status.Reserved != allocation || !status.EnvironmentReservations {
+		t.Fatalf("initial environment reservation: %#v %v", status, err)
 	}
 	stopped, err := m.Operate(req.Slug, "stop")
 	if err != nil || stopped.ReservedResources == nil || stopped.ReservedResources.CPUMillis != 0 || stopped.ReservedResources.MemoryMB != 0 {
 		t.Fatalf("stopped credit: %#v %v", stopped, err)
 	}
 	status, err = m.ResourceStatus()
-	if err != nil || status.Reserved != (ServiceLimit{}) || status.SitesReserved != 1 {
+	if err != nil || status.Reserved != (ServiceLimit{}) {
 		t.Fatalf("stopped reservation: %#v %v", status, err)
 	}
 	m.hostBudget = allocation
@@ -42,7 +42,7 @@ func TestHybridReservationsReleaseOnlyConfirmedNonproduction(t *testing.T) {
 	}
 }
 
-func TestHybridRetainsOnlyInstalledDiskUntilPurge(t *testing.T) {
+func TestReservationsRetainInstalledDiskUntilPurge(t *testing.T) {
 	m := newTestManager(t, &fakeRunner{})
 	m.quota, m.diskBudgetMB = &fakeQuota{}, 1024
 	m.siteUID, m.siteGID = strconv.Itoa(os.Getuid()), strconv.Itoa(os.Getgid())
@@ -56,19 +56,19 @@ func TestHybridRetainsOnlyInstalledDiskUntilPurge(t *testing.T) {
 		t.Fatal(err)
 	}
 	status, err := m.ResourceStatus()
-	if err != nil || status.DiskReservedMB != 1024 || status.DiskRemainingMB != 0 || status.SitesReserved != 1 {
+	if err != nil || status.DiskReservedMB != 1024 || status.DiskRemainingMB != 0 {
 		t.Fatalf("retained disk: %#v %v", status, err)
 	}
 	if err := m.Purge(req.Slug, req.Slug); err != nil {
 		t.Fatal(err)
 	}
 	status, err = m.ResourceStatus()
-	if err != nil || status.DiskReservedMB != 0 || status.SitesReserved != 0 {
+	if err != nil || status.DiskReservedMB != 0 {
 		t.Fatalf("purged disk: %#v %v", status, err)
 	}
 }
 
-func TestHybridProductionAndUncertainStopsRetainCapacity(t *testing.T) {
+func TestReservationsProductionAndUncertainStopsRetainCapacity(t *testing.T) {
 	for _, environment := range []string{"production", "staging"} {
 		t.Run(environment, func(t *testing.T) {
 			runner := &fakeRunner{}
@@ -109,7 +109,7 @@ func (r sidecarRunner) Run(ctx context.Context, engine string, args, env []strin
 
 func TestStopRetainsCapacityWhenSidecarRemains(t *testing.T) {
 	m := newTestManager(t, sidecarRunner{&fakeRunner{}})
-	root := resourcePlanFixture(t, m, "ready")
+	root := environmentReservationFixture(t, m, "ready")
 	if _, err := m.Operate(root.Slug, "stop"); !errors.Is(err, ErrConflict) {
 		t.Fatalf("stop: %v", err)
 	}
@@ -125,7 +125,7 @@ func TestConcurrentRestartsCannotDoubleAdmit(t *testing.T) {
 	m := newTestManager(t, runner)
 	allocation := DefaultAllocation("staging")
 	total, _ := allocation.total("staging")
-	m.hostBudget, m.siteLimit = total, 2
+	m.hostBudget = total
 	for _, slug := range []string{"first", "second"} {
 		if err := os.Mkdir(filepath.Join(m.root, slug), 0700); err != nil {
 			t.Fatal(err)
@@ -147,15 +147,14 @@ func TestConcurrentRestartsCannotDoubleAdmit(t *testing.T) {
 	}
 }
 
-func TestStoppedResizeUsesOnlyRetainedCreditAndUpdatesPlan(t *testing.T) {
+func TestStoppedResizeUsesOnlyRetainedCredit(t *testing.T) {
 	for _, environment := range []string{"development", "production"} {
 		t.Run(environment, func(t *testing.T) {
 			runner := &runtimeRunner{output: `[{"Service":"wordpress","State":"exited"},{"Service":"mariadb","State":"exited"}]`}
 			m := newTestManager(t, runner)
-			rec := resourcePlanFixture(t, m, "stopped")
+			rec := environmentReservationFixture(t, m, "stopped")
 			rec.Environment = environment
 			rec.Resources = DefaultAllocation(environment)
-			rec.ResourcePlan = defaultResourcePlan(environment, rec.Resources)
 			rec.ConfirmedStopped = true
 			if err := m.writeRecord(rec); err != nil {
 				t.Fatal(err)
@@ -169,7 +168,7 @@ func TestStoppedResizeUsesOnlyRetainedCreditAndUpdatesPlan(t *testing.T) {
 			}
 			m.hostBudget.MemoryMB++
 			site, err := m.UpdateResources(rec.Slug, next)
-			if err != nil || site.ResourcePlan[environment] != next {
+			if err != nil || site.Resources != next {
 				t.Fatalf("resize: %#v %v", site, err)
 			}
 			want := int64(0)
@@ -186,9 +185,8 @@ func TestStoppedResizeUsesOnlyRetainedCreditAndUpdatesPlan(t *testing.T) {
 func TestCapacityRejectionsDoNotChangeStoppedRecord(t *testing.T) {
 	runner := &runtimeRunner{output: `[{"Service":"wordpress","State":"exited"},{"Service":"mariadb","State":"exited"}]`}
 	m := newTestManager(t, runner)
-	rec := resourcePlanFixture(t, m, "stopped")
+	rec := environmentReservationFixture(t, m, "stopped")
 	rec.ConfirmedStopped = false
-	rec.ResourcePlan = defaultResourcePlan(rec.Environment, rec.Resources)
 	if err := m.writeRecord(rec); err != nil {
 		t.Fatal(err)
 	}
@@ -218,52 +216,5 @@ func TestCapacityRejectionsDoNotChangeStoppedRecord(t *testing.T) {
 	after, err = os.ReadFile(filepath.Join(m.root, rec.Slug, "site.json"))
 	if err != nil || string(before) != string(after) {
 		t.Fatal("rejected start modified the record")
-	}
-}
-
-func TestReservationPolicyChangeRequiresCapacityAndExpectedPolicy(t *testing.T) {
-	m := newTestManager(t, &fakeRunner{})
-	root := resourcePlanFixture(t, m, "ready")
-	root.ResourcePlan = defaultResourcePlan(root.Environment, root.Resources)
-	if err := m.writeRecord(root); err != nil {
-		t.Fatal(err)
-	}
-
-	m.hostBudget, _ = root.Resources.total(root.Environment)
-	yes, no := true, false
-	if _, err := m.UpdateResourcePlanWithPolicy(root.Slug, root.ResourcePlan, root.ResourcePlan, &no, &yes); !errors.Is(err, ErrConflict) {
-		t.Fatalf("unfunded guarantee: %v", err)
-	}
-	m.hostBudget, _, _ = root.ResourcePlan.total()
-	site, err := m.UpdateResourcePlanWithPolicy(root.Slug, root.ResourcePlan, root.ResourcePlan, &no, &yes)
-	if err != nil || !site.ReserveAllEnvironments {
-		t.Fatalf("guarantee: %#v %v", site, err)
-	}
-	if _, err := m.UpdateResourcePlanWithPolicy(root.Slug, root.ResourcePlan, root.ResourcePlan, &no, &no); !errors.Is(err, ErrConflict) {
-		t.Fatalf("stale policy: %v", err)
-	}
-}
-
-func TestGuaranteedMemberReportsRootPlanAndRetainsStoppedCredit(t *testing.T) {
-	runner := &fakeRunner{}
-	m := newTestManager(t, runner)
-	root := resourcePlanFixture(t, m, "ready")
-	root.ResourcePlan = defaultResourcePlan(root.Environment, root.Resources)
-	root.ReserveAllEnvironments = true
-	if err := m.writeRecord(root); err != nil {
-		t.Fatal(err)
-	}
-	child := record{Site: Site{Slug: "child", Environment: "staging", SourceSiteSlug: root.Slug, Status: "ready", Resources: root.ResourcePlan["staging"]}, Project: "aeris-child-012345abcdef"}
-	if err := os.Mkdir(filepath.Join(m.root, child.Slug), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.writeRecord(child); err != nil {
-		t.Fatal(err)
-	}
-	site, err := m.Operate(child.Slug, "stop")
-	limit, _ := child.Resources.total("staging")
-	if err != nil || !site.ReserveAllEnvironments || site.ResourcePlan["production"] != root.ResourcePlan["production"] ||
-		site.ReservedResources == nil || site.ReservedResources.CPUMillis != limit.CPUMillis || site.ReservedResources.MemoryMB != limit.MemoryMB {
-		t.Fatalf("guaranteed member: %#v %v", site, err)
 	}
 }

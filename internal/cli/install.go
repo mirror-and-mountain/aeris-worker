@@ -40,13 +40,10 @@ const (
 var releaseTagPattern = regexp.MustCompile(`^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-((?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$`)
 var errWorkerTLSIdentityMismatch = errors.New("listener does not present the installed worker TLS identity")
 
-const bundleResourceSizingVersion = 1
-
 type bundleConfig struct {
-	Listen      string                 `json:"listen"`
-	Version     string                 `json:"version"`
-	Resources   *installationResources `json:"resources,omitempty"`
-	SizePresets *string                `json:"size_presets,omitempty"`
+	Listen    string                 `json:"listen"`
+	Version   string                 `json:"version"`
+	Resources *installationResources `json:"resources,omitempty"`
 }
 
 func applicationDirectory(path string) error {
@@ -140,7 +137,6 @@ type installationConfig struct {
 	Path           string                 `json:"path,omitempty"`
 	Home           string                 `json:"home,omitempty"`
 	Resources      *installationResources `json:"resources,omitempty"`
-	SizePresets    *string                `json:"size_presets,omitempty"`
 	ReuseData      bool                   `json:"-"`
 }
 
@@ -263,14 +259,6 @@ func serviceEnvironment(config installationConfig) []string {
 }
 
 func configureServiceEnvironment(config installationConfig) error {
-	if config.SizePresets != nil {
-		if *config.SizePresets != "" && *config.SizePresets != "recommended" {
-			return errors.New("invalid installed size presets")
-		}
-		if err := os.Setenv("AERIS_SIZE_PRESETS", *config.SizePresets); err != nil {
-			return fmt.Errorf("configure size presets: %w", err)
-		}
-	}
 	if config.Resources != nil {
 		if err := config.Resources.validate(); err != nil {
 			return fmt.Errorf("invalid installed resource configuration: %w", err)
@@ -282,13 +270,6 @@ func configureServiceEnvironment(config installationConfig) error {
 			if err := os.Setenv(name, strconv.FormatInt(value, 10)); err != nil {
 				return fmt.Errorf("configure %s: %w", name, err)
 			}
-		}
-		if config.Resources.MaxSites == 0 {
-			if err := os.Unsetenv("AERIS_HOST_MAX_SITES"); err != nil {
-				return fmt.Errorf("configure automatic site ceiling: %w", err)
-			}
-		} else if err := os.Setenv("AERIS_HOST_MAX_SITES", strconv.FormatInt(config.Resources.MaxSites, 10)); err != nil {
-			return fmt.Errorf("configure site ceiling: %w", err)
 		}
 	}
 	if config.Home == "" {
@@ -432,8 +413,6 @@ func runInstall(ctx context.Context, args []string, input io.Reader, stdout, std
 	reuseData := flags.Bool("reuse-data", false, "reattach the existing private Aeris data directory")
 	cpu := flags.Int64("cpu-millis", 0, "usable site CPU budget; omitted: prompt with detected recommendation")
 	memory := flags.Int64("memory-mb", 0, "usable site memory budget in MiB; omitted: prompt with detected recommendation")
-	maxSites := flags.Int64("max-sites", 0, "logical-site ceiling; 0: derive conservatively from budget")
-	sizePresets := flags.String("size-presets", "", "advertised sizes: recommended or none (default: bundle setting)")
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
@@ -494,17 +473,6 @@ func runInstall(ctx context.Context, args []string, input io.Reader, stdout, std
 	}
 	provided := make(map[string]bool)
 	flags.Visit(func(f *flag.Flag) { provided[f.Name] = true })
-	if provided["size-presets"] {
-		if *sizePresets != "recommended" && *sizePresets != "none" {
-			fmt.Fprintln(stderr, "Error: --size-presets must be recommended or none")
-			return 2
-		}
-		value := *sizePresets
-		if value == "none" {
-			value = ""
-		}
-		config.SizePresets = &value
-	}
 	requested := installationResources{}
 	if config.Resources != nil {
 		requested = *config.Resources
@@ -515,21 +483,11 @@ func runInstall(ctx context.Context, args []string, input io.Reader, stdout, std
 	if provided["memory-mb"] {
 		requested.MemoryMB = *memory
 	}
-	if provided["max-sites"] {
-		requested.MaxSites = *maxSites
-	}
 	config.Resources, err = selectInstallationResources(input, stdout, host,
 		requested, provided)
 	if err != nil {
 		fmt.Fprintf(stderr, "Error configuring site resources: %v\n", err)
 		return 1
-	}
-	if config.SizePresets != nil {
-		if *config.SizePresets == "recommended" {
-			fmt.Fprintln(stdout, "Advertised sizes: Aeris recommended presets. Use --size-presets none to disable them.")
-		} else {
-			fmt.Fprintln(stdout, "Recommended size presets are disabled.")
-		}
 	}
 	if paths.serviceOS == "darwin" {
 		fmt.Fprintf(stdout, "This will install Aeris %s for this user at %s and start it when you sign in.\n", config.Version, paths.root)
@@ -622,9 +580,6 @@ func validateBundle(bundleDir string) (installationConfig, error) {
 			return installationConfig{}, fmt.Errorf("invalid bundle resource defaults: %w", err)
 		}
 	}
-	if bundle.SizePresets != nil && *bundle.SizePresets != "" && *bundle.SizePresets != "recommended" {
-		return installationConfig{}, errors.New("invalid bundle size presets")
-	}
 	deployDir := filepath.Join(root, "deploy")
 	info, err = os.Lstat(deployDir)
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
@@ -664,7 +619,7 @@ func validateBundle(bundleDir string) (installationConfig, error) {
 	if err := validateBundleCertificates(filepath.Join(credentials, "worker.crt"), filepath.Join(credentials, "ca.crt")); err != nil {
 		return installationConfig{}, err
 	}
-	return installationConfig{Listen: bundle.Listen, Version: bundle.Version, Resources: bundle.Resources, SizePresets: bundle.SizePresets}, nil
+	return installationConfig{Listen: bundle.Listen, Version: bundle.Version, Resources: bundle.Resources}, nil
 }
 
 func validateBundleBinary(path string) error {

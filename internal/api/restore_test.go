@@ -79,6 +79,63 @@ func (*restoreSites) RestoreStatus(slug, id string) (sites.RestoreStatus, error)
 	return sites.RestoreStatus{OperationID: id, SiteSlug: slug, State: "running", Phase: "importing database"}, nil
 }
 
+type demoRestoreSites struct {
+	restoreSites
+	supported bool
+	request   sites.DemoRestoreRequest
+}
+
+func (s *demoRestoreSites) DemoRestoreSupported() bool { return s.supported }
+func (s *demoRestoreSites) StartDemoRestore(slug string, req sites.DemoRestoreRequest) (sites.RestoreStatus, error) {
+	s.request = req
+	return sites.RestoreStatus{OperationID: req.Restore.OperationID, SiteSlug: slug, State: "queued", Phase: "queued"}, nil
+}
+
+func TestDemoRestoreEndpointAndCapability(t *testing.T) {
+	token := strings.Repeat("x", 32)
+	service := &demoRestoreSites{supported: true}
+	handler := NewHandler(token, service)
+	id := "11111111-2222-4333-8444-555555555555"
+	password := "demo-secret-password-123"
+	body := `{"restore":{"operation_id":"` + id + `"},"options":{"lifetime_seconds":3600,"reset_tables":[]},"administrator":{"username":"demo","email":"demo@example.test","password":"` + password + `"}}`
+	for _, tc := range []struct {
+		method, path, body string
+		auth               bool
+		status             int
+	}{
+		{http.MethodGet, "/v1/worker", "", true, http.StatusOK},
+		{http.MethodPost, "/v1/sites/demo/demo-restores", body, false, http.StatusUnauthorized},
+		{http.MethodPost, "/v1/sites/demo/demo-restores", body, true, http.StatusAccepted},
+		{http.MethodPost, "/v1/sites/demo/demo-restores", `{"options":{"extra":true}}`, true, http.StatusBadRequest},
+		{http.MethodPost, "/v1/sites/demo/demo-restores", body + `{}`, true, http.StatusBadRequest},
+		{http.MethodPost, "/v1/sites/demo/demo-restores", `{"extra":"` + strings.Repeat("a", 50<<10) + `"}`, true, http.StatusBadRequest},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		if tc.auth {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		if response.Code != tc.status || strings.Contains(response.Body.String(), password) {
+			t.Fatalf("%s %s: %d %s", tc.method, tc.path, response.Code, response.Body.String())
+		}
+		if tc.method == http.MethodGet && !strings.Contains(response.Body.String(), `"demo_restore_supported":true`) {
+			t.Fatalf("missing demo capability: %s", response.Body.String())
+		}
+	}
+	if service.request.Administrator.Password != password || service.request.Restore.OperationID != id {
+		t.Fatal("demo request was not passed to the service")
+	}
+	service.supported = false
+	req := httptest.NewRequest(http.MethodPost, "/v1/sites/demo/demo-restores", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+token)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, req)
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unsupported demo restore: %d", response.Code)
+	}
+}
+
 func TestRestoreEndpointsAuthenticateAndBoundJSON(t *testing.T) {
 	token := strings.Repeat("x", 32)
 	service := &restoreSites{}
@@ -95,6 +152,8 @@ func TestRestoreEndpointsAuthenticateAndBoundJSON(t *testing.T) {
 		{http.MethodDelete, "/v1/restores/" + id + "/bundle", "", http.StatusNoContent},
 		{http.MethodPost, "/v1/sites/example/restores", `{"extra":true}`, http.StatusBadRequest},
 		{http.MethodPost, "/v1/sites/example/restores", `{"external_source":{"site_slug":"remote","environment":"staging","extra":true}}`, http.StatusBadRequest},
+		{http.MethodPost, "/v1/sites/example/restores", `{"create":{"reserve_all_environments":true}}`, http.StatusBadRequest},
+		{http.MethodPost, "/v1/sites/example/restores", `{"create":{"resource_plan":{}}}`, http.StatusBadRequest},
 		{http.MethodPost, "/v1/sites/example/restores", `{"operation_id":"` + strings.Repeat("a", 5000) + `"}`, http.StatusBadRequest},
 	} {
 		request := httptest.NewRequest(test.method, test.path, strings.NewReader(test.body))

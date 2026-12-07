@@ -2,10 +2,11 @@ services:
   setup:
     cpus: ${AERIS_SETUP_CPUS:?Set AERIS_SETUP_CPUS}
     mem_limit: ${AERIS_SETUP_MEMORY:?Set AERIS_SETUP_MEMORY}
-    image: aeris-site-setup:${SITE_UID:-33}-${SITE_GID:-33}
+    image: ${AERIS_SETUP_IMAGE:-aeris-site-setup:${SITE_UID:-33}-${SITE_GID:-33}}
     profiles: ["setup"]
     build:
       context: .
+      dockerfile: ${AERIS_RUNTIME_DOCKERFILE:-Dockerfile}
       target: setup
       args:
         WWW_UID: ${SITE_UID:-33}

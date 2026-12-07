@@ -270,8 +270,9 @@ func (m *Manager) installSyncFiles(rec record, key, knownHosts, config []byte) e
 		"--memory", strconv.FormatInt(setup.MemoryMB, 10) + "m", "--user", "0:0", "--entrypoint", "/bin/sh",
 		"--mount", "type=bind,src=" + dir + ",dst=/source,readonly",
 		"--mount", "type=volume,src=" + rec.Project + "_sync_data,dst=/target",
-		"aeris-site-runtime:" + m.siteUID + "-" + m.siteGID,
-		"-c", script, "aeris-sync", m.siteUID, m.siteGID}
+		m.runtimeImage(rec)}
+	uid, gid := m.runtimeIDs(rec)
+	args = append(args, "-c", script, "aeris-sync", uid, gid)
 	var output bytes.Buffer
 	if err := m.runner.Run(m.ctx, m.engine, args, m.environment(rec, Request{}), &output); err != nil {
 		return fmt.Errorf("install private sync files: %w", err)

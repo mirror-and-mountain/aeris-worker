@@ -13,6 +13,23 @@ import (
 	"testing"
 )
 
+func TestSizeAdvertisingEnvironmentDoesNotAffectStartup(t *testing.T) {
+	t.Setenv("AERIS_SIZE_PRESETS", "invalid")
+	t.Setenv("AERIS_SIZE_PROFILES_FILE", "/nonexistent/profiles.json")
+	m := newTestManager(t, &fakeRunner{})
+	status, err := m.ResourceStatus()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), `"size_profiles"`) || strings.Contains(string(data), `"size_presets"`) {
+		t.Fatalf("status includes removed size advertising: %s", data)
+	}
+}
+
 func TestReportedHostnameUsesRuntimeOrConfiguredServer(t *testing.T) {
 	t.Setenv("AERIS_WORKER_HOSTNAME", "")
 	expected, err := os.Hostname()
@@ -36,17 +53,66 @@ func TestReportedHostnameUsesRuntimeOrConfiguredServer(t *testing.T) {
 	}
 }
 
+func TestConfiguredBudgetRespectsExistingReservations(t *testing.T) {
+	t.Setenv("AERIS_XFS_QUOTAS", "")
+	root := t.TempDir()
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(root, "example"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	allocation := DefaultAllocation("development")
+	limits, err := allocation.total("development")
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := &Manager{root: root}
+	rec := record{Site: Site{Slug: "example", Environment: "development", Resources: allocation}, Project: "example"}
+	if err := manager.writeRecord(rec); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := AcquireWorkerDataLock(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := ValidateConfiguredBudgetLocked(lock, limits); err != nil {
+		t.Fatalf("valid budget rejected: %v", err)
+	}
+	if err := ValidateConfiguredBudgetLocked(lock, ServiceLimit{limits.CPUMillis - 1, limits.MemoryMB}); err == nil {
+		t.Fatal("accepted a budget below existing reservations")
+	}
+	if err := os.Mkdir(filepath.Join(root, "second"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	rec.Slug = "second"
+	if err := manager.writeRecord(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateConfiguredBudgetLocked(lock, ServiceLimit{limits.CPUMillis * 2, limits.MemoryMB * 2}); err != nil {
+		t.Fatalf("valid budget for two environments rejected: %v", err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateConfiguredBudgetLocked(lock, limits); err == nil {
+		t.Fatal("accepted a released worker data lock")
+	}
+}
+
 func TestResourceAdmissionIsAtomicAndRetainsUntilPurge(t *testing.T) {
 	runner := &fakeRunner{}
 	m := newTestManager(t, runner)
-	total, _, err := defaultResourcePlan("development", DefaultAllocation("development")).total()
+	total, err := DefaultAllocation("production").total("production")
 	if err != nil {
 		t.Fatal(err)
 	}
 	m.hostBudget = total
 	requests := []Request{validRequest(t), validRequest(t)}
 	for i := range requests {
-		requests[i].ReserveAllEnvironments = true
+		allocation := DefaultAllocation("production")
+		requests[i].Environment, requests[i].Resources = "production", &allocation
 		requests[i].Slug = []string{"first", "second"}[i]
 		requests[i].AutoPort, requests[i].Port = true, 0
 	}

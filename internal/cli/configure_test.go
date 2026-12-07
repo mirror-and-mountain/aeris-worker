@@ -1,0 +1,131 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/mirror-and-mountain/aeris-worker/internal/sites"
+)
+
+func TestConfigureInstalledWorkerPreservesSettingsAndRequiresStoppedWorker(t *testing.T) {
+	if runtime.GOOS != "darwin" || os.Geteuid() == 0 {
+		t.Skip("requires a non-root macOS user with an isolated home")
+	}
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	paths, err := currentInstallPaths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{paths.root, paths.data} {
+		if err := os.MkdirAll(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bin := filepath.Join(home, "bin")
+	writeTestFile(t, filepath.Join(bin, "docker"), "#!/bin/sh\nprintf '%s\\n' '{\"NCPU\":4,\"MemTotal\":8589934592,\"MemoryLimit\":true,\"CpuCfsQuota\":true}'\n", 0700)
+	config := installationConfig{
+		Listen: "0.0.0.0:18084", Version: "v1.0.0-beta.1", InstallDir: paths.root,
+		DataDir: paths.data, CredentialsDir: paths.credentials, Engine: "docker", Path: bin, Home: home,
+		Resources: &installationResources{ServiceLimit: sites.ServiceLimit{CPUMillis: 2000, MemoryMB: 4096}},
+	}
+	previousVersion := version
+	version = config.Version
+	t.Cleanup(func() { version = previousVersion })
+	if err := writeInstallationConfig(paths.root, config); err != nil {
+		t.Fatal(err)
+	}
+	var output, errors bytes.Buffer
+	if code := runConfigure(context.Background(), []string{"--cpu-millis", "2500"}, &output, &errors); code != 0 {
+		t.Fatalf("configure returned %d: %s", code, errors.String())
+	}
+	data, err := os.ReadFile(filepath.Join(paths.root, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved installationConfig
+	if err := json.Unmarshal(data, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.Resources == nil || saved.Resources.CPUMillis != 2500 || saved.Resources.MemoryMB != 4096 {
+		t.Fatalf("saved unexpected settings: %#v", saved)
+	}
+	lock, err := sites.AcquireWorkerDataLock(paths.data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	errors.Reset()
+	if code := runConfigure(context.Background(), []string{"--memory-mb", "4000"}, &output, &errors); code == 0 || !strings.Contains(errors.String(), "stop the worker") {
+		t.Fatalf("active worker was not protected: %d %s", code, errors.String())
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	errors.Reset()
+	if code := runConfigure(context.Background(), []string{"--cpu-millis", "4000"}, &output, &errors); code == 0 {
+		t.Fatal("accepted a budget above detected host capacity")
+	}
+	after, err := os.ReadFile(filepath.Join(paths.root, "config.json"))
+	if err != nil || !bytes.Equal(data, after) {
+		t.Fatalf("failed change modified config: %v", err)
+	}
+	errors.Reset()
+	if code := runConfigure(context.Background(), []string{"--memory-mb", "4000"}, &output, &errors); code != 0 {
+		t.Fatalf("configure memory returned %d: %s", code, errors.String())
+	}
+	_, saved, err = loadInstallation()
+	if err != nil || saved.Resources == nil || saved.Resources.CPUMillis != 2500 {
+		t.Fatalf("CPU budget lost: %#v %v", saved, err)
+	}
+	configPath := filepath.Join(paths.root, "config.json")
+	data, err = os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		t.Fatal(err)
+	}
+	fields["future_setting"] = json.RawMessage(`"keep me"`)
+	unknown, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(configPath, unknown, 0644); err != nil {
+		t.Fatal(err)
+	}
+	errors.Reset()
+	if code := runConfigure(context.Background(), []string{"--memory-mb", "4000"}, &output, &errors); code == 0 || !strings.Contains(errors.String(), "unsupported fields") {
+		t.Fatalf("unknown config fields were not protected: %d %s", code, errors.String())
+	}
+
+	after, err = os.ReadFile(configPath)
+	if err != nil || !bytes.Equal(unknown, after) {
+		t.Fatalf("unsupported config was modified: %v", err)
+	}
+
+}
+
+func TestRemovedSizeFlagsAreRejected(t *testing.T) {
+	for _, args := range [][]string{{"--size-presets", "recommended"}, {"--size-profiles-file", "/profiles.json"}, {"--max-sites", "1"}} {
+		var output, stderr bytes.Buffer
+		if code := runConfigure(context.Background(), args, &output, &stderr); code != 2 {
+			t.Fatalf("configure accepted %v: %d %s", args, code, stderr.String())
+		}
+	}
+	for _, args := range [][]string{{"--size-presets", "recommended"}, {"--max-sites", "1"}} {
+		var output, stderr bytes.Buffer
+		if code := runInstall(context.Background(), args, strings.NewReader(""), &output, &stderr); code != 2 {
+			t.Fatalf("install accepted %v: %d %s", args, code, stderr.String())
+		}
+	}
+}

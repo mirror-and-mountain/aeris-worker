@@ -874,9 +874,9 @@ func (m *Manager) runSyncCommand(ctx context.Context, rec record, args []string,
 }
 
 func (m *Manager) siteComposeArgs(rec record, args ...string) []string {
-	base := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.templates, "compose.yaml"), "-f", filepath.Join(m.templates, "compose.dev.yaml")}
+	base := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.yaml"), "-f", filepath.Join(m.runtimeTemplates(rec), "compose.dev.yaml")}
 	if rec.SyncNetwork != "" {
-		base = append(base, "-f", filepath.Join(m.templates, "compose.sync.yaml"))
+		base = append(base, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.sync.yaml"))
 	}
 	return append(base, args...)
 }
@@ -1006,8 +1006,9 @@ func (m *Manager) syncSelectedDirectoriesFrom(ctx context.Context, sourceContent
 	for _, item := range applied {
 		destinationRelative := strings.TrimPrefix(item.destination, filepath.Join(m.root, destination.Slug, "files"))
 		destinationRelative = filepath.ToSlash(destinationRelative)
+		uid, gid := m.runtimeIDs(destination)
 		chownArgs := []string{"run", "--rm", "--no-deps", "--user", "0", "--entrypoint", "chown", "wordpress", "-R",
-			m.siteUID + ":" + m.siteGID, "/var/www/html" + destinationRelative}
+			uid + ":" + gid, "/var/www/html" + destinationRelative}
 		if err := m.runSyncCommand(ctx, destination, chownArgs, io.Discard); err != nil {
 			return fmt.Errorf("set destination %s ownership: %w", item.name, errors.Join(err, rollback()))
 		}

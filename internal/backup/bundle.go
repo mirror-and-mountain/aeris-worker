@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/mirror-and-mountain/aeris-worker/internal/runtimerelease"
 )
 
 // FormatVersion is the version supported by this implementation.
@@ -23,13 +25,22 @@ const maxExtractedEntries = 1000000
 
 // Manifest describes the site from which a bundle was created.
 type Manifest struct {
-	Version     int       `json:"version"`
-	SiteSlug    string    `json:"site_slug"`
-	ThemeSlug   string    `json:"theme_slug"`
-	Environment string    `json:"environment"`
-	URL         string    `json:"url"`
-	TablePrefix string    `json:"table_prefix"`
-	CreatedAt   time.Time `json:"created_at"`
+	Version         int       `json:"version"`
+	SiteSlug        string    `json:"site_slug"`
+	ThemeSlug       string    `json:"theme_slug"`
+	Environment     string    `json:"environment"`
+	URL             string    `json:"url"`
+	TablePrefix     string    `json:"table_prefix"`
+	CreatedAt       time.Time `json:"created_at"`
+	RuntimeRecorded bool      `json:"runtime_recorded,omitempty"`
+	Runtime         *Runtime  `json:"runtime_release,omitempty"`
+}
+
+// Runtime identifies the immutable runtime used when the backup was taken.
+type Runtime struct {
+	Release runtimerelease.Snapshot `json:"release"`
+	SiteUID string                  `json:"site_uid"`
+	SiteGID string                  `json:"site_gid"`
 }
 
 func (m Manifest) valid() bool {

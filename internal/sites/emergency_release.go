@@ -42,7 +42,14 @@ func (m *Manager) InspectEmergency(slug string) (EmergencyProof, error) {
 }
 
 func (m *Manager) ReleaseEmergency(slug string, proof EmergencyProof) error {
+	return m.releaseEmergency(slug, proof, false)
+}
+
+func (m *Manager) releaseEmergency(slug string, proof EmergencyProof, expiry bool) error {
 	return m.withEmergencyProof(slug, func(intent *emergencyIntent, rec *record, metadata string) error {
+		if expiry && (intent.Purpose != "demo-expiry" || rec == nil || !rec.demoExpired(time.Now())) {
+			return errors.New("demo expiry fence changed; inspection is required")
+		}
 		if intent.Generation != proof.Generation || proof.Generation == "" {
 			return errors.New("emergency generation changed; inspect again")
 		}
@@ -56,7 +63,7 @@ func (m *Manager) ReleaseEmergency(slug string, proof EmergencyProof) error {
 			return errors.New("site metadata changed; inspect again")
 		}
 		if rec != nil {
-			if rec.Status != "removed" {
+			if rec.Status != "removed" && !(rec.Status == "purge_failed" && rec.demoExpired(time.Now())) {
 				rec.Status = "stopped"
 			}
 			rec.ConfirmedStopped = true
@@ -65,7 +72,7 @@ func (m *Manager) ReleaseEmergency(slug string, proof EmergencyProof) error {
 				return fmt.Errorf("persist inspected stopped state: %w", err)
 			}
 		}
-		return m.emergency.writeIntent(slug, emergencyIntent{Generation: intent.Generation, State: "released", Proof: proof.Metadata})
+		return m.emergency.writeIntent(slug, emergencyIntent{Generation: intent.Generation, State: "released", Proof: proof.Metadata, Purpose: intent.Purpose})
 	})
 }
 
@@ -101,7 +108,7 @@ func (m *Manager) withEmergencyProof(slug string, fn func(*emergencyIntent, *rec
 			return errors.New("site operations are still active; inspection is unconfirmed")
 		}
 	}
-	rec, err := m.lifecycleRecord(slug)
+	rec, err := m.emergencyRecord(slug)
 	var current *record
 	if errors.Is(err, ErrNotFound) {
 		if _, statErr := os.Lstat(filepath.Join(m.root, slug)); !errors.Is(statErr, os.ErrNotExist) {
@@ -113,7 +120,8 @@ func (m *Manager) withEmergencyProof(slug string, fn func(*emergencyIntent, *rec
 	} else if err != nil {
 		return fmt.Errorf("site metadata is unconfirmed: %w", err)
 	} else {
-		if rec.Status != "failed" && rec.Status != "stopped" && rec.Status != "removed" {
+		if rec.Status != "failed" && rec.Status != "stopped" && rec.Status != "removed" &&
+			!(rec.Status == "purge_failed" && rec.demoExpired(time.Now())) {
 			return errors.New("site operation state has not settled")
 		}
 		ids, err := m.runningProjectContainers(ctx, rec.Project)

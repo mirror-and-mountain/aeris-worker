@@ -71,7 +71,7 @@ func (m *Manager) UpdateWordPressAddress(slug, expectedCurrentURL, newURL string
 	}
 	if strings.HasPrefix(oldURL, "http://") {
 		code := `$p="/var/www/html/public/wp-config.php"; $s=file_get_contents($p); if ($s===false || !str_starts_with($s,"<?php")) exit(1); $m='$_SERVER["HTTPS"] = "on";'; if (!str_contains($s,$m)) { $s="<?php\n".$m."\n".substr($s,5); if (file_put_contents($p,$s,LOCK_EX)!==strlen($s)) exit(1); }`
-		args := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.templates, "compose.yaml"), "exec", "-T", "wordpress", "php", "-r", code}
+		args := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.yaml"), "exec", "-T", "wordpress", "php", "-r", code}
 		if err := m.runner.Run(m.ctx, m.engine, args, m.environment(rec, Request{}), io.Discard); err != nil {
 			return Site{}, m.addressFailure(rec, err)
 		}
@@ -114,7 +114,7 @@ func (m *Manager) runAddressWP(rec record, command []string, output io.Writer) e
 }
 
 func (m *Manager) runAddressWPContext(ctx context.Context, rec record, command []string, output io.Writer) error {
-	args := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.templates, "compose.yaml"), "exec", "-T", "wordpress", "wp", "--path=/var/www/html/public", "--skip-plugins", "--skip-themes"}
+	args := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.yaml"), "exec", "-T", "wordpress", "wp", "--path=/var/www/html/public", "--skip-plugins", "--skip-themes"}
 	args = append(args, command...)
 	if err := m.runner.Run(ctx, m.engine, args, m.environment(rec, Request{}), output); err != nil {
 		return fmt.Errorf("WordPress address command failed: %w", err)
@@ -145,7 +145,7 @@ func (m *Manager) backupAddressDatabase(rec record) error {
 		return err
 	}
 	script := `export MYSQL_PWD="$MARIADB_PASSWORD"; exec mariadb-dump --skip-ssl --host=127.0.0.1 --user="$MARIADB_USER" --single-transaction --routines --triggers -- "$MARIADB_DATABASE"`
-	args := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.templates, "compose.yaml"), "exec", "-T", "mariadb", "sh", "-c", script}
+	args := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.yaml"), "exec", "-T", "mariadb", "sh", "-c", script}
 	runErr := runner.RunSplit(m.ctx, m.engine, args, m.environment(rec, Request{}), backup, log)
 	info, statErr := backup.Stat()
 	if statErr == nil && info.Size() == 0 {
@@ -176,7 +176,7 @@ func (m *Manager) backupAddressConfig(rec record) error {
 		backup.Close()
 		return err
 	}
-	args := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.templates, "compose.yaml"), "exec", "-T", "wordpress", "cat", "/var/www/html/public/wp-config.php"}
+	args := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.yaml"), "exec", "-T", "wordpress", "cat", "/var/www/html/public/wp-config.php"}
 	runErr := runner.RunSplit(m.ctx, m.engine, args, m.environment(rec, Request{}), backup, log)
 	syncErr := backup.Sync()
 	closeErr := backup.Close()

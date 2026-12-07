@@ -5,7 +5,7 @@ case "${MEROS_ENVIRONMENT:-development}" in
     *) echo "Invalid site environment" >&2; exit 1 ;;
 esac
 case "${AERIS_ENVIRONMENT_TYPE:-}" in
-    dev|stage|production) ;;
+    dev|stage|production|demo) ;;
     *) echo "Invalid Aeris environment type" >&2; exit 1 ;;
 esac
 cp /etc/ssh/aeris_sshd_config /run/aeris_sshd_config

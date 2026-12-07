@@ -19,12 +19,34 @@ func (m *Manager) TrackSiteRequest(slug string) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
+	rec, err := m.lifecycleRecord(slug)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		m.emergency.finish(op)
+		return nil, err
+	}
+	if err == nil && rec.Demo != nil {
+		m.emergency.finish(op)
+		return nil, fmt.Errorf("%w: demo sites only permit cleanup", ErrConflict)
+	}
+	return func() { m.emergency.finish(op) }, nil
+}
+
+// TrackSiteCleanup allows owned ingress removal and deletion after demo expiry.
+func (m *Manager) TrackSiteCleanup(slug string) (func(), error) {
+	op, err := m.emergency.begin(m.ctx, slug)
+	if err != nil {
+		return nil, err
+	}
 	return func() { m.emergency.finish(op) }, nil
 }
 
 // EmergencyStop stops only containers labelled with this environment's
 // worker-owned Compose project. Intent remains fenced for inspection.
 func (m *Manager) EmergencyStop(slug, confirmation string) error {
+	return m.emergencyStop(slug, confirmation, false)
+}
+
+func (m *Manager) emergencyStop(slug, confirmation string, expiry bool) error {
 	if !slugPattern.MatchString(slug) || slug != confirmation {
 		return ErrInvalid
 	}
@@ -39,11 +61,38 @@ func (m *Manager) EmergencyStop(slug, confirmation string) error {
 	if priorIntentErr != nil {
 		return fmt.Errorf("inspect emergency intent; stop is unconfirmed: %w", priorIntentErr)
 	}
-	done, err := m.emergency.request(slug)
+	if expiry && priorIntent != nil && priorIntent.State != "released" && priorIntent.Purpose != "demo-expiry" {
+		rec, err := m.emergencyRecord(slug)
+		if err != nil || !ownedProjectName(rec.Project, slug) {
+			return errors.Join(errors.New("existing emergency fence requires inspection"), err)
+		}
+		if !rec.demoExpired(time.Now()) {
+			return fmt.Errorf("%w: demo deadline changed", ErrConflict)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		return errors.Join(errors.New("existing emergency fence requires inspection"), m.stopProjectContainers(ctx, rec.Project))
+	}
+	purpose := ""
+	var check func() error
+	if expiry {
+		purpose = "demo-expiry"
+		check = func() error {
+			rec, err := m.emergencyRecord(slug)
+			if err != nil {
+				return err
+			}
+			if !rec.demoExpired(time.Now()) {
+				return fmt.Errorf("%w: demo deadline changed", ErrConflict)
+			}
+			return nil
+		}
+	}
+	done, err := m.emergency.requestForPurpose(purpose, check, slug)
 	if err != nil {
 		return fmt.Errorf("emergency intent could not be persisted; outcome unconfirmed: %w", err)
 	}
-	rec, err := m.lifecycleRecord(slug)
+	rec, err := m.emergencyRecord(slug)
 	if err != nil {
 		return fmt.Errorf("cancellation was requested, but site ownership cannot yet be confirmed; inspect worker before recovery: %w", err)
 	}
@@ -70,7 +119,7 @@ func (m *Manager) EmergencyStop(slug, confirmation string) error {
 		}
 	}
 	defer m.mu.Unlock()
-	rec, err = m.lifecycleRecord(slug)
+	rec, err = m.emergencyRecord(slug)
 	if err != nil {
 		return fmt.Errorf("inspect site ownership; stop is unconfirmed: %w", err)
 	}

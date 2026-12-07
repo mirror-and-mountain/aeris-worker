@@ -19,7 +19,6 @@ func TestDockerDistributedEnvironmentSyncSmoke(t *testing.T) {
 	t.Setenv("AERIS_SITE_GID", "33")
 	t.Setenv("AERIS_HOST_CPU_MILLIS", "6500")
 	t.Setenv("AERIS_HOST_MEMORY_MB", "6500")
-	t.Setenv("AERIS_HOST_MAX_SITES", "2")
 	templates, err := filepath.Abs("../../deploy/wordpress")
 	if err != nil {
 		t.Fatal(err)

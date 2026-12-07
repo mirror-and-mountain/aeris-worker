@@ -99,59 +99,48 @@ func TestReleaseTagMustBeVersionTag(t *testing.T) {
 }
 
 func TestInstallationResourceRecommendationsPreserveHeadroomAndConfirmationInput(t *testing.T) {
-	for _, name := range []string{"AERIS_HOST_CPU_MILLIS", "AERIS_HOST_MEMORY_MB", "AERIS_HOST_MAX_SITES"} {
+	for _, name := range []string{"AERIS_HOST_CPU_MILLIS", "AERIS_HOST_MEMORY_MB"} {
 		t.Setenv(name, "")
 	}
 	host := sites.HostCapacity{
 		Capacity: sites.ServiceLimit{CPUMillis: 8000, MemoryMB: 16384},
 		Overhead: sites.ServiceLimit{CPUMillis: 800, MemoryMB: 1638},
 	}
-	input := strings.NewReader("\n\n\ninstall\n")
+	input := strings.NewReader("\n\ninstall\n")
 	var output bytes.Buffer
 	selected, err := selectInstallationResources(input, &output, host, installationResources{}, nil)
-	if err != nil || selected.ServiceLimit != host.Usable() || selected.MaxSites != 0 {
+	if err != nil || selected.ServiceLimit != host.Usable() {
 		t.Fatalf("recommended resources = %#v, %v", selected, err)
 	}
 	if !confirm(input, &output, "Confirm: ", "install") {
 		t.Fatal("resource prompts consumed the installation confirmation")
 	}
-	if !strings.Contains(output.String(), "not a capacity guarantee") {
-		t.Fatal("installation omitted the site-ceiling warning")
+	if !strings.Contains(output.String(), "remaining CPU, RAM and disk capacity") {
+		t.Fatal("installation omitted the capacity message")
 	}
 }
 
 func TestBundleResourceDefaultsAreEditableAndCheckedAgainstRealHost(t *testing.T) {
-	for _, name := range []string{"AERIS_HOST_CPU_MILLIS", "AERIS_HOST_MEMORY_MB", "AERIS_HOST_MAX_SITES"} {
+	for _, name := range []string{"AERIS_HOST_CPU_MILLIS", "AERIS_HOST_MEMORY_MB"} {
 		t.Setenv(name, "")
 	}
 	host := sites.HostCapacity{Capacity: sites.ServiceLimit{CPUMillis: 4000, MemoryMB: 8192}, Overhead: sites.ServiceLimit{CPUMillis: 400, MemoryMB: 819}}
-	defaults := installationResources{ServiceLimit: sites.ServiceLimit{CPUMillis: 3000, MemoryMB: 6000}, MaxSites: 2}
-	selected, err := selectInstallationResources(strings.NewReader("\n\n\n"), io.Discard, host, defaults, nil)
+	defaults := installationResources{ServiceLimit: sites.ServiceLimit{CPUMillis: 3000, MemoryMB: 6000}}
+	selected, err := selectInstallationResources(strings.NewReader("\n\n"), io.Discard, host, defaults, nil)
 	if err != nil || *selected != defaults {
 		t.Fatalf("bundle defaults not applied: %#v %v", selected, err)
 	}
-	selected, err = selectInstallationResources(strings.NewReader("2000\n4096\n1\n"), io.Discard, host, defaults, nil)
-	if err != nil || selected.CPUMillis != 2000 || selected.MemoryMB != 4096 || selected.MaxSites != 1 {
+	selected, err = selectInstallationResources(strings.NewReader("2000\n4096\n"), io.Discard, host, defaults, nil)
+	if err != nil || selected.CPUMillis != 2000 || selected.MemoryMB != 4096 {
 		t.Fatalf("bundle defaults not editable: %#v %v", selected, err)
 	}
 	defaults.CPUMillis = 4000
 	if _, err := selectInstallationResources(strings.NewReader("\n\n"), io.Discard, host, defaults, nil); err == nil {
 		t.Fatal("bundle estimate bypassed actual host capacity")
 	}
-	preset := "recommended"
-	for _, name := range []string{"PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH", "CONTAINER_HOST", "CONTAINER_CONNECTION"} {
-		t.Setenv(name, os.Getenv(name))
-	}
-	t.Setenv("AERIS_SIZE_PRESETS", "")
-	if err := configureServiceEnvironment(installationConfig{SizePresets: &preset, Home: t.TempDir(), Path: "/usr/bin"}); err != nil {
-		t.Fatal(err)
-	}
-	if os.Getenv("AERIS_SIZE_PRESETS") != preset {
-		t.Fatal("installed recommended sizes were not configured")
-	}
 }
 
-func TestBundleInstallerForwardsResourceArgumentsAndPresetsAcrossPrivilegeModes(t *testing.T) {
+func TestBundleInstallerForwardsResourceArgumentsAcrossPrivilegeModes(t *testing.T) {
 	script, err := filepath.Abs("../../deploy/bundle/install.sh")
 	if err != nil {
 		t.Fatal(err)
@@ -163,13 +152,13 @@ func TestBundleInstallerForwardsResourceArgumentsAndPresetsAcrossPrivilegeModes(
 			writeTestFile(t, filepath.Join(bin, "uname"), "#!/bin/sh\nprintf '%s\\n' \"$FAKE_SYSTEM\"\n", 0700)
 			writeTestFile(t, filepath.Join(bin, "id"), "#!/bin/sh\nprintf '%s\\n' \"$FAKE_UID\"\n", 0700)
 			writeTestFile(t, filepath.Join(bin, "sudo"), "#!/bin/sh\nexec \"$@\"\n", 0700)
-			writeTestFile(t, filepath.Join(root, "aeris"), "#!/bin/sh\nprintf '%s\\n' \"$AERIS_HOST_CPU_MILLIS\" \"$AERIS_HOST_MEMORY_MB\" \"$AERIS_HOST_MAX_SITES\" \"$@\"\n", 0700)
-			command := exec.Command("sh", script, "--cpu-millis", "1200", "--memory-mb", "1600", "--max-sites", "1")
+			writeTestFile(t, filepath.Join(root, "aeris"), "#!/bin/sh\nprintf '%s\\n' \"$AERIS_HOST_CPU_MILLIS\" \"$AERIS_HOST_MEMORY_MB\" \"$@\"\n", 0700)
+			command := exec.Command("sh", script, "--cpu-millis", "1200", "--memory-mb", "1600")
 			command.Dir = root
 			command.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "FAKE_SYSTEM="+mode.system, "FAKE_UID="+mode.uid,
-				"AERIS_HOST_CPU_MILLIS=1000", "AERIS_HOST_MEMORY_MB=1536", "AERIS_HOST_MAX_SITES=1")
+				"AERIS_HOST_CPU_MILLIS=1000", "AERIS_HOST_MEMORY_MB=1536")
 			output, err := command.CombinedOutput()
-			want := "1000\n1536\n1\ninstall\n--bundle\n.\n--cpu-millis\n1200\n--memory-mb\n1600\n--max-sites\n1\n"
+			want := "1000\n1536\ninstall\n--bundle\n.\n--cpu-millis\n1200\n--memory-mb\n1600\n"
 			if err != nil || string(output) != want {
 				t.Fatalf("installer did not forward choices: %q, %v", output, err)
 			}
@@ -180,13 +169,12 @@ func TestBundleInstallerForwardsResourceArgumentsAndPresetsAcrossPrivilegeModes(
 func TestInstallationResourcePromptsPreserveDevelopmentPresets(t *testing.T) {
 	t.Setenv("AERIS_HOST_CPU_MILLIS", "1000")
 	t.Setenv("AERIS_HOST_MEMORY_MB", "1536")
-	t.Setenv("AERIS_HOST_MAX_SITES", "1")
 	host := sites.HostCapacity{
 		Capacity: sites.ServiceLimit{CPUMillis: 2000, MemoryMB: 2048},
 		Overhead: sites.ServiceLimit{CPUMillis: 250, MemoryMB: 256},
 	}
-	selected, err := selectInstallationResources(strings.NewReader("\n\n\n"), io.Discard, host, installationResources{}, nil)
-	if err != nil || selected.CPUMillis != 1000 || selected.MemoryMB != 1536 || selected.MaxSites != 1 {
+	selected, err := selectInstallationResources(strings.NewReader("\n\n"), io.Discard, host, installationResources{}, nil)
+	if err != nil || selected.CPUMillis != 1000 || selected.MemoryMB != 1536 {
 		t.Fatalf("development presets were not preserved: %#v, %v", selected, err)
 	}
 	t.Setenv("AERIS_HOST_MEMORY_MB", "invalid")
@@ -200,8 +188,8 @@ func TestInstallationResourceOverridesValidateBeforeInstallation(t *testing.T) {
 		Capacity: sites.ServiceLimit{CPUMillis: 4000, MemoryMB: 6144},
 		Overhead: sites.ServiceLimit{CPUMillis: 400, MemoryMB: 614},
 	}
-	provided := map[string]bool{"cpu-millis": true, "memory-mb": true, "max-sites": true}
-	custom := installationResources{ServiceLimit: sites.ServiceLimit{CPUMillis: 3000, MemoryMB: 5120}, MaxSites: 2}
+	provided := map[string]bool{"cpu-millis": true, "memory-mb": true}
+	custom := installationResources{ServiceLimit: sites.ServiceLimit{CPUMillis: 3000, MemoryMB: 5120}}
 	selected, err := selectInstallationResources(strings.NewReader(""), io.Discard, host, custom, provided)
 	if err != nil || *selected != custom {
 		t.Fatalf("explicit overrides = %#v, %v", selected, err)
@@ -210,14 +198,12 @@ func TestInstallationResourceOverridesValidateBeforeInstallation(t *testing.T) {
 		{ServiceLimit: sites.ServiceLimit{CPUMillis: 3601, MemoryMB: 5120}},
 		{ServiceLimit: sites.ServiceLimit{CPUMillis: 3000, MemoryMB: 5531}},
 		{ServiceLimit: sites.ServiceLimit{CPUMillis: 0, MemoryMB: 5120}},
-		{ServiceLimit: custom.ServiceLimit, MaxSites: -1},
-		{ServiceLimit: custom.ServiceLimit, MaxSites: 100001},
 	} {
 		if _, err := selectInstallationResources(strings.NewReader(""), io.Discard, host, invalid, provided); err == nil {
 			t.Fatalf("invalid resource override accepted: %#v", invalid)
 		}
 	}
-	for _, name := range []string{"AERIS_HOST_CPU_MILLIS", "AERIS_HOST_MEMORY_MB", "AERIS_HOST_MAX_SITES"} {
+	for _, name := range []string{"AERIS_HOST_CPU_MILLIS", "AERIS_HOST_MEMORY_MB"} {
 		t.Setenv(name, "")
 	}
 	if _, err := selectInstallationResources(strings.NewReader(""), io.Discard, host, installationResources{}, nil); err == nil {
@@ -228,29 +214,23 @@ func TestInstallationResourceOverridesValidateBeforeInstallation(t *testing.T) {
 func TestInstalledResourcesSurviveServiceStartupWithoutBreakingLegacyEnvironment(t *testing.T) {
 	for _, name := range []string{
 		"PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH",
-		"CONTAINER_HOST", "CONTAINER_CONNECTION", "AERIS_HOST_CPU_MILLIS", "AERIS_HOST_MEMORY_MB", "AERIS_HOST_MAX_SITES",
+		"CONTAINER_HOST", "CONTAINER_CONNECTION", "AERIS_HOST_CPU_MILLIS", "AERIS_HOST_MEMORY_MB",
 	} {
 		t.Setenv(name, os.Getenv(name))
 	}
-	t.Setenv("AERIS_HOST_MAX_SITES", "99")
 	config := installationConfig{Path: "/usr/bin:/bin", Home: t.TempDir(),
 		Resources: &installationResources{ServiceLimit: sites.ServiceLimit{CPUMillis: 3000, MemoryMB: 5120}},
 	}
 	if err := configureServiceEnvironment(config); err != nil {
 		t.Fatal(err)
 	}
-	if os.Getenv("AERIS_HOST_CPU_MILLIS") != "3000" || os.Getenv("AERIS_HOST_MEMORY_MB") != "5120" || os.Getenv("AERIS_HOST_MAX_SITES") != "" {
-		t.Fatal("saved resources or automatic site ceiling lost at service startup")
-	}
-	config.Resources.MaxSites = 2
-	if err := configureServiceEnvironment(config); err != nil || os.Getenv("AERIS_HOST_MAX_SITES") != "2" {
-		t.Fatalf("saved explicit site ceiling lost: %v", err)
+	if os.Getenv("AERIS_HOST_CPU_MILLIS") != "3000" || os.Getenv("AERIS_HOST_MEMORY_MB") != "5120" {
+		t.Fatal("saved resources lost at service startup")
 	}
 	config.Resources = nil
 	t.Setenv("AERIS_HOST_CPU_MILLIS", "1000")
 	t.Setenv("AERIS_HOST_MEMORY_MB", "1536")
-	t.Setenv("AERIS_HOST_MAX_SITES", "1")
-	if err := configureServiceEnvironment(config); err != nil || os.Getenv("AERIS_HOST_CPU_MILLIS") != "1000" || os.Getenv("AERIS_HOST_MEMORY_MB") != "1536" || os.Getenv("AERIS_HOST_MAX_SITES") != "1" {
+	if err := configureServiceEnvironment(config); err != nil || os.Getenv("AERIS_HOST_CPU_MILLIS") != "1000" || os.Getenv("AERIS_HOST_MEMORY_MB") != "1536" {
 		t.Fatalf("legacy installation environment changed: %v", err)
 	}
 }
@@ -262,6 +242,49 @@ func TestBundleBinaryMustMatchHostTarget(t *testing.T) {
 	}
 	if err := validateBundleBinary(binary); err != nil {
 		t.Fatalf("current Go test executable did not validate: %v", err)
+	}
+}
+
+func TestBundleResourceMetadataWithoutSizeAdvertising(t *testing.T) {
+	root := localTestDir(t)
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := copyRegularFile(executable, filepath.Join(root, "aeris"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(root, "install.sh"), "#!/bin/sh\n", 0755)
+	for _, name := range []string{"compose.yaml", "compose.setup.yaml", "compose.dev.yaml", "Dockerfile", "setup.sh", "deny-git.conf"} {
+		writeTestFile(t, filepath.Join(root, "deploy", "wordpress", name), "fixture", 0644)
+	}
+	ca, cert, key, _, _ := createSyntheticMutualTLS(t)
+	for name, contents := range map[string]string{
+		"ca.crt": string(ca), "worker.crt": string(cert), "worker.key": string(key), "token": strings.Repeat("x", 32),
+	} {
+		writeTestFile(t, filepath.Join(root, "credentials", name), contents, 0600)
+	}
+	for _, test := range []struct {
+		name, metadata string
+		resources      bool
+	}{
+		{"no defaults", `{"listen":"0.0.0.0:18084","version":"v1.2.3"}`, false},
+		{"resource defaults", `{"listen":"0.0.0.0:18084","version":"v1.2.3","resources":{"cpu_millis":1800,"memory_mb":3687}}`, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			writeTestFile(t, filepath.Join(root, "bundle.json"), test.metadata, 0644)
+			config, err := validateBundle(root)
+			if err != nil || (config.Resources != nil) != test.resources {
+				t.Fatalf("bundle resources = %#v, error %v", config.Resources, err)
+			}
+			if test.resources && (config.Resources.CPUMillis != 1800 || config.Resources.MemoryMB != 3687) {
+				t.Fatalf("unexpected defaults: %#v", config.Resources)
+			}
+		})
+	}
+	writeTestFile(t, filepath.Join(root, "bundle.json"), `{"listen":"0.0.0.0:18084","version":"v1.2.3","resources":{"cpu_millis":1800,"memory_mb":3687,"max_sites":1}}`, 0644)
+	if _, err := validateBundle(root); err == nil {
+		t.Fatal("accepted removed bundle site limit")
 	}
 }
 
@@ -390,7 +413,7 @@ func TestInstallationUpdateRestoresBinaryTemplatesAndConfig(t *testing.T) {
 	}
 	writeTestFile(t, filepath.Join(root, "aeris"), "old binary", 0755)
 	writeTestFile(t, filepath.Join(wordpress, "compose.yaml"), "old template", 0644)
-	oldConfig := `{"version":"v1.0.0","resources":{"cpu_millis":3500,"memory_mb":5120,"max_sites":2}}` + "\n"
+	oldConfig := `{"version":"v1.0.0","resources":{"cpu_millis":3500,"memory_mb":5120}}` + "\n"
 	writeTestFile(t, filepath.Join(root, "config.json"), oldConfig, 0644)
 
 	workspace := filepath.Join(root, ".update")
@@ -403,7 +426,7 @@ func TestInstallationUpdateRestoresBinaryTemplatesAndConfig(t *testing.T) {
 	writeTestFile(t, filepath.Join(stagedTemplates, "compose.yaml"), "new template", 0644)
 	update, err := replaceInstallationArtifacts(root, workspace, stagedBinary, stagedTemplates, installationConfig{
 		Version: "v2.0.0", InstallDir: root,
-		Resources: &installationResources{ServiceLimit: sites.ServiceLimit{CPUMillis: 3500, MemoryMB: 5120}, MaxSites: 2},
+		Resources: &installationResources{ServiceLimit: sites.ServiceLimit{CPUMillis: 3500, MemoryMB: 5120}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -422,7 +445,7 @@ func TestInstallationUpdateRestoresBinaryTemplatesAndConfig(t *testing.T) {
 	if err := json.Unmarshal(updatedConfigData, &updatedConfig); err != nil || updatedConfig.Version != "v2.0.0" {
 		t.Fatalf("updated config = %q, %v", updatedConfigData, err)
 	}
-	if updatedConfig.Resources == nil || updatedConfig.Resources.CPUMillis != 3500 || updatedConfig.Resources.MemoryMB != 5120 || updatedConfig.Resources.MaxSites != 2 {
+	if updatedConfig.Resources == nil || updatedConfig.Resources.CPUMillis != 3500 || updatedConfig.Resources.MemoryMB != 5120 {
 		t.Fatalf("update lost configured resources: %#v", updatedConfig.Resources)
 	}
 	configInfo, err := os.Stat(filepath.Join(root, "config.json"))
@@ -552,7 +575,7 @@ func TestInstallBundleCopiesPrivateFilesWithoutHostCommands(t *testing.T) {
 	config := installationConfig{
 		Listen: "0.0.0.0:8081", Version: "v1.2.3", InstallDir: paths.root,
 		DataDir: paths.data, CredentialsDir: paths.credentials, Engine: "docker",
-		Resources: &installationResources{ServiceLimit: sites.ServiceLimit{CPUMillis: 3000, MemoryMB: 5120}, MaxSites: 1},
+		Resources: &installationResources{ServiceLimit: sites.ServiceLimit{CPUMillis: 3000, MemoryMB: 5120}},
 	}
 	if err := installBundle(bundle, paths, config); err != nil {
 		t.Fatal(err)

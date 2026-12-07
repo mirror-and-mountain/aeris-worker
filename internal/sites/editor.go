@@ -289,7 +289,7 @@ func (m *Manager) StartThemeEditor(slug string) (ThemeEditorStatus, error) {
 			return ThemeEditorStatus{}, err
 		}
 	}
-	// Refuse symlinked theme paths; the editor gets this tree, not the whole site.
+	// Refuse symlinked theme paths before opening the development workspace.
 	if err := m.validateEditorTheme(rec); err != nil {
 		return ThemeEditorStatus{}, err
 	}
@@ -610,13 +610,12 @@ func (m *Manager) ThemeEditorBrowser(slug string) (ThemeEditorBrowserSession, er
 }
 
 func (m *Manager) runEditor(ctx context.Context, rec record, operation []string, output io.Writer) error {
-	args := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.templates, "compose.editor.yaml"), "--profile", "editor"}
+	args := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.editor.yaml"), "--profile", "editor"}
 	args = append(args, operation...)
 	dir := filepath.Join(m.root, rec.Slug, "editor")
 	env := append(m.environment(rec, Request{}),
 		"EDITOR_PORT="+strconv.Itoa(rec.Editor.Port),
 		"EDITOR_THEME_PATH="+themePath(rec),
-		"EDITOR_THEME_SOURCE="+filepath.Join(m.root, rec.Slug, "files", "public", "wp-content", "themes", filepath.Base(themePath(rec))),
 		"EDITOR_PASSWORD_PATH="+filepath.Join(dir, "password"))
 	return m.runner.Run(ctx, m.engine, args, env, output)
 }

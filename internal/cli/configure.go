@@ -1,0 +1,119 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+
+	"github.com/mirror-and-mountain/aeris-worker/internal/sites"
+)
+
+func runConfigure(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("configure", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	cpu := flags.Int64("cpu-millis", 0, "total site CPU budget in millicores")
+	memory := flags.Int64("memory-mb", 0, "total site RAM budget in MiB")
+	if err := flags.Parse(args); err != nil {
+		return 2
+	}
+	if flags.NArg() != 0 {
+		fmt.Fprintf(stderr, "Error: unexpected configure argument %q\n", flags.Arg(0))
+		return 2
+	}
+	provided := make(map[string]bool)
+	flags.Visit(func(f *flag.Flag) { provided[f.Name] = true })
+	if len(provided) == 0 {
+		fmt.Fprintln(stderr, "Error: specify at least one resource setting; see aeris configure --help.")
+		return 2
+	}
+	if err := requireRoot("configure"); err != nil {
+		fmt.Fprintf(stderr, "Error: %v\n", err)
+		return 1
+	}
+	paths, err := currentInstallPaths()
+	if err != nil {
+		fmt.Fprintf(stderr, "Error: %v\n", err)
+		return 1
+	}
+	updateLock, err := reserveNoActiveUpdate(paths.root)
+	if err != nil {
+		fmt.Fprintf(stderr, "Error reserving installation: %v\n", err)
+		return 1
+	}
+	defer updateLock.Close()
+	paths, config, err := loadInstallation()
+	if err != nil {
+		fmt.Fprintf(stderr, "Error: %v\n", err)
+		return 1
+	}
+	if version != config.Version {
+		fmt.Fprintln(stderr, "Error: use the installed worker's matching aeris executable to change its configuration.")
+		return 1
+	}
+	lock, err := sites.AcquireWorkerDataLock(config.DataDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "Error: stop the worker with 'aeris stop' before configuring it: %v\n", err)
+		return 1
+	}
+	defer lock.Close()
+	data, err := os.ReadFile(filepath.Join(paths.root, "config.json"))
+	if err != nil {
+		fmt.Fprintf(stderr, "Error reading worker configuration: %v\n", err)
+		return 1
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	var existing installationConfig
+	if err := decoder.Decode(&existing); err != nil {
+		fmt.Fprintf(stderr, "Error: worker configuration contains unsupported fields or values: %v\n", err)
+		return 1
+	}
+	if provided["cpu-millis"] || provided["memory-mb"] {
+		resources := installationResources{}
+		if config.Resources != nil {
+			resources = *config.Resources
+		}
+		if provided["cpu-millis"] {
+			resources.CPUMillis = *cpu
+		}
+		if provided["memory-mb"] {
+			resources.MemoryMB = *memory
+		}
+		if err := resources.validate(); err != nil {
+			fmt.Fprintf(stderr, "Error configuring site resources: %v\n", err)
+			return 1
+		}
+		if config.Home == "" {
+			config.Home, err = serviceHome()
+			if err != nil {
+				fmt.Fprintf(stderr, "Error configuring service home: %v\n", err)
+				return 1
+			}
+		}
+		host, err := inspectInstallationCapacity(ctx, config)
+		if err != nil {
+			fmt.Fprintf(stderr, "Error checking installation capacity: %v\n", err)
+			return 1
+		}
+		if err := host.ValidateBudget(resources.ServiceLimit); err != nil {
+			fmt.Fprintf(stderr, "Error configuring site resources: %v\n", err)
+			return 1
+		}
+		if err := sites.ValidateConfiguredBudgetLocked(lock, resources.ServiceLimit); err != nil {
+			fmt.Fprintf(stderr, "Error checking existing reservations: %v\n", err)
+			return 1
+		}
+		config.Resources = &resources
+	}
+	if err := replaceInstallationConfig(paths.root, config); err != nil {
+		fmt.Fprintf(stderr, "Error saving worker configuration: %v\n", err)
+		return 1
+	}
+	fmt.Fprintln(stdout, "Worker configuration saved. Run 'aeris run' to start the worker with the new settings.")
+	return 0
+}

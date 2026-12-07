@@ -116,11 +116,10 @@ func TestPortalBundleInstallAndMutualTLSWorker(t *testing.T) {
 	if err := portListener.Close(); err != nil {
 		t.Fatal(err)
 	}
-	preset := "recommended"
-	defaults := &installationResources{ServiceLimit: sites.ServiceLimit{CPUMillis: 1800, MemoryMB: 3687}, MaxSites: 1}
+	defaults := &installationResources{ServiceLimit: sites.ServiceLimit{CPUMillis: 1800, MemoryMB: 3687}}
 	bundleJSON, err := json.Marshal(bundleConfig{
 		Listen: net.JoinHostPort("0.0.0.0", fmt.Sprint(port)), Version: "v1.2.3",
-		Resources: defaults, SizePresets: &preset,
+		Resources: defaults,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -143,8 +142,8 @@ func TestPortalBundleInstallAndMutualTLSWorker(t *testing.T) {
 	if err != nil {
 		t.Fatalf("validate exact portal bundle: %v", err)
 	}
-	if installConfig.Resources == nil || *installConfig.Resources != *defaults || installConfig.SizePresets == nil || *installConfig.SizePresets != preset {
-		t.Fatalf("bundle sizing was not read: %#v", installConfig)
+	if installConfig.Resources == nil || *installConfig.Resources != *defaults {
+		t.Fatalf("bundle resources were not read: %#v", installConfig)
 	}
 	if runtime.GOOS == "darwin" && os.Getenv("AERIS_TEST_MACOS_AGENT") == "1" {
 		testMacOSUserAgent(t, bundleRoot, binaryPath, port, token, caPEM, portalPEM, portalKeyPEM)
@@ -170,8 +169,8 @@ func TestPortalBundleInstallAndMutualTLSWorker(t *testing.T) {
 		t.Fatal(err)
 	}
 	var persisted installationConfig
-	if err := json.Unmarshal(data, &persisted); err != nil || persisted.SizePresets == nil || *persisted.SizePresets != preset || persisted.Resources == nil || *persisted.Resources != *defaults {
-		t.Fatalf("bundle sizing was not persisted: %#v %v", persisted, err)
+	if err := json.Unmarshal(data, &persisted); err != nil || persisted.Resources == nil || *persisted.Resources != *defaults {
+		t.Fatalf("bundle resources were not persisted: %#v %v", persisted, err)
 	}
 
 	fakeEngineDir := filepath.Join(root, "fake-bin")
@@ -186,6 +185,7 @@ func TestPortalBundleInstallAndMutualTLSWorker(t *testing.T) {
 		"AERIS_DATA_DIR=" + paths.data,
 		"AERIS_COMPOSE_DIR=" + filepath.Join(paths.root, "deploy", "wordpress"),
 		"AERIS_CONTAINER_ENGINE=docker",
+		"AERIS_EDITOR_LISTEN=off",
 		"AERIS_API_TOKEN_FILE=" + filepath.Join(paths.credentials, "token"),
 		"AERIS_TLS_CERT=" + filepath.Join(paths.credentials, "worker.crt"),
 		"AERIS_TLS_KEY=" + filepath.Join(paths.credentials, "worker.key"),
@@ -415,7 +415,7 @@ func testMacOSUserAgent(t *testing.T, bundle, binary string, port int, token str
 		return nil
 	}
 	installer := exec.Command(filepath.Join(bundle, "install.sh"))
-	installer.Dir, installer.Env, installer.Stdin = bundle, environment, strings.NewReader("install\n")
+	installer.Dir, installer.Env, installer.Stdin = bundle, environment, strings.NewReader("\n\n\n\ninstall\n")
 	if output, err := installer.CombinedOutput(); err != nil {
 		t.Fatalf("run bundle installer: %v: %s", err, output)
 	}

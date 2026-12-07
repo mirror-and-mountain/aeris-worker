@@ -39,93 +39,89 @@ type busySiteService struct {
 	err  error
 }
 
-type profileStatusSites struct {
+type resourceStatusSites struct {
 	*fakeSites
-	profiles sites.SizeProfiles
 }
 
-func (s *profileStatusSites) ResourceStatus() (sites.ResourceStatus, error) {
-	return sites.ResourceStatus{SizeProfiles: s.profiles}, nil
+func (s *resourceStatusSites) ResourceStatus() (sites.ResourceStatus, error) {
+	return sites.ResourceStatus{Configured: true, EnvironmentReservations: true, Budget: sites.ServiceLimit{CPUMillis: 2000, MemoryMB: 4096}}, nil
 }
 
-func (s *profileStatusSites) UpdateResources(string, sites.ResourceAllocation) (sites.Site, error) {
+func (s *resourceStatusSites) UpdateResources(string, sites.ResourceAllocation) (sites.Site, error) {
 	return sites.Site{}, nil
 }
 
-type limitSites struct {
-	*fakeSites
-	limit *int64
-	calls int
-}
-
-func (s *limitSites) SetEnvironmentLimit(limit *int64) error {
-	s.calls++
-	s.limit = limit
-	return nil
-}
-
-func TestEnvironmentLimitEndpointValidatesAndAuthenticates(t *testing.T) {
-	service := &limitSites{fakeSites: &fakeSites{}}
-	handler := NewHandler("test-token", service)
-	for _, test := range []struct {
-		body, token string
-		status      int
-	}{
-		{`{"limit":3}`, "", http.StatusUnauthorized},
-		{`{}`, "test-token", http.StatusBadRequest},
-		{`{"limit":3,"extra":1}`, "test-token", http.StatusBadRequest},
-		{`{"limit":"3"}`, "test-token", http.StatusBadRequest},
-		{`{"limit":3} {}`, "test-token", http.StatusBadRequest},
-		{`{"limit":3}`, "test-token", http.StatusOK},
-		{`{"limit":null}`, "test-token", http.StatusOK},
-	} {
-		request := httptest.NewRequest(http.MethodPut, "/v1/worker/environment-limit", strings.NewReader(test.body))
-		request.Header.Set("Authorization", "Bearer "+test.token)
+func TestWorkerReportsCapacityWithoutSizeAdvertising(t *testing.T) {
+	handler := NewHandler("test-token", &resourceStatusSites{fakeSites: &fakeSites{}})
+	for _, authenticated := range []bool{false, true} {
+		request := httptest.NewRequest(http.MethodGet, "/v1/worker", nil)
+		if authenticated {
+			request.Header.Set("Authorization", "Bearer test-token")
+		}
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, request)
-		if response.Code != test.status {
-			t.Fatalf("body %s: got %d: %s", test.body, response.Code, response.Body)
+		if !authenticated {
+			if response.Code != http.StatusUnauthorized {
+				t.Fatalf("unauthenticated response: %d %s", response.Code, response.Body)
+			}
+			continue
 		}
-	}
-	if service.calls != 2 || service.limit != nil {
-		t.Fatalf("unexpected limit writes: %d %#v", service.calls, service.limit)
+		var body struct {
+			Resources sites.ResourceStatus `json:"resources"`
+		}
+		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &body) != nil ||
+			!body.Resources.Configured || !body.Resources.EnvironmentReservations || body.Resources.Budget.CPUMillis != 2000 || body.Resources.Budget.MemoryMB != 4096 {
+			t.Fatalf("response: %d %s", response.Code, response.Body)
+		}
+		for _, field := range []string{`"size_profiles"`, `"size_presets"`, `"environment_limit"`, `"environments_remaining"`, `"environment_limit_supported"`, `"full_site_reservations"`, `"hybrid_reservations"`, `"site_limit"`, `"sites_reserved"`, `"sites_remaining"`, `"legacy_sites"`} {
+			if strings.Contains(response.Body.String(), field) {
+				t.Fatalf("worker advertised %s: %s", field, response.Body)
+			}
+		}
 	}
 }
 
-func TestWorkerAdvertisesOptionalSizeProfiles(t *testing.T) {
-	plan := sites.ResourcePlan{
-		"development": sites.DefaultAllocation("development"),
-		"staging":     sites.DefaultAllocation("staging"),
-		"production":  sites.DefaultAllocation("production"),
+func TestRemovedResourcePlanEndpointAndCreateFields(t *testing.T) {
+	service := &fakeSites{}
+	handler := NewHandler("test-token", service)
+	request := httptest.NewRequest(http.MethodPut, "/v1/sites/example/resource-plan", strings.NewReader(`{}`))
+	request.Header.Set("Authorization", "Bearer test-token")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("removed endpoint returned %d: %s", response.Code, response.Body)
 	}
-	for _, profiles := range []sites.SizeProfiles{nil, {"standard": plan}} {
-		handler := NewHandler("test-token", &profileStatusSites{fakeSites: &fakeSites{}, profiles: profiles})
-		for _, authenticated := range []bool{false, true} {
-			request := httptest.NewRequest(http.MethodGet, "/v1/worker", nil)
-			if authenticated {
-				request.Header.Set("Authorization", "Bearer test-token")
-			}
-			response := httptest.NewRecorder()
-			handler.ServeHTTP(response, request)
-			if !authenticated {
-				if response.Code != http.StatusUnauthorized || strings.Contains(response.Body.String(), "size_profiles") {
-					t.Fatalf("unauthenticated response: %d %s", response.Code, response.Body)
-				}
-				continue
-			}
-			var body struct {
-				Resources sites.ResourceStatus `json:"resources"`
-			}
-			if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &body) != nil {
-				t.Fatalf("response: %d %s", response.Code, response.Body)
-			}
-			if (profiles == nil) != !strings.Contains(response.Body.String(), `"size_profiles"`) {
-				t.Fatalf("unexpected profile presence: %s", response.Body)
-			}
-			if profiles != nil && body.Resources.SizeProfiles["standard"]["development"] != plan["development"] {
-				t.Fatalf("unexpected profiles: %#v", body.Resources.SizeProfiles)
-			}
+	for _, field := range []string{`"resource_plan":{}`, `"reserve_all_environments":true`} {
+		request = httptest.NewRequest(http.MethodPost, "/v1/sites", strings.NewReader(`{"slug":"example",`+field+`}`))
+		request.Header.Set("Authorization", "Bearer test-token")
+		response = httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != http.StatusBadRequest {
+			t.Fatalf("removed create field %s returned %d: %s", field, response.Code, response.Body)
 		}
+	}
+	allocation := sites.DefaultAllocation("development")
+	payload, err := json.Marshal(sites.Request{Slug: "example", Environment: "development", Resources: &allocation})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request = httptest.NewRequest(http.MethodPost, "/v1/sites", strings.NewReader(string(payload)))
+	request.Header.Set("Authorization", "Bearer test-token")
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusAccepted || service.received.Resources == nil || *service.received.Resources != allocation {
+		t.Fatalf("per-environment request: %d %s", response.Code, response.Body)
+	}
+}
+
+func TestRemovedEnvironmentLimitEndpoint(t *testing.T) {
+	handler := NewHandler("test-token", &fakeSites{})
+	request := httptest.NewRequest(http.MethodPut, "/v1/worker/environment-limit", strings.NewReader(`{"limit":1}`))
+	request.Header.Set("Authorization", "Bearer test-token")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusNotFound {
+		t.Fatalf("removed endpoint returned %d: %s", response.Code, response.Body)
 	}
 }
 
@@ -142,6 +138,45 @@ type emergencySiteServiceFake struct {
 	calls    int
 	released int
 	tracked  int
+}
+
+type expiredDemoServiceFake struct {
+	*fakeSites
+	cleanup int
+}
+
+func (*expiredDemoServiceFake) EmergencyStop(string, string) error { return nil }
+func (*expiredDemoServiceFake) TrackSiteRequest(string) (func(), error) {
+	return nil, sites.ErrConflict
+}
+func (s *expiredDemoServiceFake) TrackSiteCleanup(string) (func(), error) {
+	s.cleanup++
+	return func() {}, nil
+}
+
+func TestExpiredDemoOnlyPermitsIngressAndSiteCleanup(t *testing.T) {
+	service := &expiredDemoServiceFake{fakeSites: &fakeSites{}}
+	handler := NewHandler("test-token", service)
+	for _, tc := range []struct {
+		method, path, body string
+		status             int
+	}{
+		{"POST", "/v1/sites/example/start", "", http.StatusConflict},
+		{"DELETE", "/v1/sites/example/ssh", "", http.StatusConflict},
+		{"DELETE", "/v1/sites/example/ingress", `{"hostname":"example.test","confirmed_removed":true}`, http.StatusOK},
+		{"DELETE", "/v1/sites/example", `{"confirmation":"example"}`, http.StatusOK},
+	} {
+		request := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		request.Header.Set("Authorization", "Bearer test-token")
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		if response.Code != tc.status {
+			t.Fatalf("%s %s: got %d, want %d: %s", tc.method, tc.path, response.Code, tc.status, response.Body)
+		}
+	}
+	if service.cleanup != 2 {
+		t.Fatalf("cleanup tracker used %d times, want 2", service.cleanup)
+	}
 }
 
 func (s *emergencySiteServiceFake) EmergencyStop(_, _ string) error {

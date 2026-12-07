@@ -38,6 +38,7 @@ type emergencyIntent struct {
 	Generation string `json:"generation"`
 	State      string `json:"state"`
 	Proof      string `json:"proof,omitempty"`
+	Purpose    string `json:"purpose,omitempty"`
 }
 
 type contextWriter struct {
@@ -233,11 +234,20 @@ func (r *emergencyRegistry) attach(op *emergencyOperation, slugs ...string) erro
 // the completion channels; the caller must bound its wait and treat timeouts as
 // unconfirmed. Operations linking environments fence all their members.
 func (r *emergencyRegistry) request(slugs ...string) ([]<-chan struct{}, error) {
+	return r.requestForPurpose("", nil, slugs...)
+}
+
+func (r *emergencyRegistry) requestForPurpose(purpose string, check func() error, slugs ...string) ([]<-chan struct{}, error) {
 	if len(slugs) == 0 {
 		return nil, ErrInvalid
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if check != nil {
+		if err := check(); err != nil {
+			return nil, err
+		}
+	}
 	sites := make(map[string]struct{}, len(slugs))
 	for _, slug := range slugs {
 		if !slugPattern.MatchString(slug) {
@@ -272,7 +282,11 @@ func (r *emergencyRegistry) request(slugs ...string) ([]<-chan struct{}, error) 
 			persistErr = errors.Join(persistErr, err)
 			continue
 		}
-		if err := r.writeIntent(slug, emergencyIntent{Generation: hex.EncodeToString(random[:]), State: "active"}); err != nil {
+		intentPurpose := ""
+		if purpose == "demo-expiry" && len(slugs) == 1 && slug == slugs[0] {
+			intentPurpose = purpose
+		}
+		if err := r.writeIntent(slug, emergencyIntent{Generation: hex.EncodeToString(random[:]), State: "active", Purpose: intentPurpose}); err != nil {
 			persistErr = errors.Join(persistErr, err)
 		}
 	}
@@ -326,7 +340,8 @@ func (r *emergencyRegistry) readIntent(slug string) (*emergencyIntent, error) {
 	}
 	var intent emergencyIntent
 	if json.Unmarshal(data, &intent) != nil || len(intent.Generation) != 32 ||
-		strings.Trim(intent.Generation, "0123456789abcdef") != "" || (intent.State != "active" && intent.State != "released") {
+		strings.Trim(intent.Generation, "0123456789abcdef") != "" || (intent.State != "active" && intent.State != "released") ||
+		(intent.Purpose != "" && intent.Purpose != "demo-expiry") {
 		// Previous versions used a plain marker; it must remain fenced until retried.
 		return &emergencyIntent{State: "legacy"}, nil
 	}

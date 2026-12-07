@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // Operate starts, stops or removes a site's containers without deleting its data.
@@ -42,6 +43,9 @@ func (m *Manager) Operate(slug, action string) (Site, error) {
 	var args []string
 	switch action {
 	case "start":
+		if rec.demoExpired(time.Now()) {
+			return Site{}, fmt.Errorf("%w: expired demo sites cannot be restarted", ErrConflict)
+		}
 		if rec.Status != "stopped" && rec.Status != "removed" {
 			return Site{}, fmt.Errorf("%w: only stopped or removed sites can be started", ErrConflict)
 		}
@@ -315,6 +319,14 @@ func (m *Manager) purgeFailure(rec record, err error) error {
 }
 
 func (m *Manager) lifecycleRecord(slug string) (record, error) {
+	return m.lifecycleRecordWithVerification(slug, true)
+}
+
+func (m *Manager) emergencyRecord(slug string) (record, error) {
+	return m.lifecycleRecordWithVerification(slug, false)
+}
+
+func (m *Manager) lifecycleRecordWithVerification(slug string, verifyRuntime bool) (record, error) {
 	if !slugPattern.MatchString(slug) {
 		return record{}, ErrNotFound
 	}
@@ -328,7 +340,11 @@ func (m *Manager) lifecycleRecord(slug string) (record, error) {
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return record{}, errors.New("site directory is not a real directory")
 	}
-	rec, err := m.readRecord(slug)
+	read := m.readRecord
+	if !verifyRuntime {
+		read = m.readRecordUnchecked
+	}
+	rec, err := read(slug)
 	if err != nil {
 		return record{}, err
 	}
@@ -366,9 +382,9 @@ func (m *Manager) runLifecycleContext(ctx context.Context, rec record, operation
 	if err != nil {
 		return fmt.Errorf("open lifecycle log: %w", err)
 	}
-	args := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.templates, "compose.yaml"), "-f", filepath.Join(m.templates, "compose.dev.yaml")}
+	args := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.yaml"), "-f", filepath.Join(m.runtimeTemplates(rec), "compose.dev.yaml")}
 	if rec.SyncNetwork != "" {
-		args = append(args, "-f", filepath.Join(m.templates, "compose.sync.yaml"))
+		args = append(args, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.sync.yaml"))
 	}
 	args = append(args, operation...)
 	runErr := m.runner.Run(ctx, m.engine, args, m.environment(rec, Request{}), output)
@@ -515,7 +531,14 @@ func ValidateWorkerDataDirectory(root string) error {
 			lockFound = true
 			continue
 		}
-		if entry.Name() == ".restores" || entry.Name() == ".emergency-intents" {
+		if entry.Name() == runtimeDefaultFile {
+			if !entryInfo.Mode().IsRegular() || entryInfo.Mode()&os.ModeSymlink != 0 ||
+				entryInfo.Mode().Perm()&0077 != 0 {
+				return errors.New("default runtime configuration must be a private regular file")
+			}
+			continue
+		}
+		if entry.Name() == ".restores" || entry.Name() == ".emergency-intents" || entry.Name() == ".runtime-releases" {
 			if !entryInfo.IsDir() || entryInfo.Mode()&os.ModeSymlink != 0 || entryInfo.Mode().Perm()&0077 != 0 {
 				return errors.New("worker state directory must be private and real")
 			}

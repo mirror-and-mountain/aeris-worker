@@ -1,7 +1,7 @@
 <?php
 
 $aerisEnvironmentType = getenv('AERIS_ENVIRONMENT_TYPE');
-if (getenv('AERIS_MANAGED') !== 'true' || !in_array($aerisEnvironmentType, ['dev', 'stage', 'production'], true)) {
+if (getenv('AERIS_MANAGED') !== 'true' || !in_array($aerisEnvironmentType, ['dev', 'stage', 'production', 'demo'], true)) {
     throw new RuntimeException('Invalid Aeris managed environment configuration.');
 }
 

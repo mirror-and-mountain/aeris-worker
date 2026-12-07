@@ -4,6 +4,33 @@ A standalone Go worker and `aeris` CLI for WordPress environment operations;
 the portal connects through its authenticated API. The worker does not access
 the portal database or application key.
 
+## Worker usage inspection
+
+`GET /v1/worker` reports `usage_supported`, which is true for Docker workers.
+An authenticated `GET /v1/worker/usage` performs a manual, read-only snapshot:
+
+```json
+{"environments":[{"slug":"example","environment":"development","containers":2,"cpu_percent":122.5,"memory_bytes":3145728,"memory_limit_bytes":2684354560}]}
+```
+
+Only environments with running containers appear; an empty result is
+`{"environments":[]}`. Values are sums across the environment's running owned
+containers. `cpu_percent` is a number expressed as a percentage of one CPU
+core, so 100 means one core and values may exceed 100. `memory_bytes` and
+`memory_limit_bytes` are numbers in bytes. Docker formats its input metrics,
+so both CPU and memory values are approximate and reflect Docker's displayed
+precision, not exact byte or CPU accounting. This snapshot is not a capacity
+reservation and does not include unrelated containers.
+
+The endpoint has a 30-second Docker inspection deadline, does not cache
+responses, and permits one inspection at a time. An authenticated request gets
+JSON `{"error":"usage_unsupported"}` (HTTP 501) for unsupported engines,
+`{"error":"usage_unavailable"}` (503) if inspection fails, or
+`{"error":"usage_busy"}` (429, `Retry-After: 1`) while another inspection is
+running. Unauthenticated requests receive HTTP 401. Errors do not expose
+engine output or credentials. Container changes during a snapshot can cause
+inspection to fail; retry manually.
+
 ## Environment down detection
 
 Monitoring is opt-in per environment. `GET /v1/worker` advertises
@@ -54,125 +81,60 @@ before enabling the portal's monitoring controls.
 
 ## Resource reservations
 
-The worker's `resources` status advertises `hybrid_reservations: true` and
-`full_site_reservations: false`. By default, the three-entry `resource_plan`
-describes desired limits, not capacity reserved for uncreated environments.
-An installed development or staging environment reserves CPU and memory
+The worker's `resources` status advertises `environment_reservations: true`.
+Each environment is admitted independently using its explicit `resources`
+allocation; uncreated environments reserve no capacity. An installed
+development or staging environment reserves CPU and memory
 until all its project containers and sidecars are confirmed stopped; failed
 or uncertain operations retain the reservation. Production retains CPU and
-memory even when stopped. Disk and the logical site slot remain reserved until
+memory even when stopped. Disk remains reserved until
 confirmed purge. Starts, creates and restores acquire capacity under the worker
 lock before work begins.
 
-Site creation and restore `create` accept `reserve_all_environments: true` on
-the root to opt into the complete-site guarantee, including uncreated
-environments. `PUT /v1/sites/{slug}/resource-plan` retains the current policy
-unless its optional `reserve_all_environments` is supplied; clients can also
-send `expected_reserve_all_environments` for optimistic concurrency. Migrators
-must carry the root policy to the destination.
-
-Site GET and site-valued mutation responses expose `reserve_all_environments`,
-the current root `resource_plan` even on members, and `reserved_resources`
+Site GET and site-valued mutation responses expose `reserved_resources`
 (`cpu_millis`, `memory_mb`, `disk_mb`): the authoritative credit for that
-installed environment, not the entire site's reservation. A confirmed stopped
-hybrid development/staging environment has zero CPU/memory credit. Protected
-production and guaranteed environments retain credit. Resize admission compares
+installed environment. A confirmed stopped development/staging environment
+has zero CPU/memory credit; production retains credit. Resize admission compares
 the requested total with worker remaining capacity plus this credit; disk uses
-the retained disk credit. A hybrid resize also updates the desired plan entry.
+the retained disk credit.
 Start or resize rejected solely for capacity before any state change returns
 HTTP 409 JSON `{"error":"insufficient_resources"}`; other errors do not imply
 that an operation was safely rejected.
 
-### Advertised size profiles
+### Worker capacity
 
-Bundles created with host resource estimates can provide initial CPU, RAM and
-logical-site defaults and opt into recommended sizes. The installer checks the
-real container host, prompts for the resource defaults and accepts
-`--cpu-millis`, `--memory-mb`, `--max-sites` and `--size-presets
-recommended|none` overrides. Bundles without resource estimates retain the
-existing installer defaults.
+The installer checks the container host and prompts for a shared site CPU/RAM
+budget. `--cpu-millis` and `--memory-mb`
+override the prompts. Portal host estimates are optional. Environment sizes
+are managed in the portal; the worker reports and enforces its capacity.
+
+Detected capacity is shared with other workloads, including other workers using
+the same Docker Desktop VM. Leave additional headroom; accepting the maximum
+does not reserve resources exclusively for this worker.
+
+To change an installed worker, finish in-flight operations, stop it, configure
+only the settings to change, then start it again:
+
+```sh
+aeris stop
+aeris configure --cpu-millis 3000 --memory-mb 5120
+aeris run
+```
+
+On Linux, `configure` requires root (for example `sudo aeris configure ...`);
+on macOS, run it as the signed-in user without sudo. The command refuses to
+race an active worker or update,
+checks host capacity and existing reservations, and retains unrelated settings.
+If disk quotas are enabled, run configuration with the same `AERIS_XFS_*` and
+`AERIS_HOST_DISK_MB` settings as the service so reservations can be checked.
+Configuration does not restart the worker automatically; a failed change
+leaves it stopped and does not replace the saved configuration.
 
 Worker resource status reports `environments_registered` as the number of
-environment records on that worker, including stopped and failed records. It is
-accompanied by `environment_limit` and `environments_remaining`, both null
-when no ceiling is set. Authenticated operators can set the persistent ceiling
-with `PUT /v1/worker/environment-limit` and `{"limit": 10}` or clear it with
-`{"limit": null}`. New environment and restore admissions enforce this limit
-under the worker lock, alongside CPU, memory and disk capacity checks. Reducing
-the ceiling does not remove existing records.
+environment records on that worker, including stopped and failed records.
 It also reports the runtime hostname when available. Containerized workers may
 report a container hostname; set `AERIS_WORKER_HOSTNAME` to the server hostname
 if the runtime hostname is not representative, and restart the worker.
-
-Set `AERIS_SIZE_PRESETS=recommended` to opt into the portal's recommended sizes,
-or set `AERIS_SIZE_PROFILES_FILE` to an operator-controlled JSON file. The
-worker advertises these choices on authenticated `GET /v1/worker`; without
-either setting it does not offer named sizes. When both are set, the file
-overrides the matching recommended sizes. Profiles are advertisements only:
-normal worker resource and capacity admission checks still apply.
-
-The file must be a nonempty object containing only `lightweight`, `standard`
-and/or `expanded`. Each value is a complete plan with `development`, `staging`
-and `production`. Each allocation must include all seven services with integer
-`cpu_millis` and `memory_mb`, and an explicit `disk_mb: 0`. CPU is 10–1000000
-millicores and memory is 16–1048576 MiB for each used service.
-`dev_tools`, `editor` and `test_db` are used only in development and must
-have both values zero in staging and production. Unknown or duplicate fields,
-missing fields, other disk values and invalid JSON are rejected. Among supplied
-sizes in lightweight → standard → expanded order, each service's CPU and
-memory must be nondecreasing in each environment (including when a size is
-omitted); equal values are permitted.
-
-For example, a single `standard` override:
-
-```json
-{
-  "standard": {
-    "development": {
-      "wordpress": {"cpu_millis": 500, "memory_mb": 512},
-      "database": {"cpu_millis": 500, "memory_mb": 512},
-      "setup": {"cpu_millis": 500, "memory_mb": 512},
-      "ssh": {"cpu_millis": 250, "memory_mb": 256},
-      "dev_tools": {"cpu_millis": 500, "memory_mb": 512},
-      "editor": {"cpu_millis": 500, "memory_mb": 512},
-      "test_db": {"cpu_millis": 250, "memory_mb": 256},
-      "disk_mb": 0
-    },
-    "staging": {
-      "wordpress": {"cpu_millis": 500, "memory_mb": 512},
-      "database": {"cpu_millis": 500, "memory_mb": 512},
-      "setup": {"cpu_millis": 500, "memory_mb": 512},
-      "ssh": {"cpu_millis": 250, "memory_mb": 256},
-      "dev_tools": {"cpu_millis": 0, "memory_mb": 0},
-      "editor": {"cpu_millis": 0, "memory_mb": 0},
-      "test_db": {"cpu_millis": 0, "memory_mb": 0},
-      "disk_mb": 0
-    },
-    "production": {
-      "wordpress": {"cpu_millis": 500, "memory_mb": 512},
-      "database": {"cpu_millis": 500, "memory_mb": 512},
-      "setup": {"cpu_millis": 500, "memory_mb": 512},
-      "ssh": {"cpu_millis": 250, "memory_mb": 256},
-      "dev_tools": {"cpu_millis": 0, "memory_mb": 0},
-      "editor": {"cpu_millis": 0, "memory_mb": 0},
-      "test_db": {"cpu_millis": 0, "memory_mb": 0},
-      "disk_mb": 0
-    }
-  }
-}
-```
-
-For foreground `aeris serve`, export the variable before starting the process.
-For an installed Linux worker, configure it in a systemd drop-in for
-`aeris-worker.service`, for example `[Service]` followed by
-`Environment="AERIS_SIZE_PROFILES_FILE=/etc/aeris/size-profiles.json"`, then
-reload systemd and restart the worker. On macOS, add the variable to the
-installed launch agent's `EnvironmentVariables` and reload the agent; installer
-updates may regenerate that plist, so reapply the setting afterward. Keep the
-file and service configuration operator-controlled. The worker reads and
-validates the file once at startup; editing it requires a worker restart.
-Invalid or unreadable configuration prevents startup; remove the setting to
-disable overrides.
 
 For sequential migrations, charge installed persistent disk, running/uncertain
 and protected production CPU/memory, plus the peak transient stopped
@@ -190,6 +152,26 @@ This explicitly authorizes a backup from outside the destination's local site
 group; its manifest must match both fields and the destination theme. The
 caller must verify that the source belongs to the same logical site. The
 approval is bound to the restore operation and its uploaded archive digest.
+
+Workers advertising `demo_restore_supported` accept an authenticated
+`POST /v1/sites/{slug}/demo-restores` containing `restore`, `options` and
+`administrator` objects. Upload the matching restore bundle first; poll the
+ordinary restore status endpoint after submission instead of retrying the
+password-bearing request. `restore` requires a new standalone development
+destination with managed ingress and an approved external source; `options`
+contains `lifetime_seconds` and exact prefixed `reset_tables`. WordPress users
+and usermeta are always reset. `administrator` contains `username`, `email`
+and `password`. The worker does not return or journal the password.
+Demo records returned by site inspection include `is_demo`, `demo_provision_by`,
+and, once ready, `demo_expires_at`. Ordinary demo mutations are restricted to
+ingress removal and deletion; expiry stops the worker-owned containers.
+Cloudflare route cleanup and final deletion must be coordinated by the portal.
+Interrupted work may require manual inspection before cleanup is permitted.
+Portal demo orchestration is not yet available.
+Demo sources currently cannot use WordPress multisite or the `object-cache.php`
+and `db.php` drop-ins, and the options table cannot be selected for reset.
+These checks do not isolate arbitrary plugin or theme integrations: operators
+must use a dedicated source without production secrets or shared services.
 
 For native selective sync, `GET /v1/worker` advertises
 `retained_sync_cancellation_supported` when cancellation can preserve a
@@ -252,6 +234,23 @@ go vet ./...
 Keep the `deploy/wordpress/` templates available alongside the worker. See
 the [testing guide](https://github.com/mirror-and-mountain/aeris-docs/blob/main/development/worker-testing.md) for optional
 integration tests and their prerequisites.
+
+The runtime release publisher records digest-pinned images and the MariaDB
+release series in each manifest. Authenticated
+`POST /v1/worker/runtime-releases/inspect` accepts `{"version":"v1.2.3",
+"reference":"ghcr.io/mirror-and-mountain/aeris-worker-release@sha256:..."}`:
+the reference must contain the complete release image digest. It pulls but
+does not execute the image, validates and privately retains the manifest and
+templates, and returns the manifest. This is inspection only; it does not
+select or upgrade a site. Alternatively, `POST
+/v1/worker/runtime-releases/resolve` accepts `{"version":"v1.2.3"}` and
+returns the immutable reference and validated manifest resolved from the
+published tag. A version-tag mismatch or ambiguous digest is rejected.
+`PUT /v1/worker/runtime-default` accepts the inspected version and immutable
+reference as an explicit selection for future environments; `GET` reports the
+verified selection. Selecting a default never changes existing environments.
+Per-environment upgrades are not implemented yet. Environments created without
+a selected default still use the shared templates, which worker updates replace.
 
 ## Inspect running environments
 

@@ -16,15 +16,11 @@ import (
 
 type installationResources struct {
 	sites.ServiceLimit
-	MaxSites int64 `json:"max_sites,omitempty"`
 }
 
 func (r installationResources) validate() error {
 	if r.CPUMillis <= 0 || r.MemoryMB <= 0 {
 		return errors.New("CPU and memory budgets must be positive integers")
-	}
-	if r.MaxSites < 0 || r.MaxSites > 100000 {
-		return errors.New("site ceiling must be between 1 and 100000, or 0 to derive it from the budget")
 	}
 	return nil
 }
@@ -49,7 +45,8 @@ func selectInstallationResources(input io.Reader, output io.Writer, host sites.H
 	usable := host.Usable()
 	fmt.Fprintf(output, "Detected container-host capacity: %dm CPU / %d MiB RAM.\nRequired host headroom: %dm CPU / %d MiB RAM.\n",
 		host.Capacity.CPUMillis, host.Capacity.MemoryMB, host.Overhead.CPUMillis, host.Overhead.MemoryMB)
-	fmt.Fprintln(output, "The site budget is shared by all sites and their development, staging and production environments. On a shared host, leave additional capacity for other workers and services.")
+	fmt.Fprintln(output, "The site budget is shared by all sites and their development, staging and production environments.")
+	fmt.Fprintln(output, "Detected capacity is not dedicated to this worker. On Docker Desktop or a shared host, other workers and services compete for it; choose a lower budget to leave them enough capacity.")
 	if !provided["cpu-millis"] {
 		fallback := usable.CPUMillis
 		if requested.CPUMillis > 0 {
@@ -81,26 +78,11 @@ func selectInstallationResources(input io.Reader, output io.Writer, host sites.H
 	if err := host.ValidateBudget(requested.ServiceLimit); err != nil {
 		return nil, err
 	}
-	if !provided["max-sites"] {
-		recommended, err := installationResourceDefault("AERIS_HOST_MAX_SITES", requested.MaxSites)
-		if err != nil {
-			return nil, err
-		}
-		requested.MaxSites, err = promptResourceNumber(input, output, "Maximum logical sites (0 = derive from budget; each site can have three environments)", recommended)
-		if err != nil {
-			return nil, err
-		}
-	}
 	if err := requested.validate(); err != nil {
 		return nil, err
 	}
 	fmt.Fprintf(output, "Selected site budget: %dm CPU / %d MiB RAM.\n", requested.CPUMillis, requested.MemoryMB)
-	if requested.MaxSites == 0 {
-		fmt.Fprintln(output, "Site ceiling: automatically derived from the standard complete-site cost.")
-	} else {
-		fmt.Fprintf(output, "Site ceiling: %d logical sites.\n", requested.MaxSites)
-	}
-	fmt.Fprintln(output, "A site ceiling is not a capacity guarantee. Every complete site plan must still fit CPU, RAM and disk limits. These settings will be saved in the installation config.")
+	fmt.Fprintln(output, "Each environment must fit the remaining CPU, RAM and disk capacity. These settings will be saved in the installation config.")
 	return &requested, nil
 }
 

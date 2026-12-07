@@ -152,7 +152,6 @@ func TestThemeSeedCanJoinExistingWorkerGroupWithoutAnotherSiteSlot(t *testing.T)
 	defer bundle.Close()
 
 	destination := newTestManager(t, &fakeRunner{})
-	destination.siteLimit = 1
 	root := validRequest(t)
 	root.Slug, root.ThemeSlug, root.Environment = "local-root", "sample-theme", "development"
 	allocation := DefaultAllocation(root.Environment)
@@ -192,7 +191,7 @@ func TestThemeSeedCanJoinExistingWorkerGroupWithoutAnotherSiteSlot(t *testing.T)
 		t.Fatalf("grouped seed site: %#v %v", created, err)
 	}
 	status, err := destination.ResourceStatus()
-	if err != nil || status.SitesReserved != 1 || status.EnvironmentsRegistered != 2 {
+	if err != nil || status.EnvironmentsRegistered != 2 {
 		t.Fatalf("group capacity: %#v %v", status, err)
 	}
 	journal, err = destination.readRestore(fence.OperationID)

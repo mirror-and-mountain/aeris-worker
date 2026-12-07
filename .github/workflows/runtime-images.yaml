@@ -1,0 +1,122 @@
+name: Publish runtime images
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [runtime, development-tools, setup, ssh, editor]
+    steps:
+      - name: Require a version tag
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$REF_TYPE" != tag ] || [ "${#REF_NAME}" -gt 128 ] || [[ ! "$REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "Select a semantic version tag, such as v1.0.0-beta.1." >&2
+            exit 1
+          fi
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/metadata-action@v5
+        id: meta
+        with:
+          images: ghcr.io/${{ github.repository }}-${{ matrix.target }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=sha
+      - uses: docker/build-push-action@v6
+        id: build
+        with:
+          context: deploy/wordpress
+          target: ${{ matrix.target }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+      - name: Record published digest
+        env:
+          TARGET: ${{ matrix.target }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+          METADATA: ${{ steps.meta.outputs.json }}
+        run: |
+          image=$(jq -er '.tags[0] | sub(":[^/:]+$"; "")' <<< "$METADATA")
+          jq -n --arg target "$TARGET" --arg image "$image@$DIGEST" \
+            '{target: $target, image: $image}' > "digest-$TARGET.json"
+          printf '%s: %s\n' "$TARGET" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: runtime-digest-${{ matrix.target }}
+          path: digest-${{ matrix.target }}.json
+          if-no-files-found: error
+
+  manifest:
+    needs: image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: runtime-digest-*
+          path: runtime-digests
+          merge-multiple: true
+      - name: Assemble release manifest
+        env:
+          VERSION: ${{ github.ref_name }}
+          SOURCE_COMMIT: ${{ github.sha }}
+          REPOSITORY: ${{ github.repository }}
+          MARIADB_SERIES: "10.11"
+        run: |
+          mariadb=$(docker buildx imagetools inspect "docker.io/library/mariadb:$MARIADB_SERIES" --format '{{json .Manifest}}')
+          jq -e 'all(["amd64", "arm64"][]; . as $arch | any($m.manifests[]; .platform.os == "linux" and .platform.architecture == $arch))' \
+            --argjson m "$mariadb" <<< '{}' > /dev/null
+          export MARIADB_DIGEST
+          MARIADB_DIGEST=$(jq -er '.digest' <<< "$mariadb")
+          mkdir runtime-release
+          sh deploy/wordpress/runtime-release-manifest.sh runtime-digests > runtime-release/runtime-release.json
+          cp -R deploy/wordpress runtime-release/templates
+          printf 'FROM scratch\nCOPY runtime-release.json /runtime-release.json\nCOPY templates /templates\n' > runtime-release/Dockerfile
+      - uses: docker/metadata-action@v5
+        id: meta
+        with:
+          images: ghcr.io/${{ github.repository }}-release
+          tags: |
+            type=semver,pattern={{version}}
+      - uses: docker/build-push-action@v6
+        id: release
+        with:
+          context: runtime-release
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+      - name: Record release manifest digest
+        env:
+          DIGEST: ${{ steps.release.outputs.digest }}
+          METADATA: ${{ steps.meta.outputs.json }}
+        run: |
+          image=$(jq -er '.tags[0] | sub(":[^/:]+$"; "")' <<< "$METADATA")
+          printf 'Runtime release manifest: `%s@%s`\n' "$image" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"

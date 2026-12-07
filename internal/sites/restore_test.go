@@ -42,7 +42,7 @@ func (r *restoreRunner) Run(_ context.Context, _ string, args, _ []string, outpu
 	return nil
 }
 
-func (r *restoreRunner) RunInput(_ context.Context, _ string, args, _ []string, input io.Reader, _ io.Writer) error {
+func (r *restoreRunner) RunInput(_ context.Context, _ string, args, _ []string, input io.Reader, output io.Writer) error {
 	data, err := io.ReadAll(input)
 	if err != nil {
 		return err
@@ -58,10 +58,25 @@ func (r *restoreRunner) RunInput(_ context.Context, _ string, args, _ []string, 
 	if r.fail == "import" && len(r.inputs) == 2 {
 		return errors.New("secret import failure")
 	}
+	if contains(args, "eval") {
+		if r.fail == "demo-reset" {
+			return errors.New("secret demo reset failure")
+		}
+		_, err := io.WriteString(output, `{"status":"created"}`)
+		return err
+	}
 	return nil
 }
 
+func (r *restoreRunner) RunInputSplit(ctx context.Context, engine string, args, env []string, input io.Reader, stdout, _ io.Writer) error {
+	return r.RunInput(ctx, engine, args, env, input, stdout)
+}
+
 func restoreArchive(t *testing.T, slug, theme, env string) []byte {
+	return restoreArchiveWithRuntime(t, slug, theme, env, nil, true)
+}
+
+func restoreArchiveWithRuntime(t *testing.T, slug, theme, env string, runtime *backup.Runtime, recorded bool) []byte {
 	t.Helper()
 	root := t.TempDir()
 	files := filepath.Join(root, "files")
@@ -86,7 +101,8 @@ func restoreArchive(t *testing.T, slug, theme, env string) []byte {
 		t.Fatal(err)
 	}
 	var result bytes.Buffer
-	if err := backup.Write(&result, files, db, backup.Manifest{Version: backup.FormatVersion, SiteSlug: slug, ThemeSlug: theme, Environment: env, URL: "https://source.example", TablePrefix: "custom_", CreatedAt: time.Now().UTC()}); err != nil {
+	manifest := backup.Manifest{Version: backup.FormatVersion, SiteSlug: slug, ThemeSlug: theme, Environment: env, URL: "https://source.example", TablePrefix: "custom_", CreatedAt: time.Now().UTC(), RuntimeRecorded: recorded, Runtime: runtime}
+	if err := backup.Write(&result, files, db, manifest); err != nil {
 		t.Fatal(err)
 	}
 	return result.Bytes()
@@ -302,6 +318,7 @@ echo json_encode([AERIS_MANAGED, AERIS_ENVIRONMENT_TYPE, WP_DEBUG, getenv('AERIS
 		want        string
 	}{
 		{"dev", "true", `["true","dev",true,"true","dev"]`},
+		{"demo", "true", `["true","demo",false,"true","demo"]`},
 		{"stage", "true", `["true","stage",false,"true","stage"]`},
 		{"production", "true", `["true","production",false,"true","production"]`},
 		{"development", "true", ""},
@@ -470,7 +487,6 @@ func TestRestoreCreatesCloneSiblingWithFreshIdentity(t *testing.T) {
 	m, _, req := restoreFixture(t, runner)
 	root, _ := m.readRecord("example")
 	root.Environment = "production"
-	root.ResourcePlan = defaultResourcePlan("production", root.Resources)
 	if err := m.writeRecord(root); err != nil {
 		t.Fatal(err)
 	}
@@ -523,7 +539,6 @@ func TestRestoreStoppedChildUnderStoppedRoot(t *testing.T) {
 	root.Environment = "production"
 	root.Resources = DefaultAllocation("production")
 	root.Status, root.ConfirmedStopped = "stopped", true
-	root.ResourcePlan = defaultResourcePlan(root.Environment, root.Resources)
 	if err := m.writeRecord(root); err != nil {
 		t.Fatal(err)
 	}
@@ -551,7 +566,6 @@ func TestRestorePreservesSeparateManagedIngressHostname(t *testing.T) {
 	m, _, req := restoreFixture(t, &restoreRunner{})
 	root, _ := m.readRecord("example")
 	root.Environment = "production"
-	root.ResourcePlan = defaultResourcePlan("production", root.Resources)
 	if err := m.writeRecord(root); err != nil {
 		t.Fatal(err)
 	}
@@ -581,7 +595,7 @@ func TestRestorePreservesSeparateManagedIngressHostname(t *testing.T) {
 		{ThemeSlug: "theme", Environment: "development", Title: "Test", PublicURL: "https://custom.example.test", ManagedIngress: true, ManagedIngressHostname: "https://vanity.example.test"},
 		{ThemeSlug: "theme", Environment: "development", Title: "Test", PublicURL: "https://custom.example.test", ManagedIngress: true, ManagedIngressHostname: "VANITY.example.test"},
 	} {
-		if _, err := m.reserveRestoreSite("invalid", invalid); !errors.Is(err, ErrInvalid) {
+		if _, err := m.reserveRestoreSite("invalid", invalid, nil); !errors.Is(err, ErrInvalid) {
 			t.Fatalf("invalid managed ingress accepted: %#v %v", invalid, err)
 		}
 	}

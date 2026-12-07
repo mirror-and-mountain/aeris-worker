@@ -506,9 +506,9 @@ func (m *Manager) runSSH(rec record, operation []string, output io.Writer) error
 }
 
 func (m *Manager) runSSHContext(ctx context.Context, rec record, operation []string, output io.Writer) error {
-	args := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.templates, "compose.yaml"), "-f", filepath.Join(m.templates, "compose.ssh.yaml")}
+	args := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.yaml"), "-f", filepath.Join(m.runtimeTemplates(rec), "compose.ssh.yaml")}
 	if rec.SyncNetwork != "" {
-		args = append(args, "-f", filepath.Join(m.templates, "compose.ssh.sync.yaml"))
+		args = append(args, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.ssh.sync.yaml"))
 	}
 	args = append(args, "--profile", "ssh")
 	args = append(args, operation...)

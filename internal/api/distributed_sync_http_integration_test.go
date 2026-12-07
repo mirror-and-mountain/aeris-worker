@@ -34,7 +34,6 @@ esac
 	t.Setenv("AERIS_SITE_HEALTH_MODE", "container")
 	t.Setenv("AERIS_HOST_CPU_MILLIS", "100000")
 	t.Setenv("AERIS_HOST_MEMORY_MB", "100000")
-	t.Setenv("AERIS_HOST_MAX_SITES", "5")
 	templates, err := filepath.Abs("../../deploy/wordpress")
 	if err != nil {
 		t.Fatal(err)

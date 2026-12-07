@@ -2,6 +2,7 @@ package sites
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -75,6 +76,43 @@ func TestInspectUsageGroupsOnlyOwnedRunningProjects(t *testing.T) {
 		rows[0].MemoryBytes != 3*(1<<20) || rows[0].MemoryLimitBytes != 2560*(1<<20) ||
 		rows[1].Slug != "alpha-prod" || rows[1].Containers != 1 || rows[1].MemoryBytes != 1e6 {
 		t.Fatalf("unexpected usage: %+v", rows)
+	}
+}
+
+func TestManagerUsageUsesConfiguredEngine(t *testing.T) {
+	root := t.TempDir()
+	inspectRecord(t, root, "site", "staging", "aeris-site-012345abcdef")
+	if err := os.WriteFile(filepath.Join(root, "site", "site.json"), []byte(`{"slug":"site","environment":"staging","project":"aeris-site-012345abcdef","admin_password":"private-secret"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	id := strings.Repeat("a", 64)
+	runner := inspectRunner{func(args []string) (string, error) {
+		switch args[0] {
+		case "info":
+			return "daemon", nil
+		case "ps":
+			return id, nil
+		case "stats":
+			return fmt.Sprintf(`{"ID":%q,"CPUPerc":"12.50%%","MemUsage":"1 MiB / 2 GiB"}`, id), nil
+		}
+		t.Fatalf("unexpected command: %v", args)
+		return "", nil
+	}}
+	m := &Manager{root: root, engine: "docker", runner: runner}
+	rows, err := m.InspectUsage(context.Background())
+	if !m.UsageSupported() || err != nil || len(rows) != 1 || rows[0].Slug != "site" || rows[0].CPUPercent != 12.5 || rows[0].MemoryBytes != 1<<20 {
+		t.Fatalf("unexpected Docker usage: %#v %v", rows, err)
+	}
+	data, err := json.Marshal(rows)
+	if err != nil || strings.Contains(string(data), "private-secret") {
+		t.Fatalf("usage exposed credentials: %s %v", data, err)
+	}
+	m.engine = "podman"
+	if m.UsageSupported() {
+		t.Fatal("Podman usage advertised as supported")
+	}
+	if _, err := m.InspectUsage(context.Background()); err == nil {
+		t.Fatal("Podman usage did not fail")
 	}
 }
 

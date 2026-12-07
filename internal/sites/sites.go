@@ -22,6 +22,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/mirror-and-mountain/aeris-worker/internal/runtimerelease"
 )
 
 var (
@@ -37,61 +39,65 @@ var (
 )
 
 type Request struct {
-	Slug                   string              `json:"slug"`
-	ThemeSlug              string              `json:"theme_slug,omitempty"`
-	Environment            string              `json:"environment,omitempty"`
-	SourceSiteSlug         string              `json:"source_site_slug,omitempty"`
-	ManagedIngress         bool                `json:"managed_ingress,omitempty"`
-	Title                  string              `json:"title"`
-	Port                   int                 `json:"port"`
-	AutoPort               bool                `json:"auto_port,omitempty"`
-	PublicURL              string              `json:"public_url,omitempty"`
-	AdminUser              string              `json:"admin_user"`
-	AdminEmail             string              `json:"admin_email"`
-	AdminPassword          string              `json:"admin_password"`
-	ThemeSource            string              `json:"theme_source,omitempty"`
-	ThemeSeed              *ThemeSeedRequest   `json:"theme_seed,omitempty"`
-	ThemeRepository        string              `json:"theme_repository,omitempty"`
-	ThemeRef               string              `json:"theme_ref,omitempty"`
-	Resources              *ResourceAllocation `json:"resources,omitempty"`
-	ResourcePlan           ResourcePlan        `json:"resource_plan,omitempty"`
-	ReserveAllEnvironments bool                `json:"reserve_all_environments,omitempty"`
+	Slug            string              `json:"slug"`
+	ThemeSlug       string              `json:"theme_slug,omitempty"`
+	Environment     string              `json:"environment,omitempty"`
+	SourceSiteSlug  string              `json:"source_site_slug,omitempty"`
+	ManagedIngress  bool                `json:"managed_ingress,omitempty"`
+	Title           string              `json:"title"`
+	Port            int                 `json:"port"`
+	AutoPort        bool                `json:"auto_port,omitempty"`
+	PublicURL       string              `json:"public_url,omitempty"`
+	AdminUser       string              `json:"admin_user"`
+	AdminEmail      string              `json:"admin_email"`
+	AdminPassword   string              `json:"admin_password"`
+	ThemeSource     string              `json:"theme_source,omitempty"`
+	ThemeSeed       *ThemeSeedRequest   `json:"theme_seed,omitempty"`
+	ThemeRepository string              `json:"theme_repository,omitempty"`
+	ThemeRef        string              `json:"theme_ref,omitempty"`
+	Resources       *ResourceAllocation `json:"resources,omitempty"`
 }
 
 type Site struct {
-	Slug                   string             `json:"slug"`
-	ThemeSlug              string             `json:"theme_slug,omitempty"`
-	Environment            string             `json:"environment,omitempty"`
-	SourceSiteSlug         string             `json:"source_site_slug,omitempty"`
-	Title                  string             `json:"title"`
-	Port                   int                `json:"port"`
-	URL                    string             `json:"url"`
-	Status                 string             `json:"status"`
-	Error                  string             `json:"error,omitempty"`
-	Resources              ResourceAllocation `json:"resources"`
-	ResourcePlan           ResourcePlan       `json:"resource_plan,omitempty"`
-	ReserveAllEnvironments bool               `json:"reserve_all_environments"`
-	ReservedResources      *ReservationCredit `json:"reserved_resources,omitempty"`
-	Uptime                 *UptimeStatus      `json:"uptime,omitempty"`
+	Slug              string             `json:"slug"`
+	ThemeSlug         string             `json:"theme_slug,omitempty"`
+	Environment       string             `json:"environment,omitempty"`
+	SourceSiteSlug    string             `json:"source_site_slug,omitempty"`
+	Title             string             `json:"title"`
+	Port              int                `json:"port"`
+	URL               string             `json:"url"`
+	Status            string             `json:"status"`
+	Error             string             `json:"error,omitempty"`
+	Resources         ResourceAllocation `json:"resources"`
+	ReservedResources *ReservationCredit `json:"reserved_resources,omitempty"`
+	Uptime            *UptimeStatus      `json:"uptime,omitempty"`
+	IsDemo            bool               `json:"is_demo,omitempty"`
+	DemoExpiresAt     *time.Time         `json:"demo_expires_at,omitempty"`
+	DemoProvisionBy   *time.Time         `json:"demo_provision_by,omitempty"`
+	RuntimeVersion    string             `json:"runtime_version,omitempty"`
+	RuntimeReference  string             `json:"runtime_reference,omitempty"`
+	MariaDBSeries     string             `json:"mariadb_series,omitempty"`
 }
 
 type record struct {
 	Site
-	Project                string       `json:"project"`
-	DBPassword             string       `json:"db_password"`
-	RootPassword           string       `json:"root_password"`
-	SSH                    sshRecord    `json:"ssh,omitempty"`
-	Editor                 editorRecord `json:"theme_editor,omitempty"`
-	ManagedIngress         bool         `json:"managed_ingress,omitempty"`
-	ManagedIngressHostname string       `json:"managed_ingress_hostname,omitempty"`
-	SyncNetwork            string       `json:"sync_network,omitempty"`
-	SyncAlias              string       `json:"sync_alias,omitempty"`
-	SyncConfigured         bool         `json:"sync_configured,omitempty"`
-	PreviousURL            string       `json:"previous_url,omitempty"`
-	Operation              string       `json:"operation,omitempty"`
-	QuotaProjectID         uint32       `json:"quota_project_id,omitempty"`
-	QuotaState             string       `json:"quota_state,omitempty"`
-	ConfirmedStopped       bool         `json:"confirmed_stopped,omitempty"`
+	Project                string          `json:"project"`
+	DBPassword             string          `json:"db_password"`
+	RootPassword           string          `json:"root_password"`
+	SSH                    sshRecord       `json:"ssh,omitempty"`
+	Editor                 editorRecord    `json:"theme_editor,omitempty"`
+	ManagedIngress         bool            `json:"managed_ingress,omitempty"`
+	ManagedIngressHostname string          `json:"managed_ingress_hostname,omitempty"`
+	SyncNetwork            string          `json:"sync_network,omitempty"`
+	SyncAlias              string          `json:"sync_alias,omitempty"`
+	SyncConfigured         bool            `json:"sync_configured,omitempty"`
+	PreviousURL            string          `json:"previous_url,omitempty"`
+	Operation              string          `json:"operation,omitempty"`
+	QuotaProjectID         uint32          `json:"quota_project_id,omitempty"`
+	QuotaState             string          `json:"quota_state,omitempty"`
+	ConfirmedStopped       bool            `json:"confirmed_stopped,omitempty"`
+	Demo                   *demoRecord     `json:"demo,omitempty"`
+	Runtime                *runtimeBinding `json:"runtime_release,omitempty"`
 }
 
 type Runner interface {
@@ -131,6 +137,15 @@ func (commandRunner) RunInput(ctx context.Context, engine string, args, env []st
 	return cmd.Run()
 }
 
+func (commandRunner) RunInputSplit(ctx context.Context, engine string, args, env []string, input io.Reader, stdout, stderr io.Writer) error {
+	cmd := operationCommand(ctx, engine, args)
+	cmd.Env = env
+	cmd.Stdin = input
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	return cmd.Run()
+}
+
 func (commandRunner) RunSplit(ctx context.Context, engine string, args, env []string, stdout, stderr io.Writer) error {
 	cmd := operationCommand(ctx, engine, args)
 	cmd.Env = env
@@ -155,6 +170,8 @@ type Manager struct {
 	probeUptime        func(context.Context, record) error
 	uptimeCancel       context.CancelFunc
 	uptimeDone         chan struct{}
+	demoCancel         context.CancelFunc
+	demoDone           chan struct{}
 	gitHosts           map[string]bool
 	publicURLs         bool
 	sshBind            string
@@ -170,15 +187,13 @@ type Manager struct {
 	checkEditorSSH     func(context.Context, record) error
 	hostID             string
 	hostname           string
-	environmentLimit   *int64
 	hostBudget         ServiceLimit
 	hostCapacity       ServiceLimit
 	hostOverhead       ServiceLimit
-	siteLimit          int64
 	quota              quotaBackend
 	diskBudgetMB       int64
-	sizeProfiles       SizeProfiles
-	sizePresets        string
+	runtimeDefault     *runtimerelease.Snapshot
+	runtimeDefaultErr  error
 }
 
 func NewManager(ctx context.Context, root, templates, engine string) (*Manager, error) {
@@ -215,14 +230,6 @@ func NewManagerWithWorkerDataLock(ctx context.Context, root, templates, engine s
 func newManagerWithWorkerLock(ctx context.Context, root, templates, engine string, runner Runner, heldLock *os.File) (*Manager, error) {
 	if root == "" || templates == "" || (engine != "podman" && engine != "docker") {
 		return nil, errors.New("set AERIS_DATA_DIR, AERIS_COMPOSE_DIR and a supported AERIS_CONTAINER_ENGINE (podman or docker)")
-	}
-	sizeProfiles, err := loadSizeProfiles(os.Getenv("AERIS_SIZE_PROFILES_FILE"))
-	if err != nil {
-		return nil, err
-	}
-	sizePresets := os.Getenv("AERIS_SIZE_PRESETS")
-	if sizePresets != "" && sizePresets != "recommended" {
-		return nil, errors.New("AERIS_SIZE_PRESETS must be empty or recommended")
 	}
 	hostname, err := reportedHostname()
 	if err != nil {
@@ -293,16 +300,13 @@ func newManagerWithWorkerLock(ctx context.Context, root, templates, engine strin
 		lock.Close()
 		return nil, errors.New("AERIS_SSH_BIND_ADDRESS must be a literal IP address")
 	}
-	m := &Manager{root: root, templates: templates, engine: engine, siteUID: uid, siteGID: gid, ctx: ctx, runner: runner, lock: lock, gitHosts: gitHosts, publicURLs: publicURLs, sshBind: bind, hostname: hostname, sizeProfiles: sizeProfiles, sizePresets: sizePresets, syncRuns: make(map[string]*portalSyncRun)}
+	m := &Manager{root: root, templates: templates, engine: engine, siteUID: uid, siteGID: gid, ctx: ctx, runner: runner, lock: lock, gitHosts: gitHosts, publicURLs: publicURLs, sshBind: bind, hostname: hostname, syncRuns: make(map[string]*portalSyncRun)}
 	m.emergency, err = newEmergencyRegistry(root)
 	if err != nil {
 		_ = lock.Close()
 		return nil, err
 	}
 	m.hostID, err = hostIdentity(root)
-	if err == nil {
-		m.environmentLimit, err = readEnvironmentLimit(root)
-	}
 	if err == nil {
 		err = m.configureHostBudget()
 	}
@@ -335,6 +339,10 @@ func newManagerWithWorkerLock(ctx context.Context, root, templates, engine strin
 		return nil, errors.New("AERIS_SITE_HEALTH_MODE must be local or container")
 	}
 	m.probeUptime = m.checkReady
+	if err := m.loadRuntimeDefault(); err != nil {
+		m.runtimeDefaultErr = err
+		slog.Error("Default runtime configuration is unavailable; new environments are disabled", "error", err)
+	}
 	if err := m.interruptPending(); err != nil {
 		m.Close()
 		return nil, err
@@ -357,6 +365,7 @@ func newManagerWithWorkerLock(ctx context.Context, root, templates, engine strin
 	}
 	m.startEditorIdleMonitor()
 	m.startUptimeMonitor()
+	m.startDemoExpiryMonitor()
 	return m, nil
 }
 
@@ -373,6 +382,10 @@ func siteID(name string) (string, error) {
 }
 
 func (m *Manager) Close() error {
+	if m.demoCancel != nil {
+		m.demoCancel()
+		<-m.demoDone
+	}
 	if m.uptimeCancel != nil {
 		m.uptimeCancel()
 		<-m.uptimeDone
@@ -479,7 +492,7 @@ func validate(req Request, gitHosts map[string]bool) error {
 			!slugPattern.MatchString(req.ThemeSeed.Source.SiteSlug) || !validEnvironment(req.ThemeSeed.Source.Environment) ||
 			!validEnvironment(req.Environment) || req.Environment == req.ThemeSeed.Source.Environment ||
 			!slugPattern.MatchString(req.ThemeSlug) || (req.SourceSiteSlug != "" && (!slugPattern.MatchString(req.SourceSiteSlug) || req.SourceSiteSlug == req.Slug)) ||
-			req.ThemeRepository != "" || req.ThemeRef != "" || req.ReserveAllEnvironments {
+			req.ThemeRepository != "" || req.ThemeRef != "" {
 			return fmt.Errorf("%w: invalid external theme seed", ErrInvalid)
 		}
 	default:
@@ -536,11 +549,9 @@ func (m *Manager) Create(req Request) (Site, error) {
 	if err := operation.ctx.Err(); err != nil {
 		return Site{}, err
 	}
-	plan, err := m.admitSiteResourcesWithPolicy(req.Environment, *req.Resources, req.SourceSiteSlug, req.ResourcePlan, req.ReserveAllEnvironments)
-	if err != nil {
+	if err := m.admitEnvironmentResources(req.Environment, *req.Resources); err != nil {
 		return Site{}, err
 	}
-	req.ResourcePlan = plan
 	quotaProjectID, err := m.reserveQuotaProject(*req.Resources)
 	if err != nil {
 		return Site{}, err
@@ -557,7 +568,7 @@ func (m *Manager) Create(req Request) (Site, error) {
 		if sourceEnvironment == "" {
 			sourceEnvironment = "development"
 		}
-		if source.Status != "ready" || source.SourceSiteSlug != "" || !validEnvironment(sourceEnvironment) || req.Environment == sourceEnvironment {
+		if source.Status != "ready" || source.Demo != nil || source.SourceSiteSlug != "" || !validEnvironment(sourceEnvironment) || req.Environment == sourceEnvironment {
 			return Site{}, fmt.Errorf("%w: source must be a ready root and destination must use a different environment", ErrConflict)
 		}
 		theme := source.ThemeSlug
@@ -641,6 +652,17 @@ func (m *Manager) Create(req Request) (Site, error) {
 	if err != nil {
 		return Site{}, fmt.Errorf("generate database root password: %w", err)
 	}
+	siteURL := fmt.Sprintf("http://localhost:%d", req.Port)
+	if req.PublicURL != "" {
+		siteURL = req.PublicURL
+	}
+	rec := record{
+		Site:    Site{Slug: req.Slug, ThemeSlug: req.ThemeSlug, Environment: req.Environment, SourceSiteSlug: req.SourceSiteSlug, Title: req.Title, Port: req.Port, URL: siteURL, Status: "provisioning", Resources: *req.Resources},
+		Project: "aeris-" + req.Slug + "-" + suffix, DBPassword: dbPassword, RootPassword: rootPassword, ManagedIngress: req.ManagedIngress, QuotaProjectID: quotaProjectID,
+	}
+	if err := m.applyRuntimeDefault(&rec); err != nil {
+		return Site{}, err
+	}
 	dir := filepath.Join(m.root, req.Slug)
 	if err := os.Mkdir(dir, 0700); err != nil {
 		if errors.Is(err, os.ErrExist) {
@@ -651,14 +673,6 @@ func (m *Manager) Create(req Request) (Site, error) {
 	if err := os.Mkdir(filepath.Join(dir, "files"), 0700); err != nil {
 		return Site{}, fmt.Errorf("create site files directory: %w", err)
 	}
-	siteURL := fmt.Sprintf("http://localhost:%d", req.Port)
-	if req.PublicURL != "" {
-		siteURL = req.PublicURL
-	}
-	rec := record{
-		Site:    Site{Slug: req.Slug, ThemeSlug: req.ThemeSlug, Environment: req.Environment, SourceSiteSlug: req.SourceSiteSlug, Title: req.Title, Port: req.Port, URL: siteURL, Status: "provisioning", Resources: *req.Resources, ResourcePlan: req.ResourcePlan, ReserveAllEnvironments: req.SourceSiteSlug == "" && req.ReserveAllEnvironments},
-		Project: "aeris-" + req.Slug + "-" + suffix, DBPassword: dbPassword, RootPassword: rootPassword, ManagedIngress: req.ManagedIngress, QuotaProjectID: quotaProjectID,
-	}
 	if quotaProjectID != 0 {
 		rec.QuotaState = "applying"
 	}
@@ -667,10 +681,6 @@ func (m *Manager) Create(req Request) (Site, error) {
 	}
 	if err := m.writeRecord(rec); err != nil {
 		return Site{}, err
-	}
-	if err := m.recordInstalledPlanLocked(rec); err != nil {
-		rec.Status, rec.Error = "failed", "Resource plan update failed; inspect the site before recovery."
-		return Site{}, errors.Join(err, m.writeRecord(rec))
 	}
 	if err := m.applyQuotaReservation(&rec); err != nil {
 		rec.Status, rec.Error = "failed", "Disk quota setup is uncertain; inspect the project quota before recovery."
@@ -827,7 +837,7 @@ func (m *Manager) listLocked() ([]Site, error) {
 	}
 	sites := make([]Site, 0)
 	for _, entry := range entries {
-		if !entry.IsDir() || entry.Name() == ".environment-sync" || entry.Name() == ".restores" || entry.Name() == ".emergency-intents" {
+		if !entry.IsDir() || entry.Name() == ".environment-sync" || entry.Name() == ".restores" || entry.Name() == ".emergency-intents" || entry.Name() == ".runtime-releases" {
 			continue
 		}
 		rec, err := m.readRecord(entry.Name())
@@ -840,6 +850,27 @@ func (m *Manager) listLocked() ([]Site, error) {
 }
 
 func (m *Manager) readRecord(slug string) (record, error) {
+	rec, err := m.readRecordUnchecked(slug)
+	if err != nil {
+		return record{}, err
+	}
+	if rec.Runtime != nil {
+		if !validRuntimeID(rec.Runtime.SiteUID) || !validRuntimeID(rec.Runtime.SiteGID) {
+			return record{}, errors.New("invalid site runtime ownership")
+		}
+		if _, err := runtimerelease.Verify(m.root, rec.Runtime.Release); err != nil {
+			return record{}, fmt.Errorf("verify site runtime release: %w", err)
+		}
+		rec.RuntimeVersion = rec.Runtime.Release.Manifest.Version
+		rec.RuntimeReference = rec.Runtime.Release.Reference
+		rec.MariaDBSeries = rec.Runtime.Release.Manifest.MariaDBSeries
+	} else {
+		rec.RuntimeVersion, rec.RuntimeReference, rec.MariaDBSeries = "", "", ""
+	}
+	return rec, nil
+}
+
+func (m *Manager) readRecordUnchecked(slug string) (record, error) {
 	var rec record
 	data, err := os.ReadFile(filepath.Join(m.root, slug, "site.json"))
 	if errors.Is(err, os.ErrNotExist) {
@@ -949,15 +980,15 @@ func (m *Manager) provision(ctx context.Context, rec record, req Request) {
 	output, err := os.OpenFile(logPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err == nil {
 		env := m.environment(rec, req)
-		base := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.templates, "compose.yaml")}
-		setup := append(append([]string{}, base...), "-f", filepath.Join(m.templates, "compose.setup.yaml"))
+		base := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.yaml")}
+		setup := append(append([]string{}, base...), "-f", filepath.Join(m.runtimeTemplates(rec), "compose.setup.yaml"))
 		if req.ThemeSource == "site" || req.ThemeSource == "seed" {
-			setup = append(setup, "-f", filepath.Join(m.templates, "compose.seed.yaml"))
+			setup = append(setup, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.seed.yaml"))
 		}
 		setup = append(setup, "--profile", "setup", "run", "--rm", "--build", "setup")
 		err = ctx.Err()
 		if err == nil {
-			ownership := append(append([]string{}, base...), m.siteFilesOwnershipArgs()...)
+			ownership := append(append([]string{}, base...), m.siteFilesOwnershipArgs(rec)...)
 			err = m.runner.Run(ctx, m.engine, ownership, m.environment(rec, Request{}), output)
 			if err != nil {
 				fmt.Fprintf(output, "Failed to prepare site file ownership: %v\n", err)
@@ -973,7 +1004,7 @@ func (m *Manager) provision(ctx context.Context, rec record, req Request) {
 			err = ctx.Err()
 		}
 		if err == nil {
-			up := append(append([]string{}, base...), "-f", filepath.Join(m.templates, "compose.dev.yaml"), "up", "-d", "--build")
+			up := append(append([]string{}, base...), "-f", filepath.Join(m.runtimeTemplates(rec), "compose.dev.yaml"), "up", "-d", "--build")
 			err = m.runner.Run(ctx, m.engine, up, m.environment(rec, Request{}), output)
 		}
 		if err == nil {
@@ -1007,8 +1038,9 @@ func (m *Manager) provision(ctx context.Context, rec record, req Request) {
 }
 
 // siteFilesOwnershipArgs prepares bind-mount ownership through the container engine.
-func (m *Manager) siteFilesOwnershipArgs() []string {
-	return []string{"run", "--build", "--rm", "--no-deps", "--user", "0", "--entrypoint", "chown", "wordpress", "-R", m.siteUID + ":" + m.siteGID, "/var/www/html"}
+func (m *Manager) siteFilesOwnershipArgs(rec record) []string {
+	uid, gid := m.runtimeIDs(rec)
+	return []string{"run", "--build", "--rm", "--no-deps", "--user", "0", "--entrypoint", "chown", "wordpress", "-R", uid + ":" + gid, "/var/www/html"}
 }
 
 func waitForSite(ctx context.Context, port int) error {
@@ -1045,7 +1077,7 @@ func (m *Manager) waitForContainerSite(ctx context.Context, rec record) error {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	code := `$s=@fsockopen("127.0.0.1",8080,$n,$e,2); if (!$s) exit(1); stream_set_timeout($s,2); fwrite($s,"GET / HTTP/1.0\r\nHost: localhost:` + strconv.Itoa(rec.Port) + `\r\n\r\n"); $status=fgets($s); fclose($s); exit(is_string($status) && preg_match("/^HTTP\/\S+ [23][0-9]{2}/",$status) ? 0 : 1);`
-	args := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.templates, "compose.yaml"), "exec", "-T", "wordpress", "php", "-r", code}
+	args := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.yaml"), "exec", "-T", "wordpress", "php", "-r", code}
 	for {
 		if err := m.runner.Run(ctx, m.engine, args, m.environment(rec, Request{}), io.Discard); err == nil {
 			return nil
@@ -1081,6 +1113,10 @@ func (m *Manager) environment(rec record, req Request) []string {
 	case "staging":
 		aerisEnvironment = "stage"
 	}
+	if rec.Demo != nil {
+		aerisEnvironment = "demo"
+	}
+	uid, gid := m.runtimeIDs(rec)
 	values := map[string]string{
 		"COMPOSE_DISABLE_ENV_FILE": "1",
 		"COMPOSE_PROFILES":         "",
@@ -1090,7 +1126,7 @@ func (m *Manager) environment(rec record, req Request) []string {
 		"SITE_DB_STORAGE":          "mariadb_data",
 		"SITE_EDITOR_HOME_STORAGE": "editor_home",
 		"SITE_SSH_HOME_STORAGE":    "editor_ssh_home",
-		"HTTP_PORT":                strconv.Itoa(rec.Port), "SITE_UID": m.siteUID, "SITE_GID": m.siteGID,
+		"HTTP_PORT":                strconv.Itoa(rec.Port), "SITE_UID": uid, "SITE_GID": gid,
 		"MARIADB_DATABASE": "wordpress", "MARIADB_USER": "wordpress",
 		"MARIADB_PASSWORD": rec.DBPassword, "MARIADB_ROOT_PASSWORD": rec.RootPassword,
 		"SITE_URL": rec.URL, "SITE_TITLE": rec.Title, "SITE_THEME_SLUG": themeSlug, "SITE_ENVIRONMENT": environment,
@@ -1098,6 +1134,23 @@ func (m *Manager) environment(rec record, req Request) []string {
 		"SITE_THEME_SEED_PATH": filepath.Join(m.root, rec.Slug, "seed-theme"),
 		"SYNC_NETWORK_NAME":    rec.SyncNetwork, "SYNC_ALIAS": rec.SyncAlias,
 		"SITE_ADMIN_USER": req.AdminUser, "SITE_ADMIN_EMAIL": req.AdminEmail, "SITE_ADMIN_PASSWORD": req.AdminPassword,
+		"AERIS_RUNTIME_DOCKERFILE": "Dockerfile",
+		"AERIS_WORDPRESS_IMAGE":    "aeris-site-runtime:" + uid + "-" + gid,
+		"AERIS_DEV_TOOLS_IMAGE":    "aeris-site-dev-tools:" + uid + "-" + gid,
+		"AERIS_SETUP_IMAGE":        "aeris-site-setup:" + uid + "-" + gid,
+		"AERIS_SSH_IMAGE":          "aeris-site-ssh:" + uid + "-" + gid,
+		"AERIS_EDITOR_IMAGE":       "aeris-site-editor:4.146.0-" + uid + "-" + gid,
+		"AERIS_MARIADB_IMAGE":      "mariadb:10.11",
+	}
+	if rec.Runtime != nil {
+		suffix := runtimeImageSuffix(rec, uid, gid)
+		values["AERIS_RUNTIME_DOCKERFILE"] = "Dockerfile.aeris-runtime"
+		values["AERIS_WORDPRESS_IMAGE"] = "aeris-site-runtime" + suffix
+		values["AERIS_DEV_TOOLS_IMAGE"] = "aeris-site-dev-tools" + suffix
+		values["AERIS_SETUP_IMAGE"] = "aeris-site-setup" + suffix
+		values["AERIS_SSH_IMAGE"] = "aeris-site-ssh" + suffix
+		values["AERIS_EDITOR_IMAGE"] = "aeris-site-editor" + suffix
+		values["AERIS_MARIADB_IMAGE"] = rec.Runtime.Release.Manifest.Images["mariadb"]
 	}
 	if rec.Resources.DiskMB > 0 {
 		values["SITE_DB_STORAGE"] = filepath.Join(m.root, rec.Slug, "database")

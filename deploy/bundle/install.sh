@@ -12,5 +12,4 @@ fi
 exec sudo env "AERIS_INSTALL_PATH=$PATH" \
   "AERIS_HOST_CPU_MILLIS=${AERIS_HOST_CPU_MILLIS:-}" \
   "AERIS_HOST_MEMORY_MB=${AERIS_HOST_MEMORY_MB:-}" \
-  "AERIS_HOST_MAX_SITES=${AERIS_HOST_MAX_SITES:-}" \
   ./aeris install --bundle . "$@"

@@ -176,6 +176,15 @@ func backupFixture(t *testing.T, runner *backupRunner) *Manager {
 func TestBackupPausesWritersExportsAndResumes(t *testing.T) {
 	runner := &backupRunner{}
 	m := backupFixture(t, runner)
+	snapshot := demoTestRuntime(t, m, "a")
+	rec, err := m.readRecord("example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Runtime = &runtimeBinding{Release: snapshot, SiteUID: "1234", SiteGID: "1235"}
+	if err := m.writeRecord(rec); err != nil {
+		t.Fatal(err)
+	}
 	id := "11111111-2222-4333-8444-555555555555"
 	status, err := m.StartBackup("example", id)
 	if err != nil || status.State != "queued" {
@@ -197,6 +206,10 @@ func TestBackupPausesWritersExportsAndResumes(t *testing.T) {
 	}
 	if manifest.TablePrefix != "custom_" || manifest.Environment != "production" {
 		t.Fatalf("manifest lost portable metadata: %#v", manifest)
+	}
+	if !manifest.RuntimeRecorded || manifest.Runtime == nil || manifest.Runtime.Release.Reference != snapshot.Reference ||
+		manifest.Runtime.SiteUID != "1234" || manifest.Runtime.SiteGID != "1235" {
+		t.Fatalf("manifest lost the source runtime: %#v", manifest.Runtime)
 	}
 	dump, err := os.ReadFile(filepath.Join(stage, "database.sql"))
 	if err != nil || !strings.Contains(string(dump), "custom_posts") {

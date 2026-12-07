@@ -2,9 +2,10 @@ services:
   ssh:
     cpus: ${AERIS_SSH_CPUS:?Set AERIS_SSH_CPUS}
     mem_limit: ${AERIS_SSH_MEMORY:?Set AERIS_SSH_MEMORY}
-    image: aeris-site-ssh:${SITE_UID:-33}-${SITE_GID:-33}
+    image: ${AERIS_SSH_IMAGE:-aeris-site-ssh:${SITE_UID:-33}-${SITE_GID:-33}}
     build:
       context: .
+      dockerfile: ${AERIS_RUNTIME_DOCKERFILE:-Dockerfile}
       target: ssh
       args:
         WWW_UID: ${SITE_UID:-33}
