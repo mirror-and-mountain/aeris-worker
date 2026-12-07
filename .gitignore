@@ -1,0 +1,13 @@
+/bin/
+/data/
+.env
+.env.*
+!.env.example
+.DS_Store
+/.work/
+/runtime/
+/credentials/
+*.key
+*.pem
+*.crt
+*.log

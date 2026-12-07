@@ -1,0 +1,11 @@
+services:
+  ssh:
+    networks:
+      default: {}
+      aeris-sync:
+        aliases:
+          - ${SYNC_ALIAS:?Set SYNC_ALIAS}
+networks:
+  aeris-sync:
+    external: true
+    name: ${SYNC_NETWORK_NAME:?Set SYNC_NETWORK_NAME}

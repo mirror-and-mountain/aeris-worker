@@ -1,0 +1,23 @@
+Port 22
+Port 2222
+ListenAddress 0.0.0.0
+HostKey /etc/ssh/aeris_host_key
+PidFile /run/sshd.pid
+AuthorizedKeysFile none
+AuthorizedKeysCommand /usr/local/bin/aeris-authorized-keys %u
+AuthorizedKeysCommandUser root
+AllowUsers www-data
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+PermitEmptyPasswords no
+UsePAM no
+AllowAgentForwarding no
+AllowTcpForwarding no
+AllowStreamLocalForwarding no
+GatewayPorts no
+X11Forwarding no
+PermitTunnel no
+PermitUserEnvironment no
+Subsystem sftp internal-sftp

@@ -1,0 +1,5 @@
+{
+  "chat.disableAIFeatures": true,
+  "telemetry.telemetryLevel": "off",
+  "workbench.startupEditor": "none"
+}

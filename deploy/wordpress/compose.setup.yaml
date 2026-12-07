@@ -1,0 +1,39 @@
+services:
+  setup:
+    cpus: ${AERIS_SETUP_CPUS:?Set AERIS_SETUP_CPUS}
+    mem_limit: ${AERIS_SETUP_MEMORY:?Set AERIS_SETUP_MEMORY}
+    image: aeris-site-setup:${SITE_UID:-33}-${SITE_GID:-33}
+    profiles: ["setup"]
+    build:
+      context: .
+      target: setup
+      args:
+        WWW_UID: ${SITE_UID:-33}
+        WWW_GID: ${SITE_GID:-33}
+    depends_on:
+      mariadb:
+        condition: service_healthy
+    environment:
+      AERIS_MANAGED: "true"
+      AERIS_ENVIRONMENT_TYPE: ${AERIS_ENVIRONMENT_TYPE:-dev}
+      GIT_TERMINAL_PROMPT: "0"
+      GIT_CONFIG_NOSYSTEM: "1"
+      GIT_CONFIG_GLOBAL: /dev/null
+      MARIADB_HOST: mariadb
+      MARIADB_DATABASE: ${MARIADB_DATABASE:-wordpress}
+      MARIADB_USER: ${MARIADB_USER:-wordpress}
+      MARIADB_PASSWORD: ${MARIADB_PASSWORD:?Set MARIADB_PASSWORD}
+      SITE_URL: ${SITE_URL:?Set SITE_URL}
+      SITE_TITLE: ${SITE_TITLE:?Set SITE_TITLE}
+      SITE_ADMIN_USER: ${SITE_ADMIN_USER:?Set SITE_ADMIN_USER}
+      SITE_ADMIN_PASSWORD: ${SITE_ADMIN_PASSWORD:?Set SITE_ADMIN_PASSWORD}
+      SITE_ADMIN_EMAIL: ${SITE_ADMIN_EMAIL:?Set SITE_ADMIN_EMAIL}
+      SITE_THEME_SLUG: ${SITE_THEME_SLUG:?Set SITE_THEME_SLUG}
+      SITE_ENVIRONMENT: ${SITE_ENVIRONMENT:-development}
+      SITE_THEME_SOURCE: ${SITE_THEME_SOURCE:-composer}
+      SITE_THEME_REPOSITORY: ${SITE_THEME_REPOSITORY:-}
+      SITE_THEME_REF: ${SITE_THEME_REF:-}
+    volumes:
+      - type: bind
+        source: ${SITE_FILES_PATH:?Set SITE_FILES_PATH to the WordPress site-files directory}
+        target: /var/www/html

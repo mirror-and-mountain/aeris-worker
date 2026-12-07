@@ -1,0 +1,38 @@
+services:
+  editor:
+    cpus: ${AERIS_EDITOR_CPUS:?Set AERIS_EDITOR_CPUS}
+    mem_limit: ${AERIS_EDITOR_MEMORY:?Set AERIS_EDITOR_MEMORY}
+    image: aeris-site-editor:4.146.0-${SITE_UID:-33}-${SITE_GID:-33}
+    build:
+      context: .
+      target: editor
+      args:
+        WWW_UID: ${SITE_UID:-33}
+        WWW_GID: ${SITE_GID:-33}
+    profiles: ["editor"]
+    restart: "no"
+    environment:
+      MEROS_ENVIRONMENT: ${SITE_ENVIRONMENT:?Set SITE_ENVIRONMENT}
+      AERIS_MANAGED: "true"
+      AERIS_ENVIRONMENT_TYPE: ${AERIS_ENVIRONMENT_TYPE:-dev}
+      EDITOR_THEME_PATH: ${EDITOR_THEME_PATH:?Set EDITOR_THEME_PATH}
+    ports:
+      - "127.0.0.1:${EDITOR_PORT:?Set EDITOR_PORT}:8080"
+    volumes:
+      - type: bind
+        source: ${EDITOR_THEME_SOURCE:?Set EDITOR_THEME_SOURCE}
+        target: ${EDITOR_THEME_PATH:?Set EDITOR_THEME_PATH}
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${EDITOR_PASSWORD_PATH:?Set EDITOR_PASSWORD_PATH}
+        target: /run/aeris-editor-password
+        read_only: true
+        bind:
+          create_host_path: false
+      - ${SITE_EDITOR_HOME_STORAGE:-editor_home}:/home/www-data
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  editor_home:
