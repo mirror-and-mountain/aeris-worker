@@ -57,8 +57,9 @@ jobs:
           METADATA: ${{ steps.meta.outputs.json }}
         run: |
           image=$(jq -er '.tags[0] | sub(":[^/:]+$"; "")' <<< "$METADATA")
-          jq -n --arg target "$TARGET" --arg image "$image@$DIGEST" \
-            '{target: $target, image: $image}' > "digest-$TARGET.json"
+          versions=$(sh deploy/wordpress/runtime-image-versions.sh "$image@$DIGEST" "$TARGET")
+          jq -n --arg target "$TARGET" --arg image "$image@$DIGEST" --argjson versions "$versions" \
+            '{target: $target, image: $image, versions: $versions}' > "digest-$TARGET.json"
           printf '%s: %s\n' "$TARGET" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:

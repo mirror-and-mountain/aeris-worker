@@ -29,6 +29,7 @@ func TestParseManifestRequiresImmutableMatchingRelease(t *testing.T) {
 	if _, err := Parse(strings.NewReader(valid), "v1.2.3-beta.1"); err != nil {
 		t.Fatalf("valid release rejected: %v", err)
 	}
+
 	for _, tc := range []struct {
 		name, input, expected string
 	}{
@@ -49,5 +50,31 @@ func TestParseManifestRequiresImmutableMatchingRelease(t *testing.T) {
 				t.Fatal("invalid release was accepted")
 			}
 		})
+	}
+}
+
+func TestParseManifestValidatesOptionalComponentVersions(t *testing.T) {
+	var manifest Manifest
+	if err := json.Unmarshal([]byte(testManifest(t)), &manifest); err != nil {
+		t.Fatal(err)
+	}
+	versions := ComponentVersions{PHP: "8.4.12", WPCLI: "2.12.0", Composer: "2.8.12", Node: "22.19.0", NPM: "10.9.3"}
+	manifest.Versions = map[string]ComponentVersions{"amd64": versions, "arm64": versions}
+	data, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := Parse(strings.NewReader(string(data)), manifest.Version)
+	if err != nil || parsed.Versions["arm64"] != versions {
+		t.Fatalf("valid component versions rejected: %+v %v", parsed.Versions, err)
+	}
+	for _, invalid := range []string{
+		strings.Replace(string(data), `"8.4.12"`, `"latest"`, 1),
+		strings.Replace(string(data), `"wp_cli":"2.12.0"`, `"wp_cli":"2.12.0","extra":"1.0.0"`, 1),
+		strings.Replace(string(data), `"arm64"`, `"other"`, 1),
+	} {
+		if _, err := Parse(strings.NewReader(invalid), manifest.Version); err == nil {
+			t.Fatal("invalid component metadata accepted")
+		}
 	}
 }

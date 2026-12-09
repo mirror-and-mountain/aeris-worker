@@ -255,7 +255,12 @@ AERIS_DOCKER_RELEASE_SMOKE=1 go test ./internal/runtimerelease -run '^TestDocker
 ```
 
 The runtime release publisher records digest-pinned images and the MariaDB
-release series in each manifest. Authenticated
+release series in each manifest. New releases also record the PHP, WP-CLI,
+Composer, Node.js and npm versions inspected in the built images for each
+supported architecture; Node.js and npm are development tools. Publication
+fails if the component versions are inconsistent between images. Older
+releases do not contain this metadata. Update workers before selecting a release
+that includes it. Authenticated
 `POST /v1/worker/runtime-releases/inspect` accepts `{"version":"v1.2.3",
 "reference":"ghcr.io/mirror-and-mountain/aeris-worker-release@sha256:..."}`:
 the reference must contain the complete release image digest. It pulls but

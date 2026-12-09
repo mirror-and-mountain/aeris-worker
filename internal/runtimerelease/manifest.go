@@ -13,18 +13,29 @@ var versionPattern = regexp.MustCompile(`^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|
 var commitPattern = regexp.MustCompile(`^[a-f0-9]{40}$`)
 var digestPattern = regexp.MustCompile(`^sha256:[a-f0-9]{64}$`)
 var databaseSeriesPattern = regexp.MustCompile(`^[1-9][0-9]*\.(0|[1-9][0-9]*)$`)
+var componentVersionPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(?:[.-][0-9A-Za-z.-]+)?$`)
 
 const imagePrefix = "ghcr.io/mirror-and-mountain/aeris-worker-"
 
 // Manifest is the immutable runtime release metadata produced by the worker publisher.
 type Manifest struct {
-	SchemaVersion int               `json:"schema_version"`
-	Version       string            `json:"version"`
-	SourceCommit  string            `json:"source_commit"`
-	SiteUID       int               `json:"site_uid"`
-	SiteGID       int               `json:"site_gid"`
-	MariaDBSeries string            `json:"mariadb_series"`
-	Images        map[string]string `json:"images"`
+	SchemaVersion int                          `json:"schema_version"`
+	Version       string                       `json:"version"`
+	SourceCommit  string                       `json:"source_commit"`
+	SiteUID       int                          `json:"site_uid"`
+	SiteGID       int                          `json:"site_gid"`
+	MariaDBSeries string                       `json:"mariadb_series"`
+	Versions      map[string]ComponentVersions `json:"versions,omitempty"`
+	Images        map[string]string            `json:"images"`
+}
+
+// ComponentVersions are the versions observed in a release's built images.
+type ComponentVersions struct {
+	PHP      string `json:"php"`
+	WPCLI    string `json:"wp_cli"`
+	Composer string `json:"composer"`
+	Node     string `json:"node"`
+	NPM      string `json:"npm"`
 }
 
 // Parse validates a bounded release manifest against the requested tag and fixed image origins.
@@ -54,6 +65,22 @@ func Parse(input io.Reader, expectedVersion string) (Manifest, error) {
 		!commitPattern.MatchString(manifest.SourceCommit) || manifest.SiteUID != 33 || manifest.SiteGID != 33 ||
 		!databaseSeriesPattern.MatchString(manifest.MariaDBSeries) || len(manifest.Images) != 6 {
 		return Manifest{}, errors.New("runtime manifest has invalid release metadata")
+	}
+	if manifest.Versions != nil {
+		if len(manifest.Versions) != 2 {
+			return Manifest{}, errors.New("runtime manifest has invalid component architectures")
+		}
+		for _, arch := range []string{"amd64", "arm64"} {
+			versions, ok := manifest.Versions[arch]
+			if !ok {
+				return Manifest{}, errors.New("runtime manifest has invalid component architectures")
+			}
+			for _, value := range []string{versions.PHP, versions.WPCLI, versions.Composer, versions.Node, versions.NPM} {
+				if len(value) > 64 || !componentVersionPattern.MatchString(value) {
+					return Manifest{}, errors.New("runtime manifest has invalid component versions")
+				}
+			}
+		}
 	}
 	for _, target := range []string{"runtime", "development-tools", "setup", "ssh", "editor"} {
 		prefix := imagePrefix + target + "@"
