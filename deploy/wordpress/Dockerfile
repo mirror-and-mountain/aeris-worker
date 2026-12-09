@@ -1,10 +1,10 @@
-FROM docker.io/serversideup/php:8.4-fpm-apache AS runtime
+FROM docker.io/serversideup/php:8.5-fpm-apache AS runtime
 
 ARG WWW_UID=33
 ARG WWW_GID=33
 
 USER root
-COPY --from=docker.io/wordpress:cli-2.12.0-php8.4 /usr/local/bin/wp /usr/local/bin/wp
+COPY --from=docker.io/wordpress:cli-2.12.0-php8.5 /usr/local/bin/wp /usr/local/bin/wp
 COPY --chmod=644 deny-git.conf /etc/apache2/conf-enabled/aeris-deny-git.conf
 RUN apt-get update \
     && apt-get install -y --no-install-recommends mariadb-client openssh-client rsync \
