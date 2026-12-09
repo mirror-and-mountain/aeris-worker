@@ -451,7 +451,7 @@ func (m *Manager) startRestore(slug string, req RestoreRequest, administrator *W
 	} else {
 		var demo *demoRecord
 		if req.Demo != nil {
-			demo = &demoRecord{ProvisionDeadline: time.Now().UTC().Add(2 * time.Hour)}
+			demo = &demoRecord{ProvisionDeadline: time.Now().UTC().Add(2 * time.Hour), LifetimeSeconds: req.Demo.LifetimeSeconds}
 		}
 		rec, err = m.reserveRestoreSite(slug, *req.Create, demo)
 		if err != nil {
@@ -640,6 +640,9 @@ func (m *Manager) restorePhase(ctx context.Context, j *restoreJournal, phase str
 
 func (m *Manager) runRestore(ctx context.Context, rec record, j restoreJournal, administrator *WordPressAdministratorRequest) {
 	err := m.applyRestore(ctx, rec, &j, administrator)
+	if err == nil && j.Request.Demo != nil {
+		err = m.activateDemoClock(ctx, rec.Slug)
+	}
 	keepStopped := j.Request.KeepStopped || (j.Request.Create != nil && j.Request.Create.RestoreStopped)
 	if err == nil && keepStopped {
 		if rec.SSH.State == "enabled" {
@@ -657,11 +660,9 @@ func (m *Manager) runRestore(ctx context.Context, rec record, j restoreJournal, 
 	if err == nil && readErr == nil && j.Request.Demo != nil {
 		m.emergency.mu.Lock()
 		now := time.Now().UTC()
-		if ctx.Err() != nil || current.Demo == nil || current.demoExpired(now) {
+		if ctx.Err() != nil || current.Demo == nil || current.Demo.StartedAt == nil || current.Demo.ExpiresAt == nil || current.demoExpired(now) {
 			err = errors.New("demo provisioning deadline elapsed before readiness")
 		} else {
-			expires := now.Add(time.Duration(j.Request.Demo.LifetimeSeconds) * time.Second)
-			current.Demo.ExpiresAt = &expires
 			current.Status, current.Error, current.Operation = "ready", "", ""
 			err = m.writeRecord(current)
 			demoSaved = err == nil

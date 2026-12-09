@@ -198,6 +198,41 @@ func (s *emergencySiteServiceFake) ReleaseEmergency(string, sites.EmergencyProof
 	return nil
 }
 
+type runtimeCancellationFake struct {
+	emergencySiteServiceFake
+	ids []string
+}
+
+func (s *runtimeCancellationFake) ReleaseEmergencyWithRuntimeCancellations(_ string, _ sites.EmergencyProof, ids []string) error {
+	s.ids = ids
+	return nil
+}
+
+func TestEmergencyRuntimeCancellationRequiresSupportingWorker(t *testing.T) {
+	service := &runtimeCancellationFake{}
+	for _, supported := range []bool{false, true} {
+		handler := NewHandler("test-token", &emergencySiteServiceFake{})
+		if supported {
+			handler = NewHandler("test-token", service)
+		}
+		request := httptest.NewRequest(http.MethodPost, "/v1/sites/example/abort/release", strings.NewReader(
+			`{"confirmation":"example","inspected":true,"proof":{},"cancel_runtime_upgrades":["11111111-1111-4111-8111-111111111111"]}`))
+		request.Header.Set("Authorization", "Bearer test-token")
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		expected := http.StatusNotImplemented
+		if supported {
+			expected = http.StatusOK
+		}
+		if response.Code != expected {
+			t.Fatalf("supported=%v: got %d: %s", supported, response.Code, response.Body)
+		}
+	}
+	if len(service.ids) != 1 || service.ids[0] != "11111111-1111-4111-8111-111111111111" || service.released != 0 || service.tracked != 0 {
+		t.Fatalf("release did not use inspected cancellation: %+v", service)
+	}
+}
+
 func TestEmergencyReleaseRequiresAuthenticationAndAcknowledgement(t *testing.T) {
 	service := &emergencySiteServiceFake{}
 	handler := NewHandler("test-token", service)

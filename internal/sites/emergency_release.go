@@ -45,7 +45,20 @@ func (m *Manager) ReleaseEmergency(slug string, proof EmergencyProof) error {
 	return m.releaseEmergency(slug, proof, false)
 }
 
+// ReleaseEmergencyWithRuntimeCancellations fences unaccepted runtime UUIDs before
+// releasing inspection, so delayed original requests cannot start afterwards.
+func (m *Manager) ReleaseEmergencyWithRuntimeCancellations(slug string, proof EmergencyProof, ids []string) error {
+	return m.releaseEmergencyWithRuntimeCancellations(slug, proof, false, ids)
+}
+
 func (m *Manager) releaseEmergency(slug string, proof EmergencyProof, expiry bool) error {
+	return m.releaseEmergencyWithRuntimeCancellations(slug, proof, expiry, nil)
+}
+
+func (m *Manager) releaseEmergencyWithRuntimeCancellations(slug string, proof EmergencyProof, expiry bool, ids []string) error {
+	if len(ids) > 16 {
+		return ErrInvalid
+	}
 	return m.withEmergencyProof(slug, func(intent *emergencyIntent, rec *record, metadata string) error {
 		if expiry && (intent.Purpose != "demo-expiry" || rec == nil || !rec.demoExpired(time.Now())) {
 			return errors.New("demo expiry fence changed; inspection is required")
@@ -55,12 +68,25 @@ func (m *Manager) releaseEmergency(slug string, proof EmergencyProof, expiry boo
 		}
 		if intent.State == "released" {
 			if intent.Proof == proof.Metadata {
+				for _, id := range ids {
+					if !operationIDPattern.MatchString(id) || id != strings.ToLower(id) {
+						return ErrInvalid
+					}
+					if !errors.Is(m.assertRuntimeUpgradeNotCancelled(slug, id), ErrConflict) {
+						return errors.New("runtime cancellation was not confirmed before emergency release")
+					}
+				}
 				return nil
 			}
 			return errors.New("emergency proof changed; inspect again")
 		}
 		if intent.State != "active" || metadata != proof.Metadata || proof.Present != (rec != nil) {
 			return errors.New("site metadata changed; inspect again")
+		}
+		for _, id := range ids {
+			if err := m.cancelUnacceptedRuntimeUpgrade(slug, id, rec); err != nil {
+				return err
+			}
 		}
 		if rec != nil {
 			if rec.RuntimeUpgradeID != "" {

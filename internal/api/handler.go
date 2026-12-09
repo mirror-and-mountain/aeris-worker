@@ -126,6 +126,10 @@ type emergencyInspectionService interface {
 	ReleaseEmergency(string, sites.EmergencyProof) error
 }
 
+type runtimeCancellationService interface {
+	ReleaseEmergencyWithRuntimeCancellations(string, sites.EmergencyProof, []string) error
+}
+
 type demoCleanupService interface {
 	TrackSiteCleanup(string) (func(), error)
 }
@@ -1283,9 +1287,10 @@ func NewHandlerWithGate(token string, service SiteService, updater WorkerUpdateS
 			return
 		}
 		var request struct {
-			Confirmation string               `json:"confirmation"`
-			Inspected    bool                 `json:"inspected"`
-			Proof        sites.EmergencyProof `json:"proof"`
+			Confirmation          string               `json:"confirmation"`
+			Inspected             bool                 `json:"inspected"`
+			Proof                 sites.EmergencyProof `json:"proof"`
+			CancelRuntimeUpgrades []string             `json:"cancel_runtime_upgrades"`
 		}
 		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 		decoder.DisallowUnknownFields()
@@ -1294,7 +1299,18 @@ func NewHandlerWithGate(token string, service SiteService, updater WorkerUpdateS
 			http.Error(w, "Exact slug and inspection confirmation are required", http.StatusBadRequest)
 			return
 		}
-		if err := emergency.ReleaseEmergency(r.PathValue("slug"), request.Proof); err != nil {
+		var releaseErr error
+		if len(request.CancelRuntimeUpgrades) != 0 {
+			cancellation, ok := service.(runtimeCancellationService)
+			if !ok {
+				http.Error(w, "Update the worker to safely cancel an unaccepted runtime operation", http.StatusNotImplemented)
+				return
+			}
+			releaseErr = cancellation.ReleaseEmergencyWithRuntimeCancellations(r.PathValue("slug"), request.Proof, request.CancelRuntimeUpgrades)
+		} else {
+			releaseErr = emergency.ReleaseEmergency(r.PathValue("slug"), request.Proof)
+		}
+		if err := releaseErr; err != nil {
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		}

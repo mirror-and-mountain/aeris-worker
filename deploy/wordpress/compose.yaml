@@ -15,6 +15,9 @@ services:
       MEROS_ENVIRONMENT: ${SITE_ENVIRONMENT:-development}
       AERIS_MANAGED: "true"
       AERIS_ENVIRONMENT_TYPE: ${AERIS_ENVIRONMENT_TYPE:-dev}
+      AERIS_DEMO_LIFETIME_SECONDS: ${AERIS_DEMO_LIFETIME_SECONDS:-}
+      AERIS_DEMO_STARTED_AT: ${AERIS_DEMO_STARTED_AT:-}
+      AERIS_DEMO_EXPIRES_AT: ${AERIS_DEMO_EXPIRES_AT:-}
     depends_on:
       mariadb:
         condition: service_healthy

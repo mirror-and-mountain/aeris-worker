@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -274,6 +275,55 @@ func TestEditorIdleRecoveryClosesUnmonitoredSSH(t *testing.T) {
 	current, _ = m.readRecord(rec.Slug)
 	if current.Editor.State != "stopped" || current.SSH.State != "disabled" || len(current.Editor.PublicKeys) != 0 {
 		t.Fatal("restart left an SSH workspace outside the idle monitor")
+	}
+}
+
+func TestEditorTransientHealthFailureDoesNotRevokeBrowserSession(t *testing.T) {
+	m, _, rec, _ := idleEditorFixture(t)
+	rec.Editor.Port = 12345
+	if err := m.writeRecord(rec); err != nil {
+		t.Fatal(err)
+	}
+	var requests atomic.Int32
+	var unavailable atomic.Bool
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if requests.Add(1) == 1 || unavailable.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer backend.Close()
+	target, err := url.Parse(backend.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.editorBackends[rec.Slug] = editorBackend{url: target, generation: rec.Editor.Generation}
+	t.Setenv("AERIS_EDITOR_LISTEN", "127.0.0.1:0")
+	t.Setenv("AERIS_EDITOR_PUBLIC_URL", "")
+	if _, err := m.StartEditorGateway(); err != nil {
+		t.Fatal(err)
+	}
+	g := m.editor
+	g.sessions[sha256.Sum256([]byte("browser-session"))] = editorGrant{
+		slug: rec.Slug, generation: rec.Editor.Generation, expires: time.Now().Add(time.Hour),
+	}
+	idleStatus := func() int {
+		req := httptest.NewRequest(http.MethodGet, g.publicURL.String()+"/editor/"+rec.Slug+"/_aeris/idle", nil)
+		req.AddCookie(&http.Cookie{Name: "aeris_editor", Value: "browser-session"})
+		res := httptest.NewRecorder()
+		g.ServeHTTP(res, req)
+		return res.Code
+	}
+
+	status, err := m.ThemeEditorStatus(rec.Slug)
+	if err != nil || status.State != "ready" || idleStatus() != http.StatusOK {
+		t.Fatalf("transient backend failure revoked a healthy session: %#v %v", status, err)
+	}
+	unavailable.Store(true)
+	status, err = m.ThemeEditorStatus(rec.Slug)
+	if err != nil || status.State != "failed" || idleStatus() != http.StatusUnauthorized {
+		t.Fatalf("persistent backend failure did not revoke the session: %#v %v", status, err)
 	}
 }
 

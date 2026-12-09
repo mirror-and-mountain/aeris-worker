@@ -60,6 +60,10 @@ func (r *runtimeSmokeRunner) RunInput(ctx context.Context, engine string, args, 
 	return (commandRunner{}).RunInput(ctx, engine, args, r.environment(env), input, out)
 }
 
+func (r *runtimeSmokeRunner) RunInputSplit(ctx context.Context, engine string, args, env []string, input io.Reader, out, errOut io.Writer) error {
+	return (commandRunner{}).RunInputSplit(ctx, engine, args, r.environment(env), input, out, errOut)
+}
+
 // This exercises actual MariaDB images in one randomly named disposable project.
 func TestDockerRuntimeUpgradeSmoke(t *testing.T) {
 	if os.Getenv("AERIS_DOCKER_RUNTIME_SMOKE") != "1" {

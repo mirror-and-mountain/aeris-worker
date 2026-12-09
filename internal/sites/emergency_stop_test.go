@@ -75,6 +75,84 @@ func TestEmergencyStopRejectsMismatchedContainerOwnership(t *testing.T) {
 	}
 }
 
+func TestEmergencyReleaseCancelsUnacceptedRuntimeRequestDurably(t *testing.T) {
+	m := newTestManager(t, &emergencyRunner{})
+	if err := os.Mkdir(filepath.Join(m.root, "example"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	rec := record{Site: Site{Slug: "example", Environment: "production", Status: "ready"}, Project: "aeris-example-012345abcdef"}
+	if err := m.writeRecord(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.EmergencyStop("example", "example"); err != nil {
+		t.Fatal(err)
+	}
+	proof, err := m.InspectEmergency("example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := "11111111-1111-4111-8111-111111111111"
+	stale := proof
+	stale.Metadata = strings.Repeat("0", 64)
+	if err := m.ReleaseEmergencyWithRuntimeCancellations("example", stale, []string{id}); err == nil {
+		t.Fatal("stale proof cancelled a runtime request")
+	}
+	if _, err := os.Stat(filepath.Join(m.runtimeUpgradeDir("example"), id+".cancelled")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale proof wrote a cancellation: %v", err)
+	}
+	if err := m.ReleaseEmergencyWithRuntimeCancellations("example", proof, []string{id}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ReleaseEmergencyWithRuntimeCancellations("example", proof, []string{id}); err != nil {
+		t.Fatalf("release retry was not idempotent: %v", err)
+	}
+	rec, err = m.readRecord("example")
+	if err != nil || rec.Status != "stopped" {
+		t.Fatalf("release must leave the site stopped: %+v %v", rec, err)
+	}
+	rec.Status = "ready"
+	if err := m.writeRecord(rec); err != nil {
+		t.Fatal(err)
+	}
+	m.emergency, err = newEmergencyRegistry(m.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.StartRuntimeUpgrade(context.Background(), "example", id, "unused", "v1.0.0"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("a delayed request was not durably cancelled: %v", err)
+	}
+}
+
+func TestEmergencyReleaseDoesNotCancelAcceptedOrCorruptRuntimeJournal(t *testing.T) {
+	m := newTestManager(t, &emergencyRunner{})
+	if err := os.Mkdir(filepath.Join(m.root, "example"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	rec := record{Site: Site{Slug: "example", Environment: "production", Status: "ready"}, Project: "aeris-example-012345abcdef"}
+	if err := m.writeRecord(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.EmergencyStop("example", "example"); err != nil {
+		t.Fatal(err)
+	}
+	proof, err := m.InspectEmergency("example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := "11111111-1111-4111-8111-111111111111"
+	if err := m.ensureRuntimeUpgradeDir("example"); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePrivateJSON(m.runtimeUpgradeDir("example"), id+".json", map[string]string{"operation_id": id}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ReleaseEmergencyWithRuntimeCancellations("example", proof, []string{id}); err == nil {
+		t.Fatal("existing runtime journal was cancelled")
+	}
+	if _, err := m.emergency.begin(context.Background(), "example"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("emergency fence was released: %v", err)
+	}
+}
 func TestEmergencyStopDoesNotDependOnRetainedRuntimeFiles(t *testing.T) {
 	runner := &emergencyRunner{running: true}
 	m := newTestManager(t, runner)

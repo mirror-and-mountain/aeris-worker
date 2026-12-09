@@ -19,18 +19,20 @@ import (
 )
 
 type restoreRunner struct {
-	mu       sync.Mutex
-	commands []string
-	inputs   []string
-	fail     string
-	started  chan struct{}
-	release  chan struct{}
+	mu           sync.Mutex
+	commands     []string
+	environments [][]string
+	inputs       []string
+	fail         string
+	started      chan struct{}
+	release      chan struct{}
 }
 
-func (r *restoreRunner) Run(_ context.Context, _ string, args, _ []string, output io.Writer) error {
+func (r *restoreRunner) Run(_ context.Context, _ string, args, env []string, output io.Writer) error {
 	cmd := strings.Join(args, " ")
 	r.mu.Lock()
 	r.commands = append(r.commands, cmd)
+	r.environments = append(r.environments, append([]string(nil), env...))
 	r.mu.Unlock()
 	if r.fail != "" && strings.Contains(cmd, r.fail) {
 		return errors.New("secret command failure")
@@ -42,13 +44,14 @@ func (r *restoreRunner) Run(_ context.Context, _ string, args, _ []string, outpu
 	return nil
 }
 
-func (r *restoreRunner) RunInput(_ context.Context, _ string, args, _ []string, input io.Reader, output io.Writer) error {
+func (r *restoreRunner) RunInput(_ context.Context, _ string, args, env []string, input io.Reader, output io.Writer) error {
 	data, err := io.ReadAll(input)
 	if err != nil {
 		return err
 	}
 	r.mu.Lock()
 	r.commands = append(r.commands, strings.Join(args, " "))
+	r.environments = append(r.environments, append([]string(nil), env...))
 	r.inputs = append(r.inputs, string(data))
 	r.mu.Unlock()
 	if r.started != nil && len(r.inputs) == 2 {
@@ -312,6 +315,9 @@ echo json_encode([AERIS_MANAGED, AERIS_ENVIRONMENT_TYPE, WP_DEBUG, getenv('AERIS
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("AERIS_DEMO_LIFETIME_SECONDS", "3600")
+	t.Setenv("AERIS_DEMO_STARTED_AT", "")
+	t.Setenv("AERIS_DEMO_EXPIRES_AT", "")
 	for _, tc := range []struct {
 		environment string
 		managed     string
@@ -336,6 +342,49 @@ echo json_encode([AERIS_MANAGED, AERIS_ENVIRONMENT_TYPE, WP_DEBUG, getenv('AERIS
 				}
 			} else if err != nil || string(output) != tc.want {
 				t.Fatalf("restored runtime metadata/debug = %s (%v), want %s", output, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestDemoPHPCountdownMetadata(t *testing.T) {
+	php, err := exec.LookPath("php")
+	if err != nil {
+		t.Skip("PHP is required to exercise the runtime bootstrap")
+	}
+	bootstrap, err := filepath.Abs("../../deploy/wordpress/managed-environment.php")
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := filepath.Join(t.TempDir(), "probe.php")
+	if err := os.WriteFile(probe, []byte(`<?php echo json_encode([AERIS_ENVIRONMENT_TYPE, defined('AERIS_DEMO_LIFETIME_SECONDS') ? AERIS_DEMO_LIFETIME_SECONDS : null, defined('AERIS_DEMO_STARTED_AT') ? AERIS_DEMO_STARTED_AT : null, defined('AERIS_DEMO_EXPIRES_AT') ? AERIS_DEMO_EXPIRES_AT : null]);`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, environment, lifetime, start, expires, want string
+	}{
+		{"ready", "demo", "3600", "1800000000", "1800003600", `["demo",3600,1800000000,1800003600]`},
+		{"provisioning", "demo", "3600", "", "", `["demo",3600,null,null]`},
+		{"development source", "dev", "3600", "1800000000", "1800003600", `["dev",null,null,null]`},
+		{"missing lifetime", "demo", "", "", "", ""},
+		{"zero lifetime", "demo", "0", "", "", ""},
+		{"partial clock", "demo", "3600", "1800000000", "", ""},
+		{"inconsistent deadline", "demo", "3600", "1800000000", "1800000001", ""},
+		{"invalid timestamp", "demo", "3600", "invalid", "1800003600", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AERIS_MANAGED", "true")
+			t.Setenv("AERIS_ENVIRONMENT_TYPE", tc.environment)
+			t.Setenv("AERIS_DEMO_LIFETIME_SECONDS", tc.lifetime)
+			t.Setenv("AERIS_DEMO_STARTED_AT", tc.start)
+			t.Setenv("AERIS_DEMO_EXPIRES_AT", tc.expires)
+			output, err := exec.Command(php, "-n", "-d", "auto_prepend_file="+bootstrap, probe).CombinedOutput()
+			if tc.want == "" {
+				if err == nil || !strings.Contains(string(output), "Invalid Aeris demo") {
+					t.Fatalf("invalid countdown metadata was not rejected: %s (%v)", output, err)
+				}
+			} else if err != nil || string(output) != tc.want {
+				t.Fatalf("demo PHP countdown = %s (%v), want %s", output, err, tc.want)
 			}
 		})
 	}

@@ -14,8 +14,38 @@ import (
 // fence a demo after a concurrent readiness transition changed its deadline.
 type demoRecord struct {
 	ProvisionDeadline time.Time  `json:"provision_deadline"`
+	LifetimeSeconds   int64      `json:"lifetime_seconds"`
+	StartedAt         *time.Time `json:"started_at,omitempty"`
 	ExpiresAt         *time.Time `json:"expires_at,omitempty"`
 	DataDestroyed     bool       `json:"data_destroyed,omitempty"`
+}
+
+// Start the ready lifetime once, then apply the same clock to the PHP containers.
+func (m *Manager) activateDemoClock(ctx context.Context, slug string) error {
+	m.mu.Lock()
+	m.emergency.mu.Lock()
+	rec, err := m.lifecycleRecord(slug)
+	if err == nil {
+		now := time.Now().UTC()
+		if ctx.Err() != nil || rec.Demo == nil || rec.demoExpired(now) || rec.Demo.LifetimeSeconds <= 0 {
+			err = errors.New("demo provisioning deadline elapsed or lifetime is invalid")
+		} else if rec.Demo.StartedAt == nil && rec.Demo.ExpiresAt == nil {
+			expires := now.Add(time.Duration(rec.Demo.LifetimeSeconds) * time.Second)
+			rec.Demo.StartedAt, rec.Demo.ExpiresAt = &now, &expires
+			err = m.writeRecord(rec)
+		} else {
+			err = errors.New("demo lifetime has already started")
+		}
+	}
+	m.emergency.mu.Unlock()
+	m.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if err := m.runLifecycleContext(ctx, rec, runtimeServices(rec, "up", "-d", "--no-deps", "--force-recreate")); err != nil {
+		return fmt.Errorf("apply demo countdown metadata: %w", err)
+	}
+	return m.checkReady(ctx, rec)
 }
 
 func (rec record) demoExpired(now time.Time) bool {

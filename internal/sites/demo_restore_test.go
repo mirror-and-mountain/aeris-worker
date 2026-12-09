@@ -2,11 +2,13 @@ package sites
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -105,13 +107,18 @@ func TestDemoRestoreUsesRuntimeRecordedInBackup(t *testing.T) {
 }
 
 func TestDemoRestoreResetsBeforeStartingAndDoesNotPersistPassword(t *testing.T) {
-	for _, fail := range []bool{false, true} {
-		t.Run(map[bool]string{false: "successful", true: "reset failure"}[fail], func(t *testing.T) {
-			runner := &restoreRunner{}
-			if fail {
-				runner.fail = "demo-reset"
-			}
+	for _, failure := range []string{"", "demo-reset", "--force-recreate"} {
+		t.Run("failure="+failure, func(t *testing.T) {
+			fail := failure != ""
+			runner := &restoreRunner{fail: failure}
 			m, bundle, req := restoreFixture(t, runner)
+			var firstReady time.Time
+			m.checkReady = func(_ context.Context, rec record) error {
+				if rec.Demo.StartedAt == nil {
+					firstReady = time.Now().UTC()
+				}
+				return nil
+			}
 			m.publicURLs = true
 			uploadFixture(t, m, bundle, req)
 			allocation := DefaultAllocation("development")
@@ -135,7 +142,8 @@ func TestDemoRestoreResetsBeforeStartingAndDoesNotPersistPassword(t *testing.T) 
 				t.Fatal(err)
 			}
 			if fail {
-				if status.State != "failed" || rec.Status != "failed" || rec.Demo == nil || rec.Demo.ExpiresAt != nil {
+				if status.State != "failed" || rec.Status != "failed" || rec.Demo == nil ||
+					(failure == "demo-reset" && rec.Demo.ExpiresAt != nil) {
 					t.Fatalf("failed reset left unexpected state: %#v %#v", status, rec)
 				}
 			} else {
@@ -143,8 +151,20 @@ func TestDemoRestoreResetsBeforeStartingAndDoesNotPersistPassword(t *testing.T) 
 					time.Until(*rec.Demo.ExpiresAt) < 59*time.Minute || time.Until(*rec.Demo.ExpiresAt) > time.Hour {
 					t.Fatalf("demo lifetime did not start at readiness: %#v %#v", status, rec)
 				}
+				if rec.Demo.StartedAt == nil || rec.Demo.StartedAt.Before(firstReady) ||
+					rec.Demo.LifetimeSeconds != 3600 || rec.Demo.ExpiresAt.Sub(*rec.Demo.StartedAt) != time.Hour {
+					t.Fatal("demo countdown does not match the authoritative ready deadline")
+				}
+				before := *rec.Demo.ExpiresAt
+				if err := m.activateDemoClock(context.Background(), rec.Slug); err == nil {
+					t.Fatal("demo clock was allowed to restart")
+				}
+				persisted, err := m.lifecycleRecord(rec.Slug)
+				if err != nil || !persisted.Demo.ExpiresAt.Equal(before) {
+					t.Fatal("persisted demo clock changed after a duplicate activation")
+				}
 			}
-			reset, start := -1, -1
+			reset, start, countdown := -1, -1, -1
 			for index, command := range runner.commands {
 				if strings.Contains(command, " eval ") {
 					reset = index
@@ -152,11 +172,20 @@ func TestDemoRestoreResetsBeforeStartingAndDoesNotPersistPassword(t *testing.T) 
 				if strings.Contains(command, "up -d --build") {
 					start = index
 				}
+				if strings.Contains(command, "--force-recreate") {
+					countdown = index
+					env := runner.environments[index]
+					if !contains(env, "AERIS_ENVIRONMENT_TYPE=demo") || !contains(env, "AERIS_DEMO_LIFETIME_SECONDS=3600") ||
+						!contains(env, "AERIS_DEMO_STARTED_AT="+strconv.FormatInt(rec.Demo.StartedAt.Unix(), 10)) ||
+						!contains(env, "AERIS_DEMO_EXPIRES_AT="+strconv.FormatInt(rec.Demo.ExpiresAt.Unix(), 10)) {
+						t.Fatal("PHP containers did not receive the persisted demo countdown")
+					}
+				}
 				if strings.Contains(command, password) {
 					t.Fatal("administrator password was included in a command")
 				}
 			}
-			if reset < 0 || (!fail && start <= reset) || (fail && start >= 0) {
+			if reset < 0 || (!fail && (start <= reset || countdown <= start)) || (failure == "demo-reset" && start >= 0) {
 				t.Fatalf("unsafe reset/start ordering: reset=%d start=%d", reset, start)
 			}
 			if !strings.Contains(runner.commands[reset], " run -T ") {

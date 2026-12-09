@@ -1154,15 +1154,18 @@ func (m *Manager) environment(rec record, req Request) []string {
 	}
 	uid, gid := m.runtimeIDs(rec)
 	values := map[string]string{
-		"COMPOSE_DISABLE_ENV_FILE": "1",
-		"COMPOSE_PROFILES":         "",
-		"AERIS_MANAGED":            "true",
-		"AERIS_ENVIRONMENT_TYPE":   aerisEnvironment,
-		"SITE_FILES_PATH":          filepath.Join(m.root, rec.Slug, "files"),
-		"SITE_DB_STORAGE":          "mariadb_data",
-		"SITE_EDITOR_HOME_STORAGE": "editor_home",
-		"SITE_SSH_HOME_STORAGE":    "editor_ssh_home",
-		"HTTP_PORT":                strconv.Itoa(rec.Port), "SITE_UID": uid, "SITE_GID": gid,
+		"COMPOSE_DISABLE_ENV_FILE":    "1",
+		"COMPOSE_PROFILES":            "",
+		"AERIS_MANAGED":               "true",
+		"AERIS_ENVIRONMENT_TYPE":      aerisEnvironment,
+		"AERIS_DEMO_LIFETIME_SECONDS": "",
+		"AERIS_DEMO_STARTED_AT":       "",
+		"AERIS_DEMO_EXPIRES_AT":       "",
+		"SITE_FILES_PATH":             filepath.Join(m.root, rec.Slug, "files"),
+		"SITE_DB_STORAGE":             "mariadb_data",
+		"SITE_EDITOR_HOME_STORAGE":    "editor_home",
+		"SITE_SSH_HOME_STORAGE":       "editor_ssh_home",
+		"HTTP_PORT":                   strconv.Itoa(rec.Port), "SITE_UID": uid, "SITE_GID": gid,
 		"MARIADB_DATABASE": "wordpress", "MARIADB_USER": "wordpress",
 		"MARIADB_PASSWORD": rec.DBPassword, "MARIADB_ROOT_PASSWORD": rec.RootPassword,
 		"SITE_URL": rec.URL, "SITE_TITLE": rec.Title, "SITE_THEME_SLUG": themeSlug, "SITE_ENVIRONMENT": environment,
@@ -1177,6 +1180,13 @@ func (m *Manager) environment(rec record, req Request) []string {
 		"AERIS_SSH_IMAGE":          "aeris-site-ssh:" + uid + "-" + gid,
 		"AERIS_EDITOR_IMAGE":       "aeris-site-editor:4.146.0-" + uid + "-" + gid,
 		"AERIS_MARIADB_IMAGE":      "mariadb:10.11",
+	}
+	if rec.Demo != nil {
+		values["AERIS_DEMO_LIFETIME_SECONDS"] = strconv.FormatInt(rec.Demo.LifetimeSeconds, 10)
+		if rec.Demo.StartedAt != nil && rec.Demo.ExpiresAt != nil {
+			values["AERIS_DEMO_STARTED_AT"] = strconv.FormatInt(rec.Demo.StartedAt.Unix(), 10)
+			values["AERIS_DEMO_EXPIRES_AT"] = strconv.FormatInt(rec.Demo.ExpiresAt.Unix(), 10)
+		}
 	}
 	if rec.Runtime != nil {
 		suffix := runtimeImageSuffix(rec, uid, gid)

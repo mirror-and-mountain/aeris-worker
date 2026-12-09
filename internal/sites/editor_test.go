@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -363,6 +364,25 @@ func TestEditorBackendRequiresAuthenticatedReadiness(t *testing.T) {
 	}
 	if editorHealthy(ctx, editorBackend{url: target}) {
 		t.Fatal("unauthenticated backend considered ready")
+	}
+}
+
+func TestEditorHealthRetryAfterTimeout(t *testing.T) {
+	var requests atomic.Int32
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if requests.Add(1) == 1 {
+			<-r.Context().Done()
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer backend.Close()
+	target, err := url.Parse(backend.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !editorHealthyWithRetry(context.Background(), "test-site", editorBackend{url: target}) || requests.Load() != 2 {
+		t.Fatal("editor did not recover from a timed-out health check")
 	}
 }
 

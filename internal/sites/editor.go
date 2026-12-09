@@ -199,6 +199,7 @@ func (m *Manager) editorStatusLocked(rec record) ThemeEditorStatus {
 		if status.State == "ready" {
 			status.State = "failed"
 			status.Error = stringPointer("The development environment is unavailable or fenced. Stop the editor before retrying.")
+			slog.Warn("editor access unavailable; revoking browser sessions", "site", rec.Slug, "error", err)
 			// observeRuntimeLocked may have reconciled the lifecycle record.
 			if current, readErr := m.lifecycleRecord(rec.Slug); readErr == nil {
 				current.Editor.State = "failed"
@@ -229,9 +230,10 @@ func (m *Manager) editorStatusLocked(rec record) ThemeEditorStatus {
 	}
 	if status.State == "ready" && m.editor != nil && rec.Editor.Port != 0 {
 		backend, ok := m.editorBackends[rec.Slug]
-		if !ok || backend.generation != rec.Editor.Generation || !editorHealthy(m.ctx, backend) {
+		if !ok || backend.generation != rec.Editor.Generation || !editorHealthyWithRetry(m.ctx, rec.Slug, backend) {
 			status.State = "failed"
 			status.Error = stringPointer("Editor service is unavailable. Stop the editor before retrying.")
+			slog.Warn("editor backend unavailable; revoking browser sessions", "site", rec.Slug)
 			rec.Editor.State = "failed"
 			if err := m.writeRecord(rec); err != nil {
 				slog.Error("persist unavailable editor state", "site", rec.Slug, "error", err)
@@ -661,4 +663,21 @@ func editorHealthy(ctx context.Context, backend editorBackend) bool {
 	}
 	defer res.Body.Close()
 	return res.StatusCode == http.StatusOK
+}
+
+func editorHealthyWithRetry(ctx context.Context, slug string, backend editorBackend) bool {
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	if editorHealthy(ctx, backend) {
+		return true
+	}
+	slog.Warn("editor backend health check failed; retrying", "site", slug)
+	timer := time.NewTimer(100 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return editorHealthy(ctx, backend)
+	}
 }

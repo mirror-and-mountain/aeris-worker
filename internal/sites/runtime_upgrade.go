@@ -107,6 +107,36 @@ func (m *Manager) writeRuntimeUpgrade(j runtimeUpgradeJournal) error {
 	return writePrivateJSON(m.runtimeUpgradeDir(j.SiteSlug), j.OperationID+".json", j)
 }
 
+func (m *Manager) assertRuntimeUpgradeNotCancelled(slug, id string) error {
+	if err := m.ensureRuntimeUpgradeDir(slug); err != nil {
+		return err
+	}
+	_, err := os.Lstat(filepath.Join(m.runtimeUpgradeDir(slug), id+".cancelled"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return fmt.Errorf("%w: this runtime operation was cancelled during emergency inspection", ErrConflict)
+}
+
+func (m *Manager) cancelUnacceptedRuntimeUpgrade(slug, id string, rec *record) error {
+	if !operationIDPattern.MatchString(id) || id != strings.ToLower(id) {
+		return ErrInvalid
+	}
+	if rec == nil || rec.RuntimeUpgradeID != "" {
+		return fmt.Errorf("%w: runtime ownership requires inspection", ErrConflict)
+	}
+	if _, err := m.readRuntimeUpgrade(slug, id); !errors.Is(err, ErrNotFound) {
+		return errors.Join(fmt.Errorf("%w: an accepted runtime operation cannot be cancelled", ErrConflict), err)
+	}
+	if _, err := m.readBackup(slug, id); !errors.Is(err, ErrNotFound) {
+		return errors.Join(fmt.Errorf("%w: a runtime safety backup requires inspection", ErrConflict), err)
+	}
+	return writePrivateJSON(m.runtimeUpgradeDir(slug), id+".cancelled", map[string]string{"operation_id": id})
+}
+
 func databaseSeriesAtLeast(source, target string) bool {
 	parse := func(value string) ([2]uint64, bool) {
 		var series [2]uint64
@@ -165,6 +195,10 @@ func (m *Manager) StartRuntimeUpgrade(ctx context.Context, slug, id, reference, 
 		m.mu.Unlock()
 		return RuntimeUpgradeStatus{}, err
 	}
+	if err := m.assertRuntimeUpgradeNotCancelled(slug, id); err != nil {
+		m.mu.Unlock()
+		return RuntimeUpgradeStatus{}, err
+	}
 	existing, err := m.readRuntimeUpgrade(slug, id)
 	if err == nil {
 		m.mu.Unlock()
@@ -219,6 +253,9 @@ func (m *Manager) StartRuntimeUpgrade(ctx context.Context, slug, id, reference, 
 	}
 	rec, err = m.lifecycleRecord(slug)
 	if err != nil {
+		return RuntimeUpgradeStatus{}, err
+	}
+	if err := m.assertRuntimeUpgradeNotCancelled(slug, id); err != nil {
 		return RuntimeUpgradeStatus{}, err
 	}
 	if err := m.syncConflictLocked(rec); err != nil {

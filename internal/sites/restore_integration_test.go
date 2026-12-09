@@ -33,6 +33,19 @@ func TestDockerRestoreSmoke(t *testing.T) {
 	}
 	runtimeImage := "aeris-restore-smoke-runtime-" + suffix
 	devImage := "aeris-restore-smoke-dev-" + suffix
+	runtimeBase := os.Getenv("AERIS_DOCKER_RESTORE_RUNTIME_IMAGE")
+	if runtimeBase == "" {
+		runtimeBase = "aeris-site-runtime:33-33"
+	}
+	devBase := os.Getenv("AERIS_DOCKER_RESTORE_DEV_IMAGE")
+	if devBase == "" {
+		devBase = "aeris-site-dev-tools:33-33"
+	}
+	for _, image := range []string{runtimeBase, devBase, "mariadb:10.11"} {
+		if err := exec.Command("docker", "image", "inspect", image).Run(); err != nil {
+			t.Fatalf("Docker restore smoke requires locally available image %s: %v", image, err)
+		}
+	}
 	workspace := t.TempDir()
 	templates := filepath.Join(workspace, "templates")
 	if err := os.Mkdir(templates, 0700); err != nil {
@@ -49,17 +62,18 @@ func TestDockerRestoreSmoke(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	dockerfile := "FROM aeris-site-runtime:33-33 AS runtime\nUSER root\nCOPY --chmod=0644 managed-environment.php /opt/aeris/managed-environment.php\nUSER www-data\nFROM aeris-site-dev-tools:33-33 AS development-tools\nUSER root\nCOPY --chmod=0644 managed-environment.php /opt/aeris/managed-environment.php\nUSER www-data\n"
+	dockerfile := fmt.Sprintf("FROM %s AS runtime\nUSER root\nCOPY --chmod=0644 managed-environment.php /opt/aeris/managed-environment.php\nUSER www-data\nFROM %s AS development-tools\nUSER root\nCOPY --chmod=0644 managed-environment.php /opt/aeris/managed-environment.php\nUSER www-data\n", runtimeBase, devBase)
 	if err := os.WriteFile(filepath.Join(templates, "Dockerfile"), []byte(dockerfile), 0600); err != nil {
 		t.Fatal(err)
 	}
-	m, err := newManager(context.Background(), filepath.Join(workspace, "state"), templates, "docker", commandRunner{})
+	runner := &runtimeSmokeRunner{dockerfile: "Dockerfile", image: runtimeImage + ":33-33", devImage: devImage + ":33-33"}
+	m, err := newManager(context.Background(), filepath.Join(workspace, "state"), templates, "docker", runner)
 	if err != nil {
 		t.Fatal(err)
 	}
 	m.demoCancel()
 	<-m.demoDone
-	m.checkReady = func(context.Context, record) error { return nil }
+	m.checkReady = m.waitForContainerSite
 	m.publicURLs = true
 	t.Cleanup(func() {
 		m.jobs.Wait()
@@ -233,7 +247,7 @@ func TestDockerRestoreSmoke(t *testing.T) {
 	if _, err := m.UploadRestore(demoReq.OperationID, demoReq.Size, demoReq.SHA256, bytes.NewReader(bundle.Bytes())); err != nil {
 		t.Fatal(err)
 	}
-	demo := DemoRestoreRequest{Restore: demoReq, Options: DemoRestoreOptions{LifetimeSeconds: 3600, ResetTables: []string{"custom_posts"}},
+	demo := DemoRestoreRequest{Restore: demoReq, Options: DemoRestoreOptions{LifetimeSeconds: 90, ResetTables: []string{"custom_posts"}},
 		Administrator: WordPressAdministratorRequest{Username: "demo", Email: "demo@example.test", Password: "disposable-demo-password"}}
 	if _, err := m.StartDemoRestore("smoke-demo", demo); err != nil {
 		t.Fatal(err)
@@ -245,8 +259,20 @@ func TestDockerRestoreSmoke(t *testing.T) {
 		t.Fatalf("demo restore failed: %#v %v\n%s", status, err, log)
 	}
 	demoRecord, err := m.lifecycleRecord("smoke-demo")
-	if err != nil || demoRecord.Demo == nil || demoRecord.Demo.ExpiresAt == nil {
+	if err != nil || demoRecord.Demo == nil || demoRecord.Demo.StartedAt == nil || demoRecord.Demo.ExpiresAt == nil {
 		t.Fatalf("demo expiry missing: %#v %v", demoRecord.Demo, err)
+	}
+	var countdown bytes.Buffer
+	if err := m.restoreCommandContext(context.Background(), demoRecord, []string{
+		"exec", "-T", "wordpress", "php", "-r",
+		`if (!defined("AERIS_MANAGED")) require "/opt/aeris/managed-environment.php"; echo json_encode([getenv("AERIS_ENVIRONMENT_TYPE"), getenv("AERIS_DEMO_LIFETIME_SECONDS"), getenv("AERIS_DEMO_STARTED_AT"), getenv("AERIS_DEMO_EXPIRES_AT"), AERIS_ENVIRONMENT_TYPE, AERIS_DEMO_LIFETIME_SECONDS, AERIS_DEMO_STARTED_AT, AERIS_DEMO_EXPIRES_AT]);`,
+	}, nil, &countdown); err != nil {
+		t.Fatalf("read demo PHP container countdown: %v", err)
+	}
+	expectedCountdown, err := json.Marshal([]any{"demo", "90", fmt.Sprint(demoRecord.Demo.StartedAt.Unix()), fmt.Sprint(demoRecord.Demo.ExpiresAt.Unix()),
+		"demo", int64(90), demoRecord.Demo.StartedAt.Unix(), demoRecord.Demo.ExpiresAt.Unix()})
+	if err != nil || countdown.String() != string(expectedCountdown) {
+		t.Fatalf("running PHP container countdown = %s (%v), want %s", countdown.String(), err, expectedCountdown)
 	}
 	lastLine := func(output string) string {
 		lines := strings.Split(strings.TrimSpace(output), "\n")
@@ -267,18 +293,19 @@ func TestDockerRestoreSmoke(t *testing.T) {
 	if err := exec.Command("docker", "volume", "inspect", volume).Run(); err != nil {
 		t.Fatalf("demo database volume was not created: %v", err)
 	}
-	m.mu.Lock()
-	m.emergency.mu.Lock()
-	expired := time.Now().Add(-time.Second).UTC()
-	demoRecord.Demo.ExpiresAt = &expired
-	err = m.writeRecord(demoRecord)
-	m.emergency.mu.Unlock()
-	m.mu.Unlock()
-	if err != nil {
-		t.Fatal(err)
+	m.startDemoExpiryMonitor()
+	deadline := time.Now().Add(2 * time.Minute)
+	var expiredDemo record
+	for {
+		expiredDemo, err = m.lifecycleRecord(demoRecord.Slug)
+		if err != nil || expiredDemo.Demo.DataDestroyed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("demo did not self-destruct after its configured lifetime")
+		}
+		time.Sleep(time.Second)
 	}
-	m.checkDemoExpiries(context.Background(), time.Now())
-	expiredDemo, err := m.lifecycleRecord(demoRecord.Slug)
 	if err != nil || expiredDemo.Status != "removed" || !expiredDemo.ConfirmedStopped || !expiredDemo.ManagedIngress || !expiredDemo.Demo.DataDestroyed {
 		t.Fatalf("demo expiry did not destroy data while retaining ingress: %#v %v", expiredDemo, err)
 	}

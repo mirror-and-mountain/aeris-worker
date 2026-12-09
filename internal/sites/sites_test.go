@@ -338,6 +338,9 @@ func TestContainerReadinessUsesProjectContainerAndDoesNotPassWorkerToken(t *test
 func TestManagedEnvironmentMetadata(t *testing.T) {
 	t.Setenv("AERIS_MANAGED", "false")
 	t.Setenv("AERIS_ENVIRONMENT_TYPE", "incorrect-host-value")
+	t.Setenv("AERIS_DEMO_LIFETIME_SECONDS", "999")
+	t.Setenv("AERIS_DEMO_STARTED_AT", "999")
+	t.Setenv("AERIS_DEMO_EXPIRES_AT", "999")
 	t.Setenv("COMPOSE_PROFILES", "development")
 	m := newTestManager(t, &fakeRunner{})
 	for _, tc := range []struct {
@@ -356,6 +359,11 @@ func TestManagedEnvironmentMetadata(t *testing.T) {
 			}
 			if contains(env, "AERIS_MANAGED=false") || contains(env, "AERIS_ENVIRONMENT_TYPE=incorrect-host-value") {
 				t.Fatal("worker-host metadata leaked into the site environment")
+			}
+			for _, name := range []string{"AERIS_DEMO_LIFETIME_SECONDS", "AERIS_DEMO_STARTED_AT", "AERIS_DEMO_EXPIRES_AT"} {
+				if !contains(env, name+"=") || contains(env, name+"=999") {
+					t.Fatal("demo countdown metadata leaked into a normal site")
+				}
 			}
 			original := tc.environment
 			if original == "" {
