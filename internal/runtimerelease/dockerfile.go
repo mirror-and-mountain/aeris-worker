@@ -7,10 +7,6 @@ import (
 
 // DerivedDockerfile adapts published images to a worker's configured site UID and GID.
 func DerivedDockerfile(bundle Bundle) (string, error) {
-	return derivedDockerfile(bundle, true)
-}
-
-func derivedDockerfile(bundle Bundle, includeHome bool) (string, error) {
 	if err := validateBundle(bundle); err != nil {
 		return "", err
 	}
@@ -29,7 +25,7 @@ func derivedDockerfile(bundle Bundle, includeHome bool) (string, error) {
 		result.WriteString("ARG WWW_UID=33\nARG WWW_GID=33\nUSER root\n")
 		result.WriteString("RUN docker-php-serversideup-set-id www-data ${WWW_UID}:${WWW_GID} \\\n")
 		result.WriteString("    && docker-php-serversideup-set-file-permissions --owner ${WWW_UID}:${WWW_GID}")
-		if includeHome && target.name != "runtime" {
+		if target.name != "runtime" {
 			result.WriteString(" --dir /home/www-data")
 		}
 		result.WriteByte('\n')

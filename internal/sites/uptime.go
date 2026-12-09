@@ -181,7 +181,7 @@ func (m *Manager) checkUptime(ctx context.Context, now func() time.Time) {
 func (m *Manager) uptimeMaintenanceLocked(rec record, state uptimeRecord) (bool, uint64, error) {
 	busy, revision, err := m.emergency.monitoringSnapshot(rec.Slug, groupRoot(rec))
 	_, syncing := m.syncRuns[groupRoot(rec)]
-	return busy || syncing || state.IntentionallyStopped || rec.Status == "provisioning" ||
+	return busy || syncing || state.IntentionallyStopped || rec.RuntimeUpgradeID != "" || rec.Status == "provisioning" ||
 		rec.Status == "operating" || rec.Status == "purging" || rec.Status == "purge_failed", revision, err
 }
 

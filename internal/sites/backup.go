@@ -38,12 +38,21 @@ func (m *Manager) backupPath(slug, id, suffix string) string {
 }
 
 func (m *Manager) readBackup(slug, id string) (BackupStatus, error) {
+	return m.readBackupWithRuntimeRecovery(slug, id, false)
+}
+
+func (m *Manager) readBackupWithRuntimeRecovery(slug, id string, recovery bool) (BackupStatus, error) {
 	var op BackupStatus
 	if !slugPattern.MatchString(slug) || !operationIDPattern.MatchString(id) {
 		return op, ErrInvalid
 	}
 	if _, err := m.lifecycleRecord(slug); err != nil {
-		return op, err
+		if !recovery {
+			return op, err
+		}
+		if _, recoveryErr := m.runtimeRecoveryRecord(slug); recoveryErr != nil {
+			return op, errors.Join(err, recoveryErr)
+		}
 	}
 	dirInfo, err := os.Lstat(m.backupDir(slug))
 	if errors.Is(err, os.ErrNotExist) {
@@ -286,6 +295,9 @@ func (m *Manager) DeleteBackup(slug, id string) error {
 		run.op.SafetyBackupID == strings.ToLower(id) {
 		return fmt.Errorf("%w: backup is required by an unresolved synchronization", ErrConflict)
 	}
+	if rec.RuntimeUpgradeID == strings.ToLower(id) {
+		return fmt.Errorf("%w: backup is required by an unresolved runtime upgrade", ErrConflict)
+	}
 	op, err := m.readBackup(slug, id)
 	if err != nil {
 		return err
@@ -378,7 +390,7 @@ func (m *Manager) runBackup(ctx context.Context, rec record, op BackupStatus, wa
 }
 
 func (m *Manager) recoverBackups() error {
-	sites, err := m.listLocked()
+	sites, err := m.listStartupSites()
 	if err != nil {
 		return err
 	}
@@ -412,7 +424,7 @@ func (m *Manager) recoverBackups() error {
 			if id == entry.Name() || !operationIDPattern.MatchString(id) {
 				continue
 			}
-			op, err := m.readBackup(site.Slug, id)
+			op, err := m.readBackupWithRuntimeRecovery(site.Slug, id, true)
 			if err != nil {
 				return err
 			}

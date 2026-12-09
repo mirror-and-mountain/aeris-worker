@@ -235,6 +235,25 @@ Keep the `deploy/wordpress/` templates available alongside the worker. See
 the [testing guide](https://github.com/mirror-and-mountain/aeris-docs/blob/main/development/worker-testing.md) for optional
 integration tests and their prerequisites.
 
+The opt-in runtime migration smoke test uses disposable Compose resources and
+requires local `mariadb:10.11`, `mariadb:11.4`, `aeris-site-runtime:33-33` and
+`aeris-site-dev-tools:33-33` images:
+
+```sh
+AERIS_DOCKER_RUNTIME_SMOKE=1 go test ./internal/sites -run '^TestDockerRuntimeUpgradeSmoke$' -count=1 -timeout=20m
+```
+
+It exercises worker admission and real MariaDB migration and recovery, but uses
+a synthetic release archive and substitutes local WordPress images; it does not
+verify a published GHCR release.
+
+To also validate an offline, locally built release archive using the publisher's
+scratch image layout and current templates:
+
+```sh
+AERIS_DOCKER_RELEASE_SMOKE=1 go test ./internal/runtimerelease -run '^TestDockerBuiltReleaseArchive$' -count=1
+```
+
 The runtime release publisher records digest-pinned images and the MariaDB
 release series in each manifest. Authenticated
 `POST /v1/worker/runtime-releases/inspect` accepts `{"version":"v1.2.3",
@@ -249,8 +268,30 @@ published tag. A version-tag mismatch or ambiguous digest is rejected.
 `PUT /v1/worker/runtime-default` accepts the inspected version and immutable
 reference as an explicit selection for future environments; `GET` reports the
 verified selection. Selecting a default never changes existing environments.
-Per-environment upgrades are not implemented yet. Environments created without
-a selected default still use the shared templates, which worker updates replace.
+Environments created without a selected default still use the shared templates,
+which worker updates replace, and cannot use the pinned-runtime upgrade path.
+
+An authenticated, explicitly confirmed `POST /v1/sites/{slug}/runtime-upgrades`
+accepts `operation_id`, `version`, `reference` and `confirmed: true` for a ready,
+pinned environment. Poll `GET /v1/sites/{slug}/runtime-upgrades/{operation_id}`
+and retry a lost submission with the same UUID and release. A failed operation
+remains fenced. `POST /v1/sites/{slug}/runtime-upgrades/{operation_id}/recovery`
+accepts a distinct `recovery_id` and `confirmed: true`; retry an unconfirmed
+recovery with the same ID. Status includes `recovery_id` once accepted.
+
+Upgrades verify a safety backup and import it into a fresh database; the
+previous database and backup remain in place. Recovery imports that backup into
+another fresh database under the previous pinned runtime and restores its files.
+Changes after the backup are not included. Ensure sufficient free disk for the
+backup, extraction and additional databases. An incomplete backup, interrupted
+operation or orphaned process can require manual inspection; never bypass an
+unconfirmed fence or point an older MariaDB image at newer database files.
+
+At demo expiry the worker stops the site and destroys its files, persistent
+homes and database even if the portal is unavailable. It keeps a stopped
+ownership record and managed-ingress reservation until the portal removes the
+Cloudflare route and completes cleanup. Unconfirmed stops, unsafe paths and
+unresolved operations remain fenced for inspection and retry.
 
 ## Inspect running environments
 

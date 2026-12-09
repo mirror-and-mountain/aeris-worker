@@ -63,11 +63,15 @@ func (m *Manager) releaseEmergency(slug string, proof EmergencyProof, expiry boo
 			return errors.New("site metadata changed; inspect again")
 		}
 		if rec != nil {
-			if rec.Status != "removed" && !(rec.Status == "purge_failed" && rec.demoExpired(time.Now())) {
+			if rec.RuntimeUpgradeID != "" {
+				rec.Status = "failed"
+			} else if rec.Status != "removed" && !(rec.Status == "purge_failed" && rec.demoExpired(time.Now())) {
 				rec.Status = "stopped"
 			}
 			rec.ConfirmedStopped = true
-			rec.Error = ""
+			if rec.RuntimeUpgradeID == "" {
+				rec.Error = ""
+			}
 			if err := m.writeRecord(*rec); err != nil {
 				return fmt.Errorf("persist inspected stopped state: %w", err)
 			}

@@ -146,7 +146,7 @@ func TestDockerRestoreSmoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	var bundle bytes.Buffer
-	manifest := backup.Manifest{Version: backup.FormatVersion, SiteSlug: "smoke-source", ThemeSlug: "theme", Environment: "development", URL: "https://source.example", TablePrefix: "custom_", CreatedAt: time.Now().UTC()}
+	manifest := backup.Manifest{Version: backup.FormatVersion, SiteSlug: "smoke-source", ThemeSlug: "theme", Environment: "development", URL: "https://source.example", TablePrefix: "custom_", CreatedAt: time.Now().UTC(), RuntimeRecorded: true}
 	if err := backup.Write(&bundle, files, db, manifest); err != nil {
 		t.Fatal(err)
 	}
@@ -263,6 +263,10 @@ func TestDockerRestoreSmoke(t *testing.T) {
 	if posts := lastLine(wp(demoRecord, "eval", `global $wpdb; echo $wpdb->get_var("SELECT COUNT(*) FROM custom_posts");`)); posts != "0" {
 		t.Fatalf("selected demo table was not reset: %s", posts)
 	}
+	volume := demoRecord.Project + "_mariadb_data"
+	if err := exec.Command("docker", "volume", "inspect", volume).Run(); err != nil {
+		t.Fatalf("demo database volume was not created: %v", err)
+	}
 	m.mu.Lock()
 	m.emergency.mu.Lock()
 	expired := time.Now().Add(-time.Second).UTC()
@@ -275,8 +279,14 @@ func TestDockerRestoreSmoke(t *testing.T) {
 	}
 	m.checkDemoExpiries(context.Background(), time.Now())
 	expiredDemo, err := m.lifecycleRecord(demoRecord.Slug)
-	if err != nil || expiredDemo.Status != "stopped" || !expiredDemo.ConfirmedStopped || !expiredDemo.ManagedIngress {
-		t.Fatalf("demo expiry did not confirm stopped containers while retaining ingress: %#v %v", expiredDemo, err)
+	if err != nil || expiredDemo.Status != "removed" || !expiredDemo.ConfirmedStopped || !expiredDemo.ManagedIngress || !expiredDemo.Demo.DataDestroyed {
+		t.Fatalf("demo expiry did not destroy data while retaining ingress: %#v %v", expiredDemo, err)
+	}
+	if entries, err := os.ReadDir(filepath.Join(m.root, demoRecord.Slug, "files")); err != nil || len(entries) != 0 {
+		t.Fatalf("expired demo files were not destroyed: %v %v", entries, err)
+	}
+	if err := exec.Command("docker", "volume", "inspect", volume).Run(); err == nil {
+		t.Fatal("expired demo database volume was not destroyed")
 	}
 	if err := m.Purge(demoRecord.Slug, demoRecord.Slug); !errors.Is(err, ErrConflict) {
 		t.Fatalf("expired demo bypassed ingress cleanup: %v", err)

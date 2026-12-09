@@ -110,12 +110,15 @@ func (m *Manager) validateEditorTheme(rec record) error {
 func (m *Manager) ThemeEditorSupported() bool { return m != nil }
 
 func (m *Manager) recoverEditors() error {
-	list, err := m.listLocked()
+	list, err := m.listStartupSites()
 	if err != nil {
 		return err
 	}
 	for _, site := range list {
 		rec, err := m.lifecycleRecord(site.Slug)
+		if err != nil {
+			rec, err = m.runtimeRecoveryRecord(site.Slug)
+		}
 		if err != nil {
 			return err
 		}

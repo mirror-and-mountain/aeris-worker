@@ -108,8 +108,13 @@ func (m *Manager) syncConflictLocked(rec record) error {
 		if err != nil {
 			return err
 		}
-		if groupRoot(member) == groupRoot(rec) && editorOpen(member) {
-			return fmt.Errorf("%w: close the development theme editor before modifying this environment group", ErrConflict)
+		if groupRoot(member) == groupRoot(rec) {
+			if member.RuntimeUpgradeID != "" {
+				return fmt.Errorf("%w: runtime upgrade or recovery is in progress", ErrConflict)
+			}
+			if editorOpen(member) {
+				return fmt.Errorf("%w: close the development theme editor before modifying this environment group", ErrConflict)
+			}
 		}
 	}
 	return nil

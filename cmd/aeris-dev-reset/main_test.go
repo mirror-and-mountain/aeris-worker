@@ -29,7 +29,7 @@ func TestResetChecksLockAndCloudflareBeforeChangingData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reset(root, ".", true); err == nil {
+	if err := reset(root, ".", true, true); err == nil {
 		t.Fatal("accepted a running worker")
 	}
 	if err := lock.Close(); err != nil {
@@ -38,11 +38,20 @@ func TestResetChecksLockAndCloudflareBeforeChangingData(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, ".cloudflare-connector.json"), []byte("{}"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := reset(root, ".", true); err == nil {
+	if err := reset(root, ".", true, false); err == nil {
 		t.Fatal("accepted a managed Cloudflare connector")
 	}
-	if err := os.Remove(filepath.Join(root, ".cloudflare-connector.json")); err != nil {
+	token := filepath.Join(root, ".cloudflare-token")
+	if err := os.WriteFile(token, []byte("private fixture"), 0600); err != nil {
 		t.Fatal(err)
+	}
+	if err := reset(root, ".", true, true); err != nil {
+		t.Fatalf("forced preflight rejected retained connector state: %v", err)
+	}
+	for _, path := range []string{token, filepath.Join(root, ".cloudflare-connector.json")} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("preflight removed connector state: %v", err)
+		}
 	}
 	siteDir := filepath.Join(root, "example")
 	if err := os.Mkdir(siteDir, 0700); err != nil {
@@ -52,7 +61,7 @@ func TestResetChecksLockAndCloudflareBeforeChangingData(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(siteDir, "site.json"), []byte(site), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := reset(root, ".", true); err == nil || !strings.Contains(err.Error(), "managed ingress") {
+	if err := reset(root, ".", true, true); err == nil || !strings.Contains(err.Error(), "managed ingress") {
 		t.Fatalf("accepted managed ingress: %v", err)
 	}
 	if data, err := os.ReadFile(marker); err != nil || string(data) != "keep" {
@@ -100,7 +109,12 @@ func TestResetPurgesChildrenBeforeRootAndClearsWorkerState(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, ".fixture"), []byte("old state"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := reset(root, templates, false); err != nil {
+	for _, name := range []string{".cloudflare-connector.json", ".cloudflare-token"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := reset(root, templates, false, true); err != nil {
 		t.Fatal(err)
 	}
 	calls, err := os.ReadFile(log)
@@ -124,7 +138,7 @@ func TestResetPurgesChildrenBeforeRootAndClearsWorkerState(t *testing.T) {
 }
 
 func TestResetRejectsUnrelatedOrSymlinkedPaths(t *testing.T) {
-	if err := reset(t.TempDir(), ".", true); err == nil {
+	if err := reset(t.TempDir(), ".", true, true); err == nil {
 		t.Fatal("accepted an unrelated directory")
 	}
 
@@ -135,7 +149,7 @@ func TestResetRejectsUnrelatedOrSymlinkedPaths(t *testing.T) {
 	if err := os.Symlink(t.TempDir(), filepath.Join(parent, "data")); err != nil {
 		t.Fatal(err)
 	}
-	if err := reset(filepath.Join(parent, "data"), ".", true); err == nil {
+	if err := reset(filepath.Join(parent, "data"), ".", true, true); err == nil {
 		t.Fatal("accepted a symlinked data directory")
 	}
 }
@@ -150,7 +164,7 @@ func TestResetRejectsUnownedSiteProject(t *testing.T) {
 		[]byte(`{"slug":"example","project":"other-project","status":"ready"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := reset(root, ".", true); err == nil || !strings.Contains(err.Error(), "invalid project") {
+	if err := reset(root, ".", true, true); err == nil || !strings.Contains(err.Error(), "invalid project") {
 		t.Fatalf("accepted unrelated Docker project: %v", err)
 	}
 }

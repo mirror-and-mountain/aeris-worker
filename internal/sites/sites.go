@@ -98,6 +98,9 @@ type record struct {
 	ConfirmedStopped       bool            `json:"confirmed_stopped,omitempty"`
 	Demo                   *demoRecord     `json:"demo,omitempty"`
 	Runtime                *runtimeBinding `json:"runtime_release,omitempty"`
+	DatabaseDirectory      string          `json:"database_directory,omitempty"`
+	RetainedDatabases      []string        `json:"retained_databases,omitempty"`
+	RuntimeUpgradeID       string          `json:"runtime_upgrade_id,omitempty"`
 }
 
 type Runner interface {
@@ -342,6 +345,10 @@ func newManagerWithWorkerLock(ctx context.Context, root, templates, engine strin
 	if err := m.loadRuntimeDefault(); err != nil {
 		m.runtimeDefaultErr = err
 		slog.Error("Default runtime configuration is unavailable; new environments are disabled", "error", err)
+	}
+	if err := m.recoverRuntimeUpgrades(); err != nil {
+		m.Close()
+		return nil, err
 	}
 	if err := m.interruptPending(); err != nil {
 		m.Close()
@@ -831,6 +838,14 @@ func (m *Manager) UpdateBusy() (bool, error) {
 }
 
 func (m *Manager) listLocked() ([]Site, error) {
+	return m.listSites(false)
+}
+
+func (m *Manager) listStartupSites() ([]Site, error) {
+	return m.listSites(true)
+}
+
+func (m *Manager) listSites(recoverFencedRuntime bool) ([]Site, error) {
 	entries, err := os.ReadDir(m.root)
 	if err != nil {
 		return nil, fmt.Errorf("list site directories: %w", err)
@@ -841,6 +856,15 @@ func (m *Manager) listLocked() ([]Site, error) {
 			continue
 		}
 		rec, err := m.readRecord(entry.Name())
+		if err != nil && recoverFencedRuntime {
+			original := err
+			rec, err = m.runtimeRecoveryRecord(entry.Name())
+			if err != nil {
+				err = errors.Join(original, err)
+			} else {
+				slog.Error("runtime snapshot is damaged; site remains fenced for recovery", "site", entry.Name(), "error", original)
+			}
+		}
 		if err != nil {
 			return nil, fmt.Errorf("read site %s: %w", entry.Name(), err)
 		}
@@ -866,6 +890,12 @@ func (m *Manager) readRecord(slug string) (record, error) {
 		rec.MariaDBSeries = rec.Runtime.Release.Manifest.MariaDBSeries
 	} else {
 		rec.RuntimeVersion, rec.RuntimeReference, rec.MariaDBSeries = "", "", ""
+	}
+	if err := m.validateDatabaseDirectories(rec); err != nil {
+		return record{}, err
+	}
+	if rec.RuntimeUpgradeID != "" && (!operationIDPattern.MatchString(rec.RuntimeUpgradeID) || rec.RuntimeUpgradeID != strings.ToLower(rec.RuntimeUpgradeID)) {
+		return record{}, errors.New("invalid runtime upgrade reservation")
 	}
 	return rec, nil
 }
@@ -933,12 +963,18 @@ func (m *Manager) writeRecord(rec record) error {
 }
 
 func (m *Manager) interruptPending() error {
-	sites, err := m.listLocked()
+	sites, err := m.listStartupSites()
 	if err != nil {
 		return err
 	}
 	for _, site := range sites {
 		rec, err := m.readRecord(site.Slug)
+		if err != nil {
+			rec, err = m.runtimeRecoveryRecord(site.Slug)
+			if err == nil {
+				continue
+			}
+		}
 		if err != nil {
 			return err
 		}
@@ -1156,6 +1192,9 @@ func (m *Manager) environment(rec record, req Request) []string {
 		values["SITE_DB_STORAGE"] = filepath.Join(m.root, rec.Slug, "database")
 		values["SITE_EDITOR_HOME_STORAGE"] = filepath.Join(m.root, rec.Slug, "editor-home")
 		values["SITE_SSH_HOME_STORAGE"] = filepath.Join(m.root, rec.Slug, "ssh-home")
+	}
+	if rec.DatabaseDirectory != "" {
+		values["SITE_DB_STORAGE"] = filepath.Join(m.root, rec.Slug, rec.DatabaseDirectory)
 	}
 	resources := rec.Resources
 	_, resourceError := resources.total(rec.Environment)

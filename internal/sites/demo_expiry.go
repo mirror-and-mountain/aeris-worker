@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -14,6 +15,7 @@ import (
 type demoRecord struct {
 	ProvisionDeadline time.Time  `json:"provision_deadline"`
 	ExpiresAt         *time.Time `json:"expires_at,omitempty"`
+	DataDestroyed     bool       `json:"data_destroyed,omitempty"`
 }
 
 func (rec record) demoExpired(now time.Time) bool {
@@ -67,12 +69,19 @@ func (m *Manager) checkDemoExpiries(ctx context.Context, now time.Time) {
 			slog.Error("Cannot inspect site for demo expiry", "site", entry.Name(), "error", err)
 			continue
 		}
-		if !rec.demoExpired(now) || rec.Status == "purging" ||
-			(rec.ConfirmedStopped && (rec.Status == "stopped" || rec.Status == "removed" || rec.Status == "purge_failed")) {
+		if !rec.demoExpired(now) || rec.Status == "purging" || rec.Demo.DataDestroyed {
 			continue
 		}
-		if err := m.expireDemo(rec.Slug); err != nil && !errors.Is(err, ErrNotFound) {
-			slog.Error("Cannot confirm demo expiry; it remains fenced for retry", "site", rec.Slug, "error", err)
+		if !rec.ConfirmedStopped || (rec.Status != "stopped" && rec.Status != "removed" && rec.Status != "purge_failed") {
+			if err := m.expireDemo(rec.Slug); err != nil {
+				if !errors.Is(err, ErrNotFound) {
+					slog.Error("Cannot confirm demo expiry; it remains fenced for retry", "site", rec.Slug, "error", err)
+				}
+				continue
+			}
+		}
+		if err := m.destroyExpiredDemoData(ctx, rec.Slug); err != nil && !errors.Is(err, ErrNotFound) {
+			slog.Error("Cannot destroy expired demo data; cleanup will retry", "site", rec.Slug, "error", err)
 		}
 	}
 }
@@ -87,4 +96,101 @@ func (m *Manager) expireDemo(slug string) error {
 		return errors.Join(stopErr, fmt.Errorf("release expiry cleanup fence: %w", err))
 	}
 	return nil
+}
+
+func (m *Manager) destroyExpiredDemoData(ctx context.Context, slug string) error {
+	operation, err := m.emergency.begin(ctx, slug)
+	if err != nil {
+		return err
+	}
+	defer m.emergency.finish(operation)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := operation.ctx.Err(); err != nil {
+		return err
+	}
+	m.emergency.mu.Lock()
+	for active := range m.emergency.active {
+		if active != operation {
+			if _, ok := active.slugs[slug]; ok {
+				m.emergency.mu.Unlock()
+				return errors.New("expired demo still has an active operation")
+			}
+		}
+	}
+	m.emergency.mu.Unlock()
+	rec, err := m.lifecycleRecord(slug)
+	if err != nil {
+		return err
+	}
+	if !rec.demoExpired(time.Now()) || !rec.ConfirmedStopped ||
+		(rec.Status != "stopped" && rec.Status != "removed" && rec.Status != "purge_failed") ||
+		!ownedProjectName(rec.Project, slug) || rec.SourceSiteSlug != "" ||
+		rec.RuntimeUpgradeID != "" || rec.DatabaseDirectory != "" || len(rec.RetainedDatabases) != 0 {
+		return errors.New("expired demo ownership or stopped state is unconfirmed")
+	}
+	if rec.Demo.DataDestroyed {
+		return nil
+	}
+	if rec.Resources.DiskMB > 0 {
+		if m.quota == nil || rec.QuotaProjectID == 0 || rec.QuotaState != "active" {
+			return errors.New("expired demo disk quota ownership is unconfirmed")
+		}
+		if err := m.quota.verify(rec.QuotaProjectID, rec.Resources.DiskMB, m.quotaDirectories(rec)); err != nil {
+			return fmt.Errorf("verify expired demo disk quota: %w", err)
+		}
+	}
+	sites, err := m.listLocked()
+	if err != nil {
+		return err
+	}
+	for _, site := range sites {
+		if site.SourceSiteSlug == slug {
+			return errors.New("expired demo has dependent environments")
+		}
+	}
+	var directories []string
+	for _, name := range []string{"files", "database", "editor-home", "ssh-home"} {
+		dir := filepath.Join(m.root, slug, name)
+		info, err := os.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("inspect expired demo %s directory: %w", name, err)
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("expired demo %s directory is unsafe", name)
+		}
+		directories = append(directories, dir)
+	}
+	if err := m.stopProjectContainers(operation.ctx, rec.Project); err != nil {
+		return err
+	}
+	if err := m.runLifecycleContext(operation.ctx, rec, []string{"down", "--volumes", "--remove-orphans"}); err != nil {
+		return err
+	}
+	for _, dir := range directories {
+		if err := operation.ctx.Err(); err != nil {
+			return err
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if err := operation.ctx.Err(); err != nil {
+				return err
+			}
+			if err := os.RemoveAll(filepath.Join(dir, entry.Name())); err != nil {
+				return fmt.Errorf("remove expired demo %s data: %w", filepath.Base(dir), err)
+			}
+		}
+	}
+	if err := operation.ctx.Err(); err != nil {
+		return err
+	}
+	rec.Status, rec.Error, rec.ConfirmedStopped = "removed", "", true
+	rec.Demo.DataDestroyed = true
+	return m.writeRecord(rec)
 }

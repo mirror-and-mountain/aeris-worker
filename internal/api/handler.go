@@ -109,6 +109,13 @@ type runtimeDefaultService interface {
 	SetDefaultRuntimeRelease(context.Context, string, string) (*runtimerelease.Snapshot, error)
 }
 
+type runtimeUpgradeService interface {
+	RuntimeUpgradeSupported() bool
+	StartRuntimeUpgrade(context.Context, string, string, string, string) (sites.RuntimeUpgradeStatus, error)
+	RuntimeUpgrade(string, string) (sites.RuntimeUpgradeStatus, error)
+	RecoverRuntimeUpgrade(string, string, string, bool) (sites.RuntimeUpgradeStatus, error)
+}
+
 type emergencySiteService interface {
 	EmergencyStop(string, string) error
 	TrackSiteRequest(string) (func(), error)
@@ -358,6 +365,8 @@ func NewHandlerWithGate(token string, service SiteService, updater WorkerUpdateS
 		_, response["runtime_release_inspection_supported"] = service.(runtimeReleaseInspector)
 		_, response["runtime_release_resolution_supported"] = service.(runtimeReleaseResolver)
 		_, response["runtime_default_supported"] = service.(runtimeDefaultService)
+		runtimeUpgrade, hasRuntimeUpgrade := service.(runtimeUpgradeService)
+		response["runtime_upgrade_supported"] = hasRuntimeUpgrade && runtimeUpgrade.RuntimeUpgradeSupported()
 		_, response["uptime_supported"] = service.(uptimeService)
 		_, response["emergency_stop_supported"] = service.(emergencySiteService)
 		_, response["emergency_release_supported"] = service.(emergencyInspectionService)
@@ -854,6 +863,80 @@ func NewHandlerWithGate(token string, service SiteService, updater WorkerUpdateS
 		} else {
 			status, err = backups.StartBackup(r.PathValue("slug"), request.OperationID)
 		}
+		if err != nil {
+			siteError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, status)
+	}))
+	mux.HandleFunc("POST /v1/sites/{slug}/runtime-upgrades", authorized(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		runtime, ok := service.(runtimeUpgradeService)
+		if !ok || !runtime.RuntimeUpgradeSupported() {
+			http.Error(w, "Runtime upgrade service unavailable", http.StatusNotImplemented)
+			return
+		}
+		var request struct {
+			OperationID string `json:"operation_id"`
+			Reference   string `json:"reference"`
+			Version     string `json:"version"`
+			Confirmed   bool   `json:"confirmed"`
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&request) != nil || decoder.Decode(&struct{}{}) != io.EOF || !request.Confirmed {
+			http.Error(w, "Invalid or unconfirmed runtime upgrade", http.StatusBadRequest)
+			return
+		}
+		select {
+		case runtimeReleaseInProgress <- struct{}{}:
+			defer func() { <-runtimeReleaseInProgress }()
+		default:
+			w.Header().Set("Retry-After", "1")
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "runtime_release_inspection_busy"})
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
+		defer cancel()
+		status, err := runtime.StartRuntimeUpgrade(ctx, r.PathValue("slug"), request.OperationID, request.Reference, request.Version)
+		if err != nil {
+			siteError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, status)
+	}))
+	mux.HandleFunc("GET /v1/sites/{slug}/runtime-upgrades/{operation}", authorized(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		runtime, ok := service.(runtimeUpgradeService)
+		if !ok || !runtime.RuntimeUpgradeSupported() {
+			http.Error(w, "Runtime upgrade service unavailable", http.StatusNotImplemented)
+			return
+		}
+		status, err := runtime.RuntimeUpgrade(r.PathValue("slug"), r.PathValue("operation"))
+		if err != nil {
+			siteError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, status)
+	}))
+	mux.HandleFunc("POST /v1/sites/{slug}/runtime-upgrades/{operation}/recovery", authorized(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		runtime, ok := service.(runtimeUpgradeService)
+		if !ok || !runtime.RuntimeUpgradeSupported() {
+			http.Error(w, "Runtime upgrade service unavailable", http.StatusNotImplemented)
+			return
+		}
+		var request struct {
+			RecoveryID string `json:"recovery_id"`
+			Confirmed  bool   `json:"confirmed"`
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&request) != nil || decoder.Decode(&struct{}{}) != io.EOF || !request.Confirmed {
+			http.Error(w, "Invalid or unconfirmed runtime recovery", http.StatusBadRequest)
+			return
+		}
+		status, err := runtime.RecoverRuntimeUpgrade(r.PathValue("slug"), r.PathValue("operation"), request.RecoveryID, request.Confirmed)
 		if err != nil {
 			siteError(w, err)
 			return

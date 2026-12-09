@@ -52,6 +52,7 @@ func TestInspectRuntimeReleaseRetainsVerifiedTemplatesWithoutCreatingASite(t *te
 		SiteUID: 33, SiteGID: 33, MariaDBSeries: "10.11",
 		Images: map[string]string{"mariadb": "docker.io/library/mariadb@" + digest},
 	}
+
 	for _, name := range []string{"runtime", "development-tools", "setup", "ssh", "editor"} {
 		manifest.Images[name] = "ghcr.io/mirror-and-mountain/aeris-worker-" + name + "@" + digest
 	}

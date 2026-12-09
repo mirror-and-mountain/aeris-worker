@@ -16,21 +16,13 @@ import (
 
 // Snapshot identifies an immutable set of release templates retained by a worker.
 type Snapshot struct {
-	Reference    string   `json:"reference"`
-	Manifest     Manifest `json:"manifest"`
-	Fingerprint  string   `json:"fingerprint"`
-	BuildVersion int      `json:"build_version,omitempty"`
+	Reference   string   `json:"reference"`
+	Manifest    Manifest `json:"manifest"`
+	Fingerprint string   `json:"fingerprint"`
 }
-
-// Build definitions are part of retained snapshots; preserve old generators
-// and use a new version and directory when their output changes.
-const currentBuildVersion = 1
 
 func snapshotDirectory(root string, snapshot Snapshot) string {
 	digest := strings.TrimPrefix(snapshot.Reference, releaseImagePrefix+"sha256:")
-	if snapshot.BuildVersion != 0 {
-		digest += fmt.Sprintf("-v%d", snapshot.BuildVersion)
-	}
 	return filepath.Join(root, ".runtime-releases", digest)
 }
 
@@ -71,7 +63,7 @@ func Retain(root, reference string, bundle Bundle) (Snapshot, error) {
 		return snapshot, err
 	}
 	files["manifest.json"] = File{Data: manifest, Mode: 0600}
-	snapshot = Snapshot{Reference: reference, Manifest: bundle.Manifest, Fingerprint: fingerprint(files), BuildVersion: currentBuildVersion}
+	snapshot = Snapshot{Reference: reference, Manifest: bundle.Manifest, Fingerprint: fingerprint(files)}
 
 	info, err := os.Lstat(root)
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 {
@@ -151,8 +143,7 @@ func Retain(root, reference string, bundle Bundle) (Snapshot, error) {
 
 // Verify checks that a retained snapshot still matches its recorded fingerprint.
 func Verify(root string, snapshot Snapshot) (string, error) {
-	if !validReference(snapshot.Reference, snapshot.Manifest.Version) || snapshot.BuildVersion < 0 ||
-		snapshot.BuildVersion > currentBuildVersion ||
+	if !validReference(snapshot.Reference, snapshot.Manifest.Version) ||
 		len(snapshot.Fingerprint) != 64 || strings.Trim(snapshot.Fingerprint, "0123456789abcdef") != "" {
 		return "", ErrInvalidRelease
 	}
@@ -219,7 +210,7 @@ func Verify(root string, snapshot Snapshot) (string, error) {
 		}
 		bundle.Templates[filepath.ToSlash(relative)] = file
 	}
-	dockerfile, err := derivedDockerfile(bundle, snapshot.BuildVersion != 0)
+	dockerfile, err := DerivedDockerfile(bundle)
 	if err != nil || !bytes.Equal(files[filepath.Join("templates", "Dockerfile.aeris-runtime")].Data, []byte(dockerfile)) {
 		return "", errors.New("retained runtime build definition differs")
 	}

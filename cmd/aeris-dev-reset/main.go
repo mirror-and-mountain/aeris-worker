@@ -22,18 +22,19 @@ func main() {
 	data := flag.String("data-dir", "", "development worker data directory")
 	templates := flag.String("compose-dir", "", "worker Compose templates")
 	check := flag.Bool("check", false, "check whether the worker can be reset")
+	force := flag.Bool("force", false, "allow removal of retained local Cloudflare connector state")
 	flag.Parse()
 	if flag.NArg() != 0 || *data == "" || *templates == "" {
-		fmt.Fprintln(os.Stderr, "Usage: aeris-dev-reset --data-dir PATH --compose-dir PATH [--check]")
+		fmt.Fprintln(os.Stderr, "Usage: aeris-dev-reset --data-dir PATH --compose-dir PATH [--check] [--force]")
 		os.Exit(2)
 	}
-	if err := reset(*data, *templates, *check); err != nil {
+	if err := reset(*data, *templates, *check, *force); err != nil {
 		fmt.Fprintln(os.Stderr, "Native worker reset:", err)
 		os.Exit(1)
 	}
 }
 
-func reset(data, templates string, check bool) error {
+func reset(data, templates string, check, force bool) error {
 	root, err := filepath.Abs(data)
 	if err != nil {
 		return err
@@ -58,7 +59,9 @@ func reset(data, templates string, check bool) error {
 	defer lock.Close()
 	for _, name := range []string{".cloudflare-connector.json", ".cloudflare-token"} {
 		if _, err := os.Lstat(filepath.Join(root, name)); err == nil {
-			return errors.New("remove the managed Cloudflare connector through the portal before resetting")
+			if !force {
+				return errors.New("remove the managed Cloudflare connector through the portal before resetting")
+			}
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}

@@ -309,7 +309,11 @@ func (m *Manager) applyQuotaReservation(rec *record) error {
 
 func (m *Manager) quotaDirectories(rec record) []string {
 	dir := filepath.Join(m.root, rec.Slug)
-	return []string{filepath.Join(dir, "files"), filepath.Join(dir, "database"), filepath.Join(dir, "editor-home"), filepath.Join(dir, "ssh-home")}
+	directories := []string{filepath.Join(dir, "files"), filepath.Join(dir, "database"), filepath.Join(dir, "editor-home"), filepath.Join(dir, "ssh-home")}
+	for _, name := range rec.RetainedDatabases {
+		directories = append(directories, filepath.Join(dir, name))
+	}
+	return directories
 }
 
 func (m *Manager) assertReservationsWithinBudget() error {

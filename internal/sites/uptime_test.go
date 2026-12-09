@@ -216,6 +216,28 @@ func TestUptimeChecksPauseForActiveBackupSyncAndEmergencyFences(t *testing.T) {
 	}
 }
 
+func TestUptimeChecksPauseForUnresolvedRuntimeUpgrade(t *testing.T) {
+	m, site := uptimeFixture(t)
+	enableUptime(t, m, site)
+	m.probeUptime = func(context.Context, record) error {
+		t.Fatal("an unresolved runtime upgrade must not be probed")
+		return nil
+	}
+	rec, err := m.readRecord(site.Slug)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Status = "failed"
+	rec.RuntimeUpgradeID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	if err := m.writeRecord(rec); err != nil {
+		t.Fatal(err)
+	}
+	state := uptimeSample(t, m, site.Slug, time.Now().UTC())
+	if state.State != "paused" || state.Sequence != 0 {
+		t.Fatalf("unresolved runtime upgrade was not paused: %+v", state)
+	}
+}
+
 func TestUptimeConfigurationValidatesIdentityAndBoundsRetainedHistory(t *testing.T) {
 	m, site := uptimeFixture(t)
 	enabled := true

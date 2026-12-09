@@ -4,10 +4,14 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io/fs"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -30,6 +34,79 @@ func TestReadDockerArchive(t *testing.T) {
 	defer file.Close()
 	if _, err := ReadArchive(file, "v1.2.3-beta.1"); err != nil {
 		t.Fatalf("real Docker release archive rejected: %v", err)
+	}
+}
+
+func TestDockerBuiltReleaseArchive(t *testing.T) {
+	if os.Getenv("AERIS_DOCKER_RELEASE_SMOKE") != "1" {
+		t.Skip("set AERIS_DOCKER_RELEASE_SMOKE=1 to build a disposable local release image")
+	}
+	dir := t.TempDir()
+	source := filepath.Join("..", "..", "deploy", "wordpress")
+	if err := filepath.WalkDir(source, func(name string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		relative, err := filepath.Rel(source, name)
+		if err != nil {
+			return err
+		}
+		destination := filepath.Join(dir, "templates", relative)
+		if entry.IsDir() {
+			return os.MkdirAll(destination, 0755)
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			t.Fatalf("release template is not a regular file: %s", name)
+		}
+		content, err := os.ReadFile(name)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(destination, content, info.Mode().Perm())
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "runtime-release.json"), []byte(testManifest(t)), 0644); err != nil {
+		t.Fatal(err)
+	}
+	dockerfile := "FROM scratch\nCOPY runtime-release.json /runtime-release.json\nCOPY templates /templates\n"
+	if err := os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte(dockerfile), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var suffix [16]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		t.Fatal(err)
+	}
+	image := "aeris-release-smoke:" + hex.EncodeToString(suffix[:])
+	command := exec.Command("docker", "build", "--network=none", "--tag", image, dir)
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("build local release image: %v\n%s", err, output)
+	}
+	t.Cleanup(func() {
+		if output, err := exec.Command("docker", "image", "rm", image).CombinedOutput(); err != nil {
+			t.Errorf("remove disposable release image: %v\n%s", err, output)
+		}
+	})
+	archive := filepath.Join(dir, "release.tar")
+	if output, err := exec.Command("docker", "image", "save", "--output", archive, image).CombinedOutput(); err != nil {
+		t.Fatalf("export local release image: %v\n%s", err, output)
+	}
+	file, err := os.Open(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	bundle, err := ReadArchive(file, "v1.2.3-beta.1")
+	if err != nil {
+		t.Fatalf("worker rejected a locally built release archive: %v", err)
+	}
+	expected, err := os.ReadFile(filepath.Join(source, "compose.yaml"))
+	if err != nil || !bytes.Equal(bundle.Templates["compose.yaml"].Data, expected) {
+		t.Fatalf("release archive did not preserve the compose template: %v", err)
 	}
 }
 

@@ -27,6 +27,33 @@ type RuntimeReleaseCandidate struct {
 
 const runtimeDefaultFile = ".runtime-default.json"
 
+func validRuntimeDatabaseDirectory(name string) bool {
+	suffix := strings.TrimPrefix(name, "database-runtime-")
+	return name == "database-runtime-"+suffix && len(suffix) == 32 &&
+		strings.Trim(suffix, "0123456789abcdef") == ""
+}
+
+func (m *Manager) validateDatabaseDirectories(rec record) error {
+	if len(rec.RetainedDatabases) > 128 {
+		return errors.New("too many retained runtime databases")
+	}
+	seen := make(map[string]bool, len(rec.RetainedDatabases))
+	for _, name := range rec.RetainedDatabases {
+		if !validRuntimeDatabaseDirectory(name) || seen[name] {
+			return errors.New("invalid retained runtime database")
+		}
+		info, err := os.Lstat(filepath.Join(m.root, rec.Slug, name))
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("retained runtime database directory is missing or unsafe")
+		}
+		seen[name] = true
+	}
+	if rec.DatabaseDirectory != "" && !seen[rec.DatabaseDirectory] {
+		return errors.New("active runtime database is not retained")
+	}
+	return nil
+}
+
 func (m *Manager) loadRuntimeDefault() error {
 	filename := filepath.Join(m.root, runtimeDefaultFile)
 	info, err := os.Lstat(filename)
@@ -140,9 +167,6 @@ func (m *Manager) runtimeTemplates(rec record) string {
 
 func runtimeImageSuffix(rec record, uid, gid string) string {
 	digest := strings.TrimPrefix(rec.Runtime.Release.Reference, "ghcr.io/mirror-and-mountain/aeris-worker-release@sha256:")
-	if rec.Runtime.Release.BuildVersion != 0 {
-		digest += "-v" + strconv.Itoa(rec.Runtime.Release.BuildVersion)
-	}
 	return "-" + digest + ":" + uid + "-" + gid
 }
 
