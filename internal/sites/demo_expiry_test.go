@@ -275,6 +275,8 @@ func TestDemoExpiryUsesReadyDeadlineAndBoundsProvisioning(t *testing.T) {
 func TestDemoExpiryDoesNotReleaseOperatorEmergency(t *testing.T) {
 	runner := &emergencyRunner{running: true}
 	m := newTestManager(t, runner)
+	m.demoCancel()
+	<-m.demoDone
 	if err := os.Mkdir(filepath.Join(m.root, "example"), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -309,6 +311,8 @@ func TestDemoExpiryDoesNotReleaseOperatorEmergency(t *testing.T) {
 func TestDemoExpiryRetriesUnconfirmedStop(t *testing.T) {
 	runner := &demoExpiryRunner{emergencyRunner: emergencyRunner{running: true, wrongLabel: true}}
 	m := newTestManager(t, runner)
+	m.demoCancel()
+	<-m.demoDone
 	if err := os.Mkdir(filepath.Join(m.root, "example"), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -337,6 +341,8 @@ func TestDemoExpiryRetriesUnconfirmedStop(t *testing.T) {
 func TestDemoExpiryRetainsFailedDeletionForRetry(t *testing.T) {
 	runner := &demoExpiryRunner{emergencyRunner: emergencyRunner{running: true}, failDown: true}
 	m := newTestManager(t, runner)
+	m.demoCancel()
+	<-m.demoDone
 	if err := os.Mkdir(filepath.Join(m.root, "example"), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -363,6 +369,8 @@ func TestDemoExpiryRetainsFailedDeletionForRetry(t *testing.T) {
 func TestDemoExpiryRechecksDeadlineBeforeFencing(t *testing.T) {
 	runner := &emergencyRunner{running: true}
 	m := newTestManager(t, runner)
+	m.demoCancel()
+	<-m.demoDone
 	if err := os.Mkdir(filepath.Join(m.root, "example"), 0700); err != nil {
 		t.Fatal(err)
 	}
