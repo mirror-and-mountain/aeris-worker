@@ -8,6 +8,7 @@ case "${AERIS_ENVIRONMENT_TYPE:-}" in
     dev|stage|production|demo) ;;
     *) echo "Invalid Aeris environment type" >&2; exit 1 ;;
 esac
+install -d -o root -g root -m 755 /run /run/sshd
 cp /etc/ssh/aeris_sshd_config /run/aeris_sshd_config
 if [ "${MEROS_ENVIRONMENT:-}" = development ] && [ "${AERIS_EDITOR_FORWARDING:-no}" = yes ]; then
     runuser -u www-data -- node /opt/aeris-editor-idle/install.js

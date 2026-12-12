@@ -18,6 +18,8 @@ type runtimeContainer struct {
 	Health  string
 }
 
+const observedRuntimeFailure = "Some site containers are unavailable or unhealthy. Inspect the site before continuing."
+
 // observeRuntimeLocked reconciles settled lifecycle records without clearing
 // failed operations or interpreting a snapshot taken during a worker mutation.
 func (m *Manager) observeRuntimeLocked(rec record) (Site, error) {
@@ -25,7 +27,9 @@ func (m *Manager) observeRuntimeLocked(rec record) (Site, error) {
 }
 
 func (m *Manager) inspectRuntimeLocked(rec record, persist bool) (Site, error) {
-	if rec.Status != "ready" && rec.Status != "stopped" && rec.Status != "removed" {
+	observedFailure := rec.Status == "failed" && rec.Error == observedRuntimeFailure &&
+		rec.Operation == "" && rec.RuntimeUpgradeID == ""
+	if rec.Status != "ready" && rec.Status != "stopped" && rec.Status != "removed" && !observedFailure {
 		return rec.Site, nil
 	}
 	if !ownedProjectName(rec.Project, rec.Slug) {
@@ -101,7 +105,7 @@ func (m *Manager) inspectRuntimeLocked(rec record, persist bool) (Site, error) {
 		site.Status = "ready"
 	default:
 		site.Status = "failed"
-		site.Error = "Some site containers are unavailable or unhealthy. Inspect the site before continuing."
+		site.Error = observedRuntimeFailure
 	}
 	if site.Status != "failed" {
 		site.Error = ""

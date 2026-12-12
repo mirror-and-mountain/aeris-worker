@@ -264,6 +264,11 @@ the database healthy immediately; later failures count normally. Existing
 environments pinned to an earlier runtime retain its templates until explicitly
 upgraded.
 
+Runtime-observed container failures are reconciled when containers recover;
+failed or uncertain worker operations still require investigation. SSH
+workspace startup fixes in newer runtimes also require an explicit runtime
+upgrade for existing environments.
+
 To test slow MariaDB startup with a locally available `mariadb:10.11` image:
 
 ```sh

@@ -140,6 +140,99 @@ func TestRuntimeStatusPersistsNonDNSFailuresDuringDNSOutage(t *testing.T) {
 	}
 }
 
+func TestRuntimeStatusRecoversObservedFailure(t *testing.T) {
+	tests := []struct {
+		name, output, want string
+	}{
+		{"healthy", healthyRuntimeJSON, "ready"},
+		{"still unhealthy", strings.Replace(healthyRuntimeJSON, `"healthy"`, `"starting"`, 1), "failed"},
+		{"stopped", `[{"Service":"wordpress","State":"exited"},{"Service":"mariadb","State":"exited"},{"Service":"dev-tools","State":"exited"}]`, "stopped"},
+		{"removed", `[]`, "removed"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			runner := &runtimeRunner{output: tt.output}
+			m := newTestManager(t, runner)
+			rec := runtimeFixture(t, m, "failed")
+			rec.Error = observedRuntimeFailure
+			if err := m.writeRecord(rec); err != nil {
+				t.Fatal(err)
+			}
+			got, err := m.Get(rec.Slug)
+			if err != nil || got.Status != tt.want {
+				t.Fatalf("Get = %#v, %v; want %s", got, err, tt.want)
+			}
+			saved, err := m.readRecord(rec.Slug)
+			if err != nil || saved.Status != tt.want || (tt.want == "failed" && saved.Error != observedRuntimeFailure) || (tt.want != "failed" && saved.Error != "") {
+				t.Fatalf("unexpected saved state: %#v, %v", saved, err)
+			}
+		})
+	}
+}
+
+func TestRuntimeStatusObservedFailureDoesNotClearOperationFences(t *testing.T) {
+	for _, field := range []string{"operation", "runtime-upgrade"} {
+		t.Run(field, func(t *testing.T) {
+			runner := &runtimeRunner{output: healthyRuntimeJSON}
+			m := newTestManager(t, runner)
+			rec := runtimeFixture(t, m, "failed")
+			rec.Error = observedRuntimeFailure
+			if field == "operation" {
+				rec.Operation = "restore"
+			} else {
+				rec.RuntimeUpgradeID = "01234567-89ab-cdef-0123-456789abcdef"
+			}
+			if err := m.writeRecord(rec); err != nil {
+				t.Fatal(err)
+			}
+			got, err := m.Get(rec.Slug)
+			if err != nil || got.Status != "failed" || runner.calls != 0 {
+				t.Fatalf("fenced failure changed: %#v, %v; inspection calls=%d", got, err, runner.calls)
+			}
+		})
+	}
+}
+
+func TestRuntimeStatusObservedFailureWaitsForManagedDNS(t *testing.T) {
+	runner := &runtimeRunner{output: healthyRuntimeJSON}
+	m := newTestManager(t, runner)
+	rec := runtimeFixture(t, m, "failed")
+	rec.Error, rec.DNSProxyEnabled = observedRuntimeFailure, true
+	if err := m.writeRecord(rec); err != nil {
+		t.Fatal(err)
+	}
+	got, err := m.Get(rec.Slug)
+	if err != nil || got.Status != "failed" {
+		t.Fatalf("DNS outage cleared failure: %#v, %v", got, err)
+	}
+	saved, err := m.readRecord(rec.Slug)
+	if err != nil || saved.Status != "failed" || saved.Error != observedRuntimeFailure {
+		t.Fatalf("DNS outage changed saved failure: %#v, %v", saved, err)
+	}
+	runner.output = strings.TrimSuffix(healthyRuntimeJSON, "]") + `,{"Service":"dns-proxy","State":"running","Health":"healthy"}]`
+	got, err = m.Get(rec.Slug)
+	if err != nil || got.Status != "ready" || got.Error != "" {
+		t.Fatalf("healthy DNS did not clear observed failure: %#v, %v", got, err)
+	}
+}
+
+func TestRuntimeStatusObservedFailureRequiresSuccessfulInspection(t *testing.T) {
+	runner := &runtimeRunner{err: errors.New("engine unavailable")}
+	m := newTestManager(t, runner)
+	rec := runtimeFixture(t, m, "failed")
+	rec.Error = observedRuntimeFailure
+	if err := m.writeRecord(rec); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Get(rec.Slug); err == nil {
+		t.Fatal("accepted a failed runtime inspection")
+	}
+	saved, err := m.readRecord(rec.Slug)
+	if err != nil || saved.Status != "failed" || saved.Error != observedRuntimeFailure {
+		t.Fatalf("inspection failure changed saved state: %#v, %v", saved, err)
+	}
+}
+
 func TestRuntimeStatusPreservesPendingAndFailedOperations(t *testing.T) {
 	for _, state := range []string{"provisioning", "operating", "purging", "purge_failed", "failed"} {
 		t.Run(state, func(t *testing.T) {

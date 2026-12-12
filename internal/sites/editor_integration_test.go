@@ -65,6 +65,8 @@ func TestEditorDockerTransport(t *testing.T) {
 	if os.Getenv("AERIS_TEST_EDITOR_DOCKER") != "1" {
 		t.Skip("set AERIS_TEST_EDITOR_DOCKER=1 for disposable Docker transport test")
 	}
+	t.Setenv("AERIS_SITE_UID", "200003")
+	t.Setenv("AERIS_SITE_GID", "200003")
 	dir, err := os.MkdirTemp(".", ".editor-integration-")
 	if err != nil {
 		t.Fatal(err)
@@ -381,7 +383,16 @@ if (result.status !== 0 || result.stdout !== "terminal-ready") {
 		if err != nil {
 			t.Fatal(err)
 		}
-		output, err := shell.CombinedOutput("set -e; node --version; npm --version; php --version | head -1; composer --version; git --version; printf 'persisted-desktop-home' > \"$HOME/editor-home-fixture\"; node -e 'const fs=require(\"node:fs\"),path=require(\"node:path\");const root=path.join(process.env.HOME,\".vscode-server/extensions\");if(!fs.readdirSync(root).some(entry=>entry.startsWith(\"mirror-and-mountain.aeris-editor-idle-\")&&fs.existsSync(path.join(root,entry,\"extension.js\"))))throw new Error(\"Desktop idle warning extension missing\");'")
+		output, err := shell.CombinedOutput(`test "$(id -u)" = 200003 && test "$(stat -c '%u:%g %a' /run /run/sshd)" = "$(printf '0:0 755\n0:0 755')"`)
+		_ = shell.Close()
+		if err != nil {
+			t.Fatalf("SSH identity or privilege-separation directory: %s %v", output, err)
+		}
+		shell, err = sshClient.NewSession()
+		if err != nil {
+			t.Fatal(err)
+		}
+		output, err = shell.CombinedOutput("set -e; node --version; npm --version; php --version | head -1; composer --version; git --version; printf 'persisted-desktop-home' > \"$HOME/editor-home-fixture\"; node -e 'const fs=require(\"node:fs\"),path=require(\"node:path\");const root=path.join(process.env.HOME,\".vscode-server/extensions\");if(!fs.readdirSync(root).some(entry=>entry.startsWith(\"mirror-and-mountain.aeris-editor-idle-\")&&fs.existsSync(path.join(root,entry,\"extension.js\"))))throw new Error(\"Desktop idle warning extension missing\");'")
 		_ = shell.Close()
 		if err != nil || !strings.Contains(string(output), "v22.") || !strings.Contains(string(output), "Composer version") {
 			t.Fatalf("SSH editor toolchain: %s %v", output, err)

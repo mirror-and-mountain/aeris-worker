@@ -28,7 +28,8 @@ USER root
 RUN apt-get update \
     && apt-get install -y --no-install-recommends openssh-server rsync bash git unzip jq util-linux \
     && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /run/sshd /home/www-data \
+    && install -d -o root -g root -m 755 /run/sshd \
+    && mkdir -p /home/www-data \
     && chown www-data:www-data /home/www-data \
     && usermod -d /home/www-data -s /bin/bash www-data \
     && passwd -d www-data \
