@@ -48,33 +48,21 @@ func privateRegularFile(path string, limit int64) ([]byte, error) {
 
 func (m *Manager) configureSiteIdentities() error {
 	startValue, endValue := os.Getenv("AERIS_SITE_ID_START"), os.Getenv("AERIS_SITE_ID_END")
-	marker := filepath.Join(m.root, siteIdentityMarker)
-	markerData, markerErr := privateRegularFile(marker, 1024)
-	if markerErr != nil && !errors.Is(markerErr, os.ErrNotExist) {
-		return markerErr
+	var start, end uint64
+	if startValue != "" || endValue != "" {
+		var e1, e2 error
+		start, e1 = strconv.ParseUint(startValue, 10, 31)
+		end, e2 = strconv.ParseUint(endValue, 10, 31)
+		if e1 != nil || e2 != nil || start < 100000 || end < start || end-start > 65535 {
+			return errors.New("set an exclusive site ID range of at most 65536 IDs starting at 100000 or higher")
+		}
 	}
-	if markerErr == nil && string(markerData) != "true" {
-		return errors.New("invalid site identity initialization marker")
-	}
-	path := filepath.Join(m.root, siteIdentityFile)
-	data, err := privateRegularFile(path, 4<<20)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	registry, uninitialized, err := readSiteIdentities(m.root, uint32(start), uint32(end))
+	if err != nil {
 		return err
 	}
-	journal, journalErr := privateRegularFile(filepath.Join(m.root, siteIdentityJournal), 4<<20)
-	if journalErr != nil && !errors.Is(journalErr, os.ErrNotExist) {
-		return journalErr
-	}
 	if startValue == "" && endValue == "" {
-		if markerErr == nil || err == nil || journalErr == nil {
-			return errors.New("site identity range is required for this worker")
-		}
 		return nil
-	}
-	start, e1 := strconv.ParseUint(startValue, 10, 31)
-	end, e2 := strconv.ParseUint(endValue, 10, 31)
-	if e1 != nil || e2 != nil || start < 100000 || end < start || end-start > 65535 {
-		return errors.New("set an exclusive site ID range of at most 65536 IDs starting at 100000 or higher")
 	}
 	if runtime.GOOS != "linux" || os.Geteuid() != 0 {
 		return errors.New("per-environment identities require a privileged Linux worker")
@@ -82,50 +70,80 @@ func (m *Manager) configureSiteIdentities() error {
 	if err := m.verifyIdentityEngine(); err != nil {
 		return err
 	}
-	if errors.Is(err, os.ErrNotExist) && errors.Is(markerErr, os.ErrNotExist) && errors.Is(journalErr, os.ErrNotExist) {
-		entries, err := os.ReadDir(m.root)
-		if err != nil {
-			return err
-		}
-		for _, entry := range entries {
-			if slugPattern.MatchString(entry.Name()) {
-				return errors.New("per-environment identities require an empty worker; remove existing environments first")
-			}
-		}
+	if uninitialized {
 		if err := writePrivateJSON(m.root, siteIdentityMarker, true); err != nil {
 			return fmt.Errorf("initialize site identity marker: %w", err)
 		}
 		if err := writePrivateJSON(m.root, siteIdentityJournal, "identity-journal-v1"); err != nil {
 			return fmt.Errorf("initialize site identity journal: %w", err)
 		}
-		registry := siteIdentityRegistry{Start: uint32(start), End: uint32(end), Next: uint32(start), Reservations: map[string]string{}}
+		registry = &siteIdentityRegistry{Start: uint32(start), End: uint32(end), Next: uint32(start), Reservations: map[string]string{}}
 		if err := writePrivateJSON(m.root, siteIdentityFile, registry); err != nil {
 			return fmt.Errorf("initialize site identities: %w", err)
 		}
-		m.identities = &registry
-		return nil
+	}
+	m.identities = registry
+	return nil
+}
+
+// readSiteIdentities verifies existing identity state without initializing it.
+func readSiteIdentities(root string, start, end uint32) (*siteIdentityRegistry, bool, error) {
+	markerData, markerErr := privateRegularFile(filepath.Join(root, siteIdentityMarker), 1024)
+	if markerErr != nil && !errors.Is(markerErr, os.ErrNotExist) {
+		return nil, false, markerErr
+	}
+	if markerErr == nil && string(markerData) != "true" {
+		return nil, false, errors.New("invalid site identity initialization marker")
+	}
+	data, err := privateRegularFile(filepath.Join(root, siteIdentityFile), 4<<20)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, false, err
+	}
+	journal, journalErr := privateRegularFile(filepath.Join(root, siteIdentityJournal), 4<<20)
+	if journalErr != nil && !errors.Is(journalErr, os.ErrNotExist) {
+		return nil, false, journalErr
+	}
+	if start == 0 && end == 0 {
+		if markerErr == nil || err == nil || journalErr == nil {
+			return nil, false, errors.New("site identity range is required for this worker")
+		}
+		return nil, false, nil
+	}
+	if start < 100000 || end < start || end > 1<<31-1 || end-start > 65535 {
+		return nil, false, errors.New("set an exclusive site ID range of at most 65536 IDs starting at 100000 or higher")
+	}
+	if errors.Is(err, os.ErrNotExist) && errors.Is(markerErr, os.ErrNotExist) && errors.Is(journalErr, os.ErrNotExist) {
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			return nil, false, err
+		}
+		for _, entry := range entries {
+			if slugPattern.MatchString(entry.Name()) {
+				return nil, false, errors.New("per-environment identities require an empty worker; remove existing environments first")
+			}
+		}
+		return nil, true, nil
 	}
 	if err != nil || markerErr != nil || journalErr != nil {
-		return errors.New("site identity registry, journal or initialization marker is missing or unsafe")
+		return nil, false, errors.New("site identity registry, journal or initialization marker is missing or unsafe")
 	}
 	var registry siteIdentityRegistry
 	if err := json.Unmarshal(data, &registry); err != nil {
-		return fmt.Errorf("decode site identities: %w", err)
+		return nil, false, fmt.Errorf("decode site identities: %w", err)
 	}
-	if registry.Start != uint32(start) || registry.End != uint32(end) || registry.Next < registry.Start ||
+	if registry.Start != start || registry.End != end || registry.Next < registry.Start ||
 		uint64(registry.Next) > uint64(registry.End)+1 || len(registry.Reservations) != int(registry.Next-registry.Start) {
-		return errors.New("site identity registry does not match its reserved range")
+		return nil, false, errors.New("site identity registry does not match its reserved range")
 	}
 	for id := registry.Start; id < registry.Next; id++ {
 		if !slugPattern.MatchString(registry.Reservations[strconv.FormatUint(uint64(id), 10)]) {
-			return errors.New("invalid site identity reservation")
+			return nil, false, errors.New("invalid site identity reservation")
 		}
 	}
 	if err := verifySiteIdentityJournal(journal, &registry); err != nil {
-		return err
+		return nil, false, err
 	}
-	m.identities = &registry
-	return nil
+	return &registry, false, nil
 }
 
 func verifySiteIdentityJournal(journal []byte, registry *siteIdentityRegistry) error {

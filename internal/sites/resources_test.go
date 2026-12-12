@@ -77,10 +77,10 @@ func TestConfiguredBudgetRespectsExistingReservations(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lock.Close()
-	if err := ValidateConfiguredBudgetLocked(lock, limits); err != nil {
+	if err := ValidateConfiguredBudgetLocked(lock, limits, 0, 0); err != nil {
 		t.Fatalf("valid budget rejected: %v", err)
 	}
-	if err := ValidateConfiguredBudgetLocked(lock, ServiceLimit{limits.CPUMillis - 1, limits.MemoryMB}); err == nil {
+	if err := ValidateConfiguredBudgetLocked(lock, ServiceLimit{limits.CPUMillis - 1, limits.MemoryMB}, 0, 0); err == nil {
 		t.Fatal("accepted a budget below existing reservations")
 	}
 	if err := os.Mkdir(filepath.Join(root, "second"), 0700); err != nil {
@@ -90,14 +90,130 @@ func TestConfiguredBudgetRespectsExistingReservations(t *testing.T) {
 	if err := manager.writeRecord(rec); err != nil {
 		t.Fatal(err)
 	}
-	if err := ValidateConfiguredBudgetLocked(lock, ServiceLimit{limits.CPUMillis * 2, limits.MemoryMB * 2}); err != nil {
+	if err := ValidateConfiguredBudgetLocked(lock, ServiceLimit{limits.CPUMillis * 2, limits.MemoryMB * 2}, 0, 0); err != nil {
 		t.Fatalf("valid budget for two environments rejected: %v", err)
 	}
 	if err := lock.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := ValidateConfiguredBudgetLocked(lock, limits); err == nil {
+	if err := ValidateConfiguredBudgetLocked(lock, limits, 0, 0); err == nil {
 		t.Fatal("accepted a released worker data lock")
+	}
+}
+
+func TestConfiguredBudgetValidatesSiteIdentities(t *testing.T) {
+	t.Setenv("AERIS_XFS_QUOTAS", "")
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "getent"), []byte("#!/bin/sh\nexit 2\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	allocation := DefaultAllocation("development")
+	limits, err := allocation.total("development")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(t *testing.T, root string, rec *record)
+		start  uint32
+		end    uint32
+		valid  bool
+	}{
+		{name: "valid", start: 540000, end: 540002, valid: true},
+		{name: "range mismatch", start: 540000, end: 540003},
+		{name: "range disabled", start: 0, end: 0},
+		{name: "missing registry", start: 540000, end: 540002, change: func(t *testing.T, root string, _ *record) {
+			if err := os.Remove(filepath.Join(root, siteIdentityFile)); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "missing marker", start: 540000, end: 540002, change: func(t *testing.T, root string, _ *record) {
+			if err := os.Remove(filepath.Join(root, siteIdentityMarker)); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "corrupt registry", start: 540000, end: 540002, change: func(t *testing.T, root string, _ *record) {
+			if err := os.WriteFile(filepath.Join(root, siteIdentityFile), []byte("{"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "mismatched journal", start: 540000, end: 540002, change: func(t *testing.T, root string, _ *record) {
+			if err := os.WriteFile(filepath.Join(root, siteIdentityJournal), []byte(siteIdentityJournalHeader), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "wrong owner", start: 540000, end: 540002, change: func(_ *testing.T, _ string, rec *record) {
+			rec.Identity.ID++
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.Chmod(root, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(filepath.Join(root, "example"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			registry := siteIdentityRegistry{Start: 540000, End: 540002, Next: 540001, Reservations: map[string]string{"540000": "example"}}
+			if err := writePrivateJSON(root, siteIdentityMarker, true); err != nil {
+				t.Fatal(err)
+			}
+			if err := writePrivateJSON(root, siteIdentityFile, registry); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, siteIdentityJournal), []byte(siteIdentityJournalHeader+"\n540000 example"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			rec := record{Site: Site{Slug: "example", Environment: "development", Resources: allocation}, Project: "example", Identity: &siteIdentity{ID: 540000}}
+			if tc.change != nil {
+				tc.change(t, root, &rec)
+			}
+			if err := (&Manager{root: root}).writeRecord(rec); err != nil {
+				t.Fatal(err)
+			}
+			lock, err := AcquireWorkerDataLock(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer lock.Close()
+			err = ValidateConfiguredBudgetLocked(lock, limits, tc.start, tc.end)
+			if (err == nil) != tc.valid {
+				t.Fatalf("budget validation returned %v, valid=%v", err, tc.valid)
+			}
+			if tc.valid {
+				if err := ValidateConfiguredBudgetLocked(lock, ServiceLimit{limits.CPUMillis, limits.MemoryMB - 1}, tc.start, tc.end); err == nil {
+					t.Fatal("accepted a budget below the isolated site's reservation")
+				}
+			}
+		})
+	}
+}
+
+func TestConfiguredBudgetDoesNotInitializeSiteIdentities(t *testing.T) {
+	t.Setenv("AERIS_XFS_QUOTAS", "")
+	root := t.TempDir()
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := AcquireWorkerDataLock(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := ValidateConfiguredBudgetLocked(lock, ServiceLimit{1000, 1024}, 540000, 540002); err != nil {
+		t.Fatalf("valid budget on an uninitialized worker rejected: %v", err)
+	}
+	for _, name := range []string{siteIdentityMarker, siteIdentityFile, siteIdentityJournal} {
+		if _, err := os.Lstat(filepath.Join(root, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("budget validation changed identity state %s: %v", name, err)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(root, "example"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateConfiguredBudgetLocked(lock, ServiceLimit{1000, 1024}, 540000, 540002); err == nil {
+		t.Fatal("accepted a populated worker without identity state")
 	}
 }
 

@@ -124,7 +124,8 @@ aeris run
 On Linux, `configure` requires root (for example `sudo aeris configure ...`);
 on macOS, run it as the signed-in user without sudo. The command refuses to
 race an active worker or update,
-checks host capacity and existing reservations, and retains unrelated settings.
+checks host capacity and existing reservations, verifies configured environment
+identity state, and retains unrelated settings.
 If disk quotas are enabled, run configuration with the same `AERIS_XFS_*` and
 `AERIS_HOST_DISK_MB` settings as the service so reservations can be checked.
 Configuration does not restart the worker automatically; a failed change

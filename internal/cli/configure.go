@@ -104,7 +104,7 @@ func runConfigure(ctx context.Context, args []string, stdout, stderr io.Writer) 
 			fmt.Fprintf(stderr, "Error configuring site resources: %v\n", err)
 			return 1
 		}
-		if err := sites.ValidateConfiguredBudgetLocked(lock, resources.ServiceLimit); err != nil {
+		if err := sites.ValidateConfiguredBudgetLocked(lock, resources.ServiceLimit, config.SiteIDStart, config.SiteIDEnd); err != nil {
 			fmt.Fprintf(stderr, "Error checking existing reservations: %v\n", err)
 			return 1
 		}

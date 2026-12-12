@@ -189,9 +189,13 @@ type quotaBackend interface {
 }
 
 // ValidateConfiguredBudgetLocked checks existing reservations while the worker is stopped.
-func ValidateConfiguredBudgetLocked(lock *WorkerDataLock, budget ServiceLimit) (err error) {
+func ValidateConfiguredBudgetLocked(lock *WorkerDataLock, budget ServiceLimit, siteIDStart, siteIDEnd uint32) (err error) {
 	if lock == nil || lock.file == nil {
 		return errors.New("a live worker data lock is required")
+	}
+	identities, _, err := readSiteIdentities(lock.root, siteIDStart, siteIDEnd)
+	if err != nil {
+		return fmt.Errorf("inspect site identity state: %w", err)
 	}
 	quota, diskBudget, err := configureDiskQuota(lock.root)
 	if err != nil {
@@ -200,7 +204,7 @@ func ValidateConfiguredBudgetLocked(lock *WorkerDataLock, budget ServiceLimit) (
 	if quota != nil {
 		defer func() { err = errors.Join(err, quota.close()) }()
 	}
-	manager := &Manager{root: lock.root, hostBudget: budget, quota: quota, diskBudgetMB: diskBudget}
+	manager := &Manager{root: lock.root, hostBudget: budget, quota: quota, diskBudgetMB: diskBudget, identities: identities}
 	status, err := manager.resourceStatusLocked()
 	if err != nil {
 		return fmt.Errorf("inspect existing reservations: %w", err)
