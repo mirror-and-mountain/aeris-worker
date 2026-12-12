@@ -65,6 +65,13 @@ func TestRunUnknownCommand(t *testing.T) {
 	}
 }
 
+func TestDNSProxyRejectsArguments(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if code := Run(context.Background(), []string{"dns-proxy", "unexpected"}, &stdout, &stderr); code != 2 || !strings.Contains(stderr.String(), "takes no arguments") {
+		t.Fatalf("unexpected DNS proxy argument was accepted: %d %q", code, stderr.String())
+	}
+}
+
 func TestServeRequiresToken(t *testing.T) {
 	t.Setenv("AERIS_API_TOKEN", "")
 	var stdout, stderr bytes.Buffer

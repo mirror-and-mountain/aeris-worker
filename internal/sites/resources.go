@@ -58,6 +58,8 @@ type ResourceAllocation struct {
 	DiskMB    int64        `json:"disk_mb"`
 }
 
+var dnsProxyResourceLimit = ServiceLimit{100, 64}
+
 func (a *ResourceAllocation) UnmarshalJSON(data []byte) error {
 	type allocation ResourceAllocation
 	var decoded allocation
@@ -151,8 +153,12 @@ func reservationCredit(rec record) (ReservationCredit, error) {
 	if err != nil {
 		return ReservationCredit{}, err
 	}
-	if environment != "production" && rec.ConfirmedStopped && (rec.Status == "stopped" || rec.Status == "removed") {
+	stopped := environment != "production" && rec.ConfirmedStopped && (rec.Status == "stopped" || rec.Status == "removed")
+	if stopped {
 		total = ServiceLimit{}
+	} else if rec.DNSProxyEnabled {
+		total.CPUMillis += dnsProxyResourceLimit.CPUMillis
+		total.MemoryMB += dnsProxyResourceLimit.MemoryMB
 	}
 	return ReservationCredit{total.CPUMillis, total.MemoryMB, allocation.DiskMB}, nil
 }
@@ -349,6 +355,10 @@ func (m *Manager) admitStartLocked(rec record) error {
 	if err != nil {
 		return err
 	}
+	if rec.DNSProxyEnabled {
+		need.CPUMillis += dnsProxyResourceLimit.CPUMillis
+		need.MemoryMB += dnsProxyResourceLimit.MemoryMB
+	}
 	return m.checkCapacity(status, ServiceLimit{need.CPUMillis - credit.CPUMillis, need.MemoryMB - credit.MemoryMB}, 0)
 }
 
@@ -377,6 +387,10 @@ func (m *Manager) UpdateResources(slug string, allocation ResourceAllocation) (S
 	next, err := allocation.total(rec.Environment)
 	if err != nil {
 		return Site{}, err
+	}
+	if rec.DNSProxyEnabled {
+		next.CPUMillis += dnsProxyResourceLimit.CPUMillis
+		next.MemoryMB += dnsProxyResourceLimit.MemoryMB
 	}
 	if allocation.DiskMB != rec.Resources.DiskMB && (allocation.DiskMB == 0 || rec.Resources.DiskMB == 0) {
 		return Site{}, fmt.Errorf("%w: switching between quota-backed and unlimited storage requires migration", ErrConflict)

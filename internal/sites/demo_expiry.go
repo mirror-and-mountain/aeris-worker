@@ -91,7 +91,7 @@ func (m *Manager) checkDemoExpiries(ctx context.Context, now time.Time) {
 		if !entry.IsDir() || !slugPattern.MatchString(entry.Name()) {
 			continue
 		}
-		rec, err := m.emergencyRecord(entry.Name())
+		rec, err := m.emergencyStopRecord(entry.Name())
 		if errors.Is(err, ErrNotFound) || errors.Is(err, os.ErrNotExist) {
 			continue
 		}

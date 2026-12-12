@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -17,7 +20,17 @@ func TestDockerNativeEnvironmentSyncSmoke(t *testing.T) {
 	}
 	t.Setenv("AERIS_SITE_UID", "33")
 	t.Setenv("AERIS_SITE_GID", "33")
+	identityMode := os.Getenv("AERIS_TEST_IDENTITY_SYNC") == "1"
+	if identityMode {
+		requireIdentityTestHost(t)
+		t.Setenv("AERIS_SITE_ID_START", "540300")
+		t.Setenv("AERIS_SITE_ID_END", "540301")
+	}
 	templates, err := filepath.Abs("../../deploy/wordpress")
+	if err != nil {
+		t.Fatal(err)
+	}
+	suffix, err := randomHex(6)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -29,11 +42,33 @@ func TestDockerNativeEnvironmentSyncSmoke(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(scratch); err != nil {
+			t.Errorf("remove disposable sync data: %v", err)
+		}
+	})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
-	m, err := newManager(ctx, filepath.Join(scratch, "worker"), templates, "docker", commandRunner{})
+	image := "aeris-native-sync-smoke-" + suffix + ":test"
+	runner := &runtimeSmokeRunner{dockerfile: "Dockerfile", image: image, devImage: "aeris-native-sync-dev-" + suffix + ":test"}
+	if identityMode {
+		base := os.Getenv("AERIS_DOCKER_IDENTITY_RUNTIME_IMAGE")
+		if base == "" {
+			base = "aeris-site-runtime:33-33"
+		}
+		if err := exec.Command("docker", "image", "inspect", base).Run(); err != nil {
+			t.Fatalf("identity sync smoke requires locally available image %s: %v", base, err)
+		}
+		dockerfile := filepath.Join(scratch, "Dockerfile")
+		content := fmt.Sprintf("FROM %s AS runtime\nUSER root\nARG WWW_UID\nARG WWW_GID\nRUN docker-php-serversideup-set-id www-data ${WWW_UID}:${WWW_GID} && docker-php-serversideup-set-file-permissions --owner ${WWW_UID}:${WWW_GID}\nUSER www-data\n", base)
+		if err := os.WriteFile(dockerfile, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		runner.dockerfile = dockerfile
+		runner.image, runner.devImage, runner.perIdentityImages = "aeris-native-sync-smoke-"+suffix, "aeris-native-sync-dev-"+suffix, true
+	}
+	m, err := newManager(ctx, filepath.Join(scratch, "worker"), templates, "docker", runner)
 	if err != nil {
-		_ = os.RemoveAll(scratch)
 		t.Fatal(err)
 	}
 	m.checkReady = func(context.Context, record) error { return nil }
@@ -50,11 +85,24 @@ func TestDockerNativeEnvironmentSyncSmoke(t *testing.T) {
 		if err := m.Close(); err != nil {
 			t.Error(err)
 		}
-		if err := os.RemoveAll(scratch); err != nil {
-			t.Errorf("remove disposable sync data: %v", err)
+		images := []string{image}
+		if identityMode {
+			images = []string{runner.image + ":540300-540300", runner.image + ":540301-540301"}
+		}
+		for _, name := range images {
+			if err := exec.Command("docker", "image", "inspect", name).Run(); err == nil {
+				if output, err := exec.Command("docker", "image", "rm", name).CombinedOutput(); err != nil {
+					t.Errorf("remove disposable native sync image: %v: %s", err, output)
+				}
+			}
 		}
 	})
 
+	allocation, err := DefaultAllocation("production").total("production")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.hostBudget = ServiceLimit{CPUMillis: 2 * allocation.CPUMillis, MemoryMB: 2 * allocation.MemoryMB}
 	for _, spec := range []struct {
 		slug, environment, parent, siteURL string
 	}{
@@ -66,8 +114,14 @@ func TestDockerNativeEnvironmentSyncSmoke(t *testing.T) {
 			t.Fatal(err)
 		}
 		rec := record{
-			Site:    Site{Slug: spec.slug, ThemeSlug: "theme", Environment: spec.environment, SourceSiteSlug: spec.parent, URL: spec.siteURL, Status: "ready"},
+			Site:    Site{Slug: spec.slug, ThemeSlug: "theme", Environment: spec.environment, SourceSiteSlug: spec.parent, URL: spec.siteURL, Status: "ready", Resources: DefaultAllocation(spec.environment)},
 			Project: "aeris-" + spec.slug + "-" + suffix, DBPassword: "disposable-db-password", RootPassword: "disposable-root-password",
+		}
+		if identityMode {
+			rec.Identity, err = m.reserveSiteIdentity(rec.Slug)
+			if err != nil {
+				t.Fatal(err)
+			}
 		}
 		public := filepath.Join(m.root, rec.Slug, "files", "public")
 		if err := os.MkdirAll(public, 0777); err != nil {
@@ -80,6 +134,11 @@ func TestDockerNativeEnvironmentSyncSmoke(t *testing.T) {
 			t.Fatal(err)
 		}
 		records = append(records, rec)
+		if identityMode {
+			if err := m.runSyncCommand(ctx, rec, m.siteFilesOwnershipArgs(rec, "/var/www/html", true), nil); err != nil {
+				t.Fatalf("prepare identity-owned site files: %v", err)
+			}
+		}
 		if err := m.runLifecycle(rec, []string{"up", "-d", "--wait", "mariadb", "wordpress"}); err != nil {
 			t.Fatalf("start disposable database and WordPress services: %v", err)
 		}
@@ -92,6 +151,10 @@ wp core install --path=/var/www/html/public --url="$1" --title=Smoke --admin_use
 		var output strings.Builder
 		if err := m.runner.Run(ctx, m.engine, args, m.environment(rec, Request{}), &output); err != nil {
 			t.Fatalf("install disposable WordPress site: %v: %s", err, output.String())
+		}
+		args = m.siteComposeArgs(rec, "exec", "-T", "wordpress", "sh", "-c", "test ! -e /run/meros-sync/id")
+		if err := m.runner.Run(ctx, m.engine, args, m.environment(rec, Request{}), nil); err != nil {
+			t.Fatalf("unexpected sync identity in %s: %v", rec.Slug, err)
 		}
 	}
 	source := records[1]
@@ -112,6 +175,16 @@ wp core install --path=/var/www/html/public --url="$1" --title=Smoke --admin_use
 	if err != nil || status.State != "succeeded" {
 		log, _ := os.ReadFile(filepath.Join(m.root, "smoke-root", "sync.log"))
 		t.Fatalf("native database sync = %#v %v\n%s", status, err, log)
+	}
+	for _, rec := range records {
+		current, err := m.readRecord(rec.Slug)
+		if err != nil || current.SyncNetwork != "" {
+			t.Fatalf("unexpected sync network in %s: %q %v", rec.Slug, current.SyncNetwork, err)
+		}
+		args := m.siteComposeArgs(current, "exec", "-T", "wordpress", "sh", "-c", "test ! -e /run/meros-sync/id")
+		if err := m.runner.Run(ctx, m.engine, args, m.environment(current, Request{}), nil); err != nil {
+			t.Fatalf("sync provisioned an identity in %s: %v", rec.Slug, err)
+		}
 	}
 	target := records[0]
 	args := m.siteComposeArgs(target, "exec", "-T", "wordpress", "wp", "--path=/var/www/html/public", "option", "get", "sync_serialized", "--format=json")
@@ -176,6 +249,16 @@ wp core install --path=/var/www/html/public --url="$1" --title=Smoke --admin_use
 		dir := filepath.Join(m.root, target.Slug, "files", "public", "wp-content", filepath.FromSlash(relative))
 		if marker, err := os.ReadFile(filepath.Join(dir, "sync-marker.txt")); err != nil || string(marker) != source.Slug+"-"+name {
 			t.Fatalf("selected %s tree was not copied: %q (%v)", name, marker, err)
+		}
+		if identityMode {
+			info, err := os.Stat(filepath.Join(dir, "sync-marker.txt"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			stat, ok := info.Sys().(*syscall.Stat_t)
+			if !ok || stat.Uid != target.Identity.ID || stat.Gid != target.Identity.ID {
+				t.Fatalf("synced %s is not owned by destination %s", name, strconv.FormatUint(uint64(target.Identity.ID), 10))
+			}
 		}
 	}
 	wp(source, "option", "update", "untouched_option", "stage-database")

@@ -172,6 +172,38 @@ func TestEmergencyStopDoesNotDependOnRetainedRuntimeFiles(t *testing.T) {
 	}
 }
 
+func TestEmergencyStopDoesNotDependOnIdentityRegistry(t *testing.T) {
+	for _, missing := range []string{"registry", "journal"} {
+		t.Run(missing, func(t *testing.T) {
+			runner := &emergencyRunner{running: true}
+			m := newTestManager(t, runner)
+			if err := os.Mkdir(filepath.Join(m.root, "example"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			m.identities = &siteIdentityRegistry{Start: 540000, End: 540000, Next: 540001, Reservations: map[string]string{"540000": "example"}}
+			if err := writePrivateJSON(m.root, siteIdentityMarker, true); err != nil {
+				t.Fatal(err)
+			}
+			if missing == "journal" {
+				if err := writePrivateJSON(m.root, siteIdentityFile, m.identities); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rec := record{Site: Site{Slug: "example", Environment: "production", Status: "ready"},
+				Project: "aeris-example-012345abcdef", Identity: &siteIdentity{ID: 540000}}
+			if err := m.writeRecord(rec); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.readRecord("example"); err == nil {
+				t.Fatalf("missing identity %s was accepted for normal operations", missing)
+			}
+			if err := m.EmergencyStop("example", "example"); err != nil || runner.running {
+				t.Fatalf("emergency stop could not stop owned containers: %v", err)
+			}
+		})
+	}
+}
+
 func TestEmergencyStopCancelsProvisioningBeforeRecordExists(t *testing.T) {
 	m := newTestManager(t, &emergencyRunner{})
 	op, err := m.emergency.begin(context.Background(), "example")

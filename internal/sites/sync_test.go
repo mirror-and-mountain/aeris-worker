@@ -1,15 +1,13 @@
 package sites
 
 import (
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
-func TestSameWorkerThemeCopyAndManagedConfiguration(t *testing.T) {
+func TestSameWorkerThemeCopy(t *testing.T) {
 	runner := &sshRunner{}
 	m := newTestManager(t, runner)
 	root := validRequest(t)
@@ -48,23 +46,6 @@ func TestSameWorkerThemeCopyAndManagedConfiguration(t *testing.T) {
 	}
 	if err := m.Purge(root.Slug, root.Slug); !errors.Is(err, ErrConflict) {
 		t.Fatalf("root deleted before child: %v", err)
-	}
-	status, err := m.ConfigureEnvironments(root.Slug, EnvironmentConfigRequest{SyncTemplates: json.RawMessage(`{"development_to_staging":{"theme":true}}`)})
-	if err != nil || !status.Configured || len(status.Environments) != 2 || len(status.Pending) != 0 {
-		t.Fatalf("configure = %#v %v", status, err)
-	}
-	data, err := os.ReadFile(filepath.Join(m.root, child.Slug, "sync-input", "environments.json"))
-	if err != nil || !strings.Contains(string(data), `"environment":"development"`) || !strings.Contains(string(data), `"known_hosts":"/run/meros-sync/known_hosts"`) {
-		t.Fatalf("managed config: %s, %v", data, err)
-	}
-	key := testPublicKey(t)
-	sshStatus, err := m.ConfigureSSH(child.Slug, SSHRequest{PublicKeys: []string{key}})
-	if err != nil || len(sshStatus.Fingerprints) != 2 {
-		t.Fatalf("managed key lost on human key replacement: %#v %v", sshStatus, err)
-	}
-	auth, err := os.ReadFile(filepath.Join(m.root, child.Slug, "ssh", "authorized_keys"))
-	if err != nil || !strings.Contains(string(auth), key) || strings.Count(strings.TrimSpace(string(auth)), "\n") != 1 {
-		t.Fatal("human and managed keys were not both enrolled")
 	}
 }
 

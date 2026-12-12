@@ -56,8 +56,6 @@ type EnvironmentSyncStatus struct {
 	OperationID string  `json:"operation_id"`
 	State       string  `json:"state"`
 	Error       *string `json:"error"`
-	// Kept for API compatibility. Native sync never changes SSH configuration.
-	SSHRestored bool `json:"ssh_restored"`
 }
 
 type portalSyncOperation struct {
@@ -79,7 +77,6 @@ type portalSyncOperation struct {
 	CancelRequested     bool                     `json:"cancel_requested,omitempty"`
 	CanceledBeforeStart bool                     `json:"canceled_before_start,omitempty"`
 	Resolved            bool                     `json:"resolved,omitempty"`
-	Legacy              bool                     `json:"legacy,omitempty"`
 }
 
 type portalSyncRun struct {
@@ -201,12 +198,12 @@ func (m *Manager) readSyncOperation(id string) (portalSyncOperation, error) {
 	if op.SafetyBackupID != "" && (op.Mode != "distributed" || op.Role != "destination" || !operationIDPattern.MatchString(op.SafetyBackupID)) {
 		return op, errors.New("invalid sync safety backup")
 	}
-	if !op.Legacy && !op.CanceledBeforeStart {
+	if !op.CanceledBeforeStart {
 		if !slugPattern.MatchString(op.SourceSlug) || !slugPattern.MatchString(op.DestinationSlug) ||
 			validateSyncSelection(op.Selection) != nil {
 			return op, errors.New("invalid sync operation endpoints or selection")
 		}
-	} else if !op.Legacy && (!op.CancelRequested || op.State != "failed" || op.SourceSlug != "" || op.DestinationSlug != "") {
+	} else if !op.CancelRequested || op.State != "failed" || op.SourceSlug != "" || op.DestinationSlug != "" {
 		return op, errors.New("invalid sync cancellation tombstone")
 	}
 	switch op.State {
@@ -420,7 +417,7 @@ func (m *Manager) CancelEnvironmentSync(root, id string, req EnvironmentSyncCanc
 		}
 		message := "Environment synchronization was canceled before it started; it will not be run."
 		op = portalSyncOperation{
-			EnvironmentSyncStatus: EnvironmentSyncStatus{OperationID: id, State: "failed", Error: &message, SSHRestored: true},
+			EnvironmentSyncStatus: EnvironmentSyncStatus{OperationID: id, State: "failed", Error: &message},
 			Root:                  root, Source: req.Source, Destination: req.Destination, CancelRequested: true, CanceledBeforeStart: true,
 		}
 		if err := m.writeSyncOperation(op); err != nil {
@@ -440,7 +437,6 @@ func (m *Manager) CancelEnvironmentSync(root, id string, req EnvironmentSyncCanc
 	if op.State == "succeeded" || op.State == "failed" {
 		if op.State == "failed" && !op.CanceledBeforeStart && !op.Resolved && !req.RetainFence {
 			op.Resolved = true
-			op.SSHRestored = true
 			if err := m.writeSyncOperation(op); err != nil {
 				return EnvironmentSyncStatus{}, err
 			}
@@ -482,7 +478,6 @@ func (m *Manager) RestoreEnvironmentSync(root, id string) (EnvironmentSyncStatus
 		return op.EnvironmentSyncStatus, nil
 	}
 	op.Resolved = true
-	op.SSHRestored = true
 	if err := m.writeSyncOperation(op); err != nil {
 		return EnvironmentSyncStatus{}, err
 	}
@@ -518,9 +513,6 @@ func (m *Manager) StartEnvironmentSync(rootSlug string, req EnvironmentSyncReque
 	if err == nil {
 		if prior.Mode != "" {
 			return EnvironmentSyncStatus{}, fmt.Errorf("%w: operation ID belongs to another synchronization", ErrConflict)
-		}
-		if prior.Legacy {
-			return EnvironmentSyncStatus{}, fmt.Errorf("%w: legacy synchronization requires manual recovery; submit a new operation ID", ErrConflict)
 		}
 		if prior.Root != rootSlug || prior.Source != req.Source || prior.Destination != req.Destination ||
 			(!prior.CanceledBeforeStart && !reflect.DeepEqual(prior.Selection, req.Selection)) {
@@ -577,7 +569,7 @@ func (m *Manager) StartEnvironmentSync(rootSlug string, req EnvironmentSyncReque
 		}
 	}
 	op := portalSyncOperation{
-		EnvironmentSyncStatus: EnvironmentSyncStatus{OperationID: req.OperationID, State: "queued", SSHRestored: true},
+		EnvironmentSyncStatus: EnvironmentSyncStatus{OperationID: req.OperationID, State: "queued"},
 		Root:                  rootSlug, Source: req.Source, Destination: req.Destination,
 		SourceSlug: source.Slug, DestinationSlug: destination.Slug, Selection: req.Selection, Phase: "queued",
 	}
@@ -639,7 +631,6 @@ func (m *Manager) runEnvironmentSync(ctx context.Context, run *portalSyncRun, so
 	} else {
 		run.op.State, run.op.Error, run.op.Phase = "succeeded", nil, "complete"
 	}
-	run.op.SSHRestored = true
 	if writeErr := m.writeSyncOperation(run.op); writeErr != nil {
 		run.cancel = nil
 		return
@@ -1011,9 +1002,7 @@ func (m *Manager) syncSelectedDirectoriesFrom(ctx context.Context, sourceContent
 	for _, item := range applied {
 		destinationRelative := strings.TrimPrefix(item.destination, filepath.Join(m.root, destination.Slug, "files"))
 		destinationRelative = filepath.ToSlash(destinationRelative)
-		uid, gid := m.runtimeIDs(destination)
-		chownArgs := []string{"run", "--rm", "--no-deps", "--user", "0", "--entrypoint", "chown", "wordpress", "-R",
-			uid + ":" + gid, "/var/www/html" + destinationRelative}
+		chownArgs := m.siteFilesOwnershipArgs(destination, "/var/www/html"+destinationRelative, false)
 		if err := m.runSyncCommand(ctx, destination, chownArgs, io.Discard); err != nil {
 			return fmt.Errorf("set destination %s ownership: %w", item.name, errors.Join(err, rollback()))
 		}
@@ -1354,16 +1343,13 @@ func (m *Manager) recoverPortalSyncs() error {
 			continue
 		}
 		id := strings.TrimSuffix(entry.Name(), ".json")
-		if err := m.migrateLegacySyncOperation(id); err != nil {
-			return err
-		}
 		op, err := m.readSyncOperation(id)
 		if err != nil {
 			return fmt.Errorf("read environment sync journal %s: %w", id, err)
 		}
 		if op.State == "queued" || op.State == "running" {
 			message := "Worker restarted during environment synchronization; data work was not retried. Inspect the destination and its safety backup."
-			op.State, op.Error, op.SSHRestored = "failed", &message, true
+			op.State, op.Error = "failed", &message
 			if err := m.writeSyncOperation(op); err != nil {
 				return err
 			}
@@ -1385,9 +1371,6 @@ func (m *Manager) recoverPortalSyncs() error {
 			}
 			m.syncRuns[op.Root] = &portalSyncRun{op: op}
 		}
-		if err := errors.Join(removeSyncFile(m.syncOperationPath(id, ".key")), removeSyncFile(m.syncOperationPath(id, ".known_hosts"))); err != nil {
-			return fmt.Errorf("remove legacy sync identity material: %w", err)
-		}
 		work := m.syncOperationPath(id, ".work")
 		if err := os.RemoveAll(work); err != nil {
 			return err
@@ -1405,61 +1388,4 @@ func (m *Manager) recoverPortalSyncs() error {
 		}
 	}
 	return nil
-}
-
-func (m *Manager) migrateLegacySyncOperation(id string) error {
-	path := m.syncOperationPath(id, ".json")
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 64<<10 {
-		return errors.New("invalid legacy environment sync journal")
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &fields); err != nil {
-		return err
-	}
-	if _, current := fields["selection"]; current {
-		return nil
-	}
-	var legacy struct {
-		OperationID         string  `json:"operation_id"`
-		State               string  `json:"state"`
-		Error               *string `json:"error"`
-		SSHRestored         bool    `json:"ssh_restored"`
-		Root                string  `json:"root"`
-		Source              string  `json:"source"`
-		Destination         string  `json:"destination"`
-		SourceSlug          string  `json:"source_slug"`
-		DestinationSlug     string  `json:"destination_slug"`
-		CancelRequested     bool    `json:"cancel_requested"`
-		CanceledBeforeStart bool    `json:"canceled_before_start"`
-	}
-	if err := json.Unmarshal(data, &legacy); err != nil || legacy.OperationID != strings.ToLower(id) ||
-		!slugPattern.MatchString(legacy.Root) || !validEnvironment(legacy.Source) ||
-		!validEnvironment(legacy.Destination) || legacy.Source == legacy.Destination {
-		return errors.New("invalid legacy environment sync journal; inspect worker state before upgrade recovery")
-	}
-	state := legacy.State
-	if state != "succeeded" {
-		state = "failed"
-	}
-	message := legacy.Error
-	if state == "failed" {
-		message = stringPointer("Legacy environment synchronization was not resumed after upgrade. Inspect the destination and its safety backup before releasing the group.")
-	}
-	op := portalSyncOperation{
-		EnvironmentSyncStatus: EnvironmentSyncStatus{OperationID: strings.ToLower(id), State: state, Error: message, SSHRestored: legacy.SSHRestored},
-		Root:                  legacy.Root, Source: legacy.Source, Destination: legacy.Destination,
-		SourceSlug: legacy.SourceSlug, DestinationSlug: legacy.DestinationSlug,
-		CancelRequested: legacy.CancelRequested, CanceledBeforeStart: legacy.CanceledBeforeStart,
-		Mutated:  state == "failed" && !legacy.CanceledBeforeStart,
-		Resolved: legacy.CanceledBeforeStart || state == "succeeded", Legacy: true,
-	}
-	if err := m.writeSyncOperation(op); err != nil {
-		return err
-	}
-	return errors.Join(removeSyncFile(m.syncOperationPath(id, ".key")), removeSyncFile(m.syncOperationPath(id, ".known_hosts")))
 }

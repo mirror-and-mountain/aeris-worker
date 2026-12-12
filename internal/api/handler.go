@@ -31,10 +31,7 @@ type SiteService interface {
 	ConfigureSSH(string, sites.SSHRequest) (sites.SSHStatus, error)
 	DisableSSH(string) (sites.SSHStatus, error)
 	ReleaseManagedIngress(string, string, bool) error
-	ConfigureEnvironments(string, sites.EnvironmentConfigRequest) (sites.EnvironmentConfigStatus, error)
 	UpdateWordPressAddress(string, string, string) (sites.Site, error)
-	AutomationSSHStatus(string) (sites.AutomationSSHStatus, error)
-	ConfigureAutomationSSH(string, sites.AutomationSSHRequest) (sites.AutomationSSHStatus, error)
 	StartEnvironmentSync(string, sites.EnvironmentSyncRequest) (sites.EnvironmentSyncStatus, error)
 	EnvironmentSyncStatus(string, string) (sites.EnvironmentSyncStatus, error)
 	RestoreEnvironmentSync(string, string) (sites.EnvironmentSyncStatus, error)
@@ -810,37 +807,6 @@ func NewHandlerWithGate(token string, service SiteService, updater WorkerUpdateS
 		}
 		writeJSON(w, http.StatusOK, result)
 	}))
-	mux.HandleFunc("GET /v1/sites/{slug}/ssh/automation", authorized(func(w http.ResponseWriter, r *http.Request) {
-		if service == nil {
-			http.Error(w, "Site service unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		result, err := service.AutomationSSHStatus(r.PathValue("slug"))
-		if err != nil {
-			siteError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, result)
-	}))
-	mux.HandleFunc("PUT /v1/sites/{slug}/ssh/automation", authorized(func(w http.ResponseWriter, r *http.Request) {
-		if service == nil {
-			http.Error(w, "Site service unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		var request sites.AutomationSSHRequest
-		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
-		decoder.DisallowUnknownFields()
-		if decoder.Decode(&request) != nil || decoder.Decode(&struct{}{}) != io.EOF {
-			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
-			return
-		}
-		result, err := service.ConfigureAutomationSSH(r.PathValue("slug"), request)
-		if err != nil {
-			siteError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, result)
-	}))
 	mux.HandleFunc("POST /v1/sites/{slug}/backups", authorized(func(w http.ResponseWriter, r *http.Request) {
 		backups, ok := service.(backupService)
 		if !ok {
@@ -1196,29 +1162,6 @@ func NewHandlerWithGate(token string, service SiteService, updater WorkerUpdateS
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "released"})
-	}))
-	mux.HandleFunc("PUT /v1/sites/{slug}/environment-config", authorized(func(w http.ResponseWriter, r *http.Request) {
-		if service == nil {
-			http.Error(w, "Site service unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		var request sites.EnvironmentConfigRequest
-		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 70<<10))
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&request); err != nil {
-			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
-			return
-		}
-		if err := decoder.Decode(&struct{}{}); err != io.EOF {
-			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
-			return
-		}
-		result, err := service.ConfigureEnvironments(r.PathValue("slug"), request)
-		if err != nil {
-			siteError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, result)
 	}))
 	mux.HandleFunc("POST /v1/sites/{slug}/address", authorized(func(w http.ResponseWriter, r *http.Request) {
 		if service == nil {

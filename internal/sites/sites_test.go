@@ -168,6 +168,7 @@ func TestCreateProvisionAndProtectCredentials(t *testing.T) {
 		t.Fatalf("administrator password was not confined to setup environment")
 	}
 	if !contains(runner.args[0], "chown") || !contains(runner.args[0], m.siteUID+":"+m.siteGID) ||
+		!contains(runner.args[0], "CHOWN") || !contains(runner.args[0], "DAC_OVERRIDE") ||
 		!contains(runner.args[1], "setup") {
 		t.Fatalf("site ownership was not prepared before setup: %v", runner.args)
 	}
@@ -390,6 +391,19 @@ func TestSiteOwnershipIDsAreValidated(t *testing.T) {
 	env := m.environment(record{}, Request{})
 	if !contains(env, "SITE_UID=501") || !contains(env, "SITE_GID=20") {
 		t.Fatal("configured site ownership was not passed to Compose")
+	}
+	managed := m.environment(record{
+		Site:    Site{Slug: "example"},
+		Project: "aeris-example-012345abcdef",
+	}, Request{})
+	for _, value := range []string{
+		"AERIS_NETWORK_NAME=aeris-example-012345abcdef-net",
+		"AERIS_NETWORK_BRIDGE=aeris012345abcd",
+		"AERIS_CONTAINER_RUNTIME=runc",
+	} {
+		if !contains(managed, value) {
+			t.Errorf("managed Compose environment missing %q", value)
+		}
 	}
 	for _, invalid := range []string{"0", "-1", "invalid"} {
 		t.Setenv("AERIS_SITE_UID", invalid)

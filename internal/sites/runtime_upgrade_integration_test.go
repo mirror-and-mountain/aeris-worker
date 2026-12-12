@@ -10,29 +10,48 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/mirror-and-mountain/aeris-worker/internal/runtimerelease"
 )
 
 type runtimeSmokeRunner struct {
-	dockerfile, image, devImage, targetDB string
-	releaseReference                      string
-	releaseArchive                        []byte
-	failTarget                            bool
+	dockerfile, image, devImage, setupImage, targetDB string
+	releaseReference                                  string
+	releaseArchive                                    []byte
+	failTarget                                        bool
+	perIdentityImages                                 bool
 }
 
 func (r *runtimeSmokeRunner) environment(env []string) []string {
 	result := append([]string(nil), env...)
+	image, devImage, setupImage := r.image, r.devImage, r.setupImage
+	if r.perIdentityImages {
+		var uid, gid string
+		for _, value := range result {
+			if strings.HasPrefix(value, "SITE_UID=") {
+				uid = strings.TrimPrefix(value, "SITE_UID=")
+			} else if strings.HasPrefix(value, "SITE_GID=") {
+				gid = strings.TrimPrefix(value, "SITE_GID=")
+			}
+		}
+		image += ":" + uid + "-" + gid
+		devImage += ":" + uid + "-" + gid
+		setupImage += ":" + uid + "-" + gid
+	}
 	for i, value := range result {
 		switch {
 		case strings.HasPrefix(value, "AERIS_RUNTIME_DOCKERFILE="):
 			result[i] = "AERIS_RUNTIME_DOCKERFILE=" + r.dockerfile
 		case strings.HasPrefix(value, "AERIS_WORDPRESS_IMAGE="):
-			result[i] = "AERIS_WORDPRESS_IMAGE=" + r.image
+			result[i] = "AERIS_WORDPRESS_IMAGE=" + image
 		case strings.HasPrefix(value, "AERIS_DEV_TOOLS_IMAGE="):
-			result[i] = "AERIS_DEV_TOOLS_IMAGE=" + r.devImage
+			result[i] = "AERIS_DEV_TOOLS_IMAGE=" + devImage
+		case strings.HasPrefix(value, "AERIS_SETUP_IMAGE=") && r.setupImage != "":
+			result[i] = "AERIS_SETUP_IMAGE=" + setupImage
 		}
 	}
 	return result
@@ -71,8 +90,14 @@ func TestDockerRuntimeUpgradeSmoke(t *testing.T) {
 	}
 	t.Setenv("AERIS_SITE_UID", "33")
 	t.Setenv("AERIS_SITE_GID", "33")
-	t.Setenv("AERIS_HOST_CPU_MILLIS", "6500")
-	t.Setenv("AERIS_HOST_MEMORY_MB", "6500")
+	t.Setenv("AERIS_HOST_CPU_MILLIS", "")
+	t.Setenv("AERIS_HOST_MEMORY_MB", "")
+	identityMode := os.Getenv("AERIS_TEST_IDENTITY_UPGRADE") == "1"
+	if identityMode {
+		requireIdentityTestHost(t)
+		t.Setenv("AERIS_SITE_ID_START", "540400")
+		t.Setenv("AERIS_SITE_ID_END", "540400")
+	}
 	digest := func(image string) string {
 		t.Helper()
 		out, err := exec.Command("docker", "image", "inspect", "--format", "{{index .RepoDigests 0}}", image).Output()
@@ -92,11 +117,31 @@ func TestDockerRuntimeUpgradeSmoke(t *testing.T) {
 	}
 	workspace := t.TempDir()
 	dockerfile := filepath.Join(workspace, "Dockerfile")
-	if err := os.WriteFile(dockerfile, []byte("FROM aeris-site-runtime:33-33 AS runtime\nFROM aeris-site-dev-tools:33-33 AS development-tools\n"), 0600); err != nil {
+	dockerfileContent := "FROM aeris-site-runtime:33-33 AS runtime\nFROM aeris-site-dev-tools:33-33 AS development-tools\n"
+	if identityMode {
+		runtimeBase, devBase := os.Getenv("AERIS_DOCKER_IDENTITY_RUNTIME_IMAGE"), os.Getenv("AERIS_DOCKER_IDENTITY_DEV_IMAGE")
+		if runtimeBase == "" {
+			runtimeBase = "aeris-site-runtime:33-33"
+		}
+		if devBase == "" {
+			devBase = "aeris-site-dev-tools:33-33"
+		}
+		for _, image := range []string{runtimeBase, devBase} {
+			if err := exec.Command("docker", "image", "inspect", image).Run(); err != nil {
+				t.Fatalf("identity upgrade smoke requires locally available image %s: %v", image, err)
+			}
+		}
+		setup := "USER root\nARG WWW_UID\nARG WWW_GID\nRUN docker-php-serversideup-set-id www-data ${WWW_UID}:${WWW_GID} && docker-php-serversideup-set-file-permissions --owner ${WWW_UID}:${WWW_GID}\nUSER www-data\n"
+		dockerfileContent = fmt.Sprintf("FROM %s AS runtime\n%sFROM %s AS development-tools\n%s", runtimeBase, setup, devBase, setup)
+	}
+	if err := os.WriteFile(dockerfile, []byte(dockerfileContent), 0600); err != nil {
 		t.Fatal(err)
 	}
 	runner := &runtimeSmokeRunner{dockerfile: dockerfile, image: "aeris-runtime-smoke-" + suffix + ":runtime",
 		devImage: "aeris-runtime-smoke-" + suffix + ":development", targetDB: newDB}
+	if identityMode {
+		runner.image, runner.devImage, runner.perIdentityImages = "aeris-runtime-smoke-"+suffix, "aeris-runtime-dev-smoke-"+suffix, true
+	}
 	templates := filepath.Join("..", "..", "deploy", "wordpress")
 	m, err := newManager(context.Background(), filepath.Join(workspace, "state"), templates, "docker", runner)
 	if err != nil {
@@ -114,7 +159,11 @@ func TestDockerRuntimeUpgradeSmoke(t *testing.T) {
 		if err := m.Close(); err != nil {
 			t.Error(err)
 		}
-		for _, image := range []string{runner.image, runner.devImage} {
+		images := []string{runner.image, runner.devImage}
+		if identityMode {
+			images = []string{runner.image + ":540400-540400", runner.devImage + ":540400-540400"}
+		}
+		for _, image := range images {
 			if err := exec.Command("docker", "image", "inspect", image).Run(); err == nil {
 				if output, err := exec.Command("docker", "image", "rm", image).CombinedOutput(); err != nil {
 					t.Errorf("remove disposable image %s: %v: %s", image, err, output)
@@ -123,7 +172,9 @@ func TestDockerRuntimeUpgradeSmoke(t *testing.T) {
 		}
 	})
 	templateNames := []string{"Dockerfile", "compose.yaml", "compose.dev.yaml", "compose.setup.yaml",
-		"compose.ssh.yaml", "compose.editor.yaml", "compose.sync.yaml", "compose.seed.yaml", "compose.ssh.sync.yaml"}
+		"compose.ssh.yaml", "compose.editor.yaml", "compose.sync.yaml", "compose.seed.yaml", "compose.ssh.sync.yaml",
+		"compose.dns.yaml", "compose.dns.base.yaml", "compose.dns.dev.yaml", "compose.dns.setup.yaml",
+		"compose.dns.ssh.yaml", "compose.dns.editor.yaml"}
 	snapshot := func(character, version, series, database string) runtimerelease.Snapshot {
 		t.Helper()
 		fakeDigest := "sha256:" + strings.Repeat(character, 64)
@@ -194,7 +245,8 @@ func TestDockerRuntimeUpgradeSmoke(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec.Runtime = &runtimeBinding{Release: source, SiteUID: "33", SiteGID: "33"}
+	uid, gid := m.runtimeIDs(rec)
+	rec.Runtime = &runtimeBinding{Release: source, SiteUID: uid, SiteGID: gid}
 	if err := m.writeRecord(rec); err != nil {
 		t.Fatal(err)
 	}
@@ -213,7 +265,29 @@ func TestDockerRuntimeUpgradeSmoke(t *testing.T) {
 		}
 		return output.String()
 	}
-	run(rec, "run", "--build", "--rm", "--no-deps", "--user", "0", "--entrypoint", "chown", "wordpress", "-R", "33:33", "/var/www/html")
+	run(rec, m.siteFilesOwnershipArgs(rec, "/var/www/html", true)...)
+	assertIdentity := func(current record) {
+		t.Helper()
+		if !identityMode {
+			return
+		}
+		if current.Identity == nil || current.Runtime == nil {
+			t.Fatal("runtime upgrade lost the environment identity")
+		}
+		id := strconv.FormatUint(uint64(current.Identity.ID), 10)
+		if current.Runtime.SiteUID != id || current.Runtime.SiteGID != id {
+			t.Fatal("runtime upgrade changed the environment identity")
+		}
+		info, err := os.Stat(filepath.Join(m.root, current.Slug, "files"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || stat.Uid != current.Identity.ID || stat.Gid != current.Identity.ID || info.Mode().Perm() != 0700 {
+			t.Fatal("runtime upgrade changed site file ownership")
+		}
+	}
+	assertIdentity(rec)
 	wp := func(rec record, args ...string) string {
 		t.Helper()
 		base := []string{"run", "--rm", "--no-deps", "--entrypoint", "wp", "wordpress", "--path=/var/www/html/public", "--skip-plugins", "--skip-themes"}
@@ -233,6 +307,7 @@ func TestDockerRuntimeUpgradeSmoke(t *testing.T) {
 	if err := os.WriteFile(sentinel, []byte("before-upgrade"), 0644); err != nil {
 		t.Fatal(err)
 	}
+	run(rec, m.siteFilesOwnershipArgs(rec, "/var/www/html", false)...)
 	wp(rec, "core", "install", "--url="+rec.URL, "--title=Runtime", "--admin_user=admin", "--admin_password=disposable-test-password", "--admin_email=admin@example.test", "--skip-email")
 	wp(rec, "option", "update", "runtime_smoke", "before-upgrade")
 	if err := m.runLifecycleContext(m.ctx, rec, []string{"up", "-d", "--build"}); err != nil {
@@ -240,7 +315,9 @@ func TestDockerRuntimeUpgradeSmoke(t *testing.T) {
 	}
 	run(rec, "exec", "-T", "wordpress", "wp", "--path=/var/www/html/public", "--skip-plugins", "--skip-themes", "config", "get", "table_prefix", "--type=variable")
 	if err := m.checkReady(context.Background(), rec); err != nil {
-		t.Fatal(err)
+		var logs bytes.Buffer
+		logErr := m.restoreCommand(rec, []string{"logs", "--tail", "60", "wordpress"}, nil, &logs)
+		t.Fatalf("%v; WordPress logs (%v): %s", err, logErr, logs.String())
 	}
 	if version := databaseVersion(rec); !strings.HasPrefix(strings.TrimSpace(version), "10.11.") {
 		t.Fatalf("unexpected source database version: %s", version)
@@ -272,6 +349,7 @@ func TestDockerRuntimeUpgradeSmoke(t *testing.T) {
 	if err != nil || failed.DatabaseDirectory != first.DatabaseDirectory || failed.Runtime.Release.Reference != target.Reference {
 		t.Fatalf("failure did not retain the imported target binding: %+v %v", failed.Site, err)
 	}
+	assertIdentity(failed)
 	if err := os.WriteFile(sentinel, []byte("after-backup"), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -289,6 +367,7 @@ func TestDockerRuntimeUpgradeSmoke(t *testing.T) {
 		!strings.HasPrefix(strings.TrimSpace(databaseVersion(recovered)), "10.11.") {
 		t.Fatal("recovery did not create a fresh MariaDB 10.11 database")
 	}
+	assertIdentity(recovered)
 	restored, err := os.ReadFile(sentinel)
 	if err != nil || string(restored) != "before-upgrade" {
 		t.Fatalf("recovery did not restore the backed-up site files: %q %v", restored, err)
@@ -302,6 +381,7 @@ func TestDockerRuntimeUpgradeSmoke(t *testing.T) {
 		!strings.Contains(wp(upgraded, "option", "get", "runtime_smoke"), "before-upgrade") {
 		t.Fatalf("upgrade did not import the source database: %+v %+v %v %v", status, upgraded.Site, err, readErr)
 	}
+	assertIdentity(upgraded)
 	if err := exec.Command("docker", "volume", "inspect", rec.Project+"_mariadb_data").Run(); err != nil {
 		t.Fatalf("original database volume was not retained: %v", err)
 	}

@@ -224,11 +224,17 @@ func VerifyForUse(root string, snapshot Snapshot) (string, error) {
 		return "", err
 	}
 	required := map[string][]string{
-		"compose.yaml":        {"${AERIS_WORDPRESS_IMAGE", "${AERIS_MARIADB_IMAGE", "${AERIS_RUNTIME_DOCKERFILE"},
-		"compose.dev.yaml":    {"${AERIS_DEV_TOOLS_IMAGE", "${AERIS_MARIADB_IMAGE", "${AERIS_RUNTIME_DOCKERFILE"},
-		"compose.setup.yaml":  {"${AERIS_SETUP_IMAGE", "${AERIS_RUNTIME_DOCKERFILE"},
-		"compose.ssh.yaml":    {"${AERIS_SSH_IMAGE", "${AERIS_RUNTIME_DOCKERFILE"},
-		"compose.editor.yaml": {"${AERIS_EDITOR_IMAGE", "${AERIS_RUNTIME_DOCKERFILE"},
+		"compose.yaml":            {"${AERIS_WORDPRESS_IMAGE", "${AERIS_MARIADB_IMAGE", "${AERIS_RUNTIME_DOCKERFILE"},
+		"compose.dev.yaml":        {"${AERIS_DEV_TOOLS_IMAGE", "${AERIS_MARIADB_IMAGE", "${AERIS_RUNTIME_DOCKERFILE"},
+		"compose.setup.yaml":      {"${AERIS_SETUP_IMAGE", "${AERIS_RUNTIME_DOCKERFILE"},
+		"compose.ssh.yaml":        {"${AERIS_SSH_IMAGE", "${AERIS_RUNTIME_DOCKERFILE"},
+		"compose.editor.yaml":     {"${AERIS_EDITOR_IMAGE", "${AERIS_RUNTIME_DOCKERFILE"},
+		"compose.dns.yaml":        {"${AERIS_WORDPRESS_IMAGE", "${AERIS_DNS_PROXY_IP", "dns-proxy"},
+		"compose.dns.base.yaml":   {"wordpress:", "mariadb:", "${AERIS_DNS_RESOLV_CONF", "dns-proxy"},
+		"compose.dns.dev.yaml":    {"dev-tools:", "test-db:", "${AERIS_DNS_RESOLV_CONF", "dns-proxy"},
+		"compose.dns.setup.yaml":  {"setup:", "${AERIS_DNS_RESOLV_CONF", "dns-proxy"},
+		"compose.dns.ssh.yaml":    {"ssh:", "${AERIS_DNS_RESOLV_CONF", "dns-proxy"},
+		"compose.dns.editor.yaml": {"editor:", "${AERIS_DNS_RESOLV_CONF", "dns-proxy"},
 	}
 	for name, markers := range required {
 		content, err := os.ReadFile(filepath.Join(dir, name))

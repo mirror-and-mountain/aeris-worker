@@ -18,7 +18,9 @@ const maxArchiveSize = 32 << 20
 const maxBundleSize = 8 << 20
 
 var requiredTemplates = []string{"Dockerfile", "compose.yaml", "compose.dev.yaml", "compose.setup.yaml",
-	"compose.ssh.yaml", "compose.editor.yaml", "compose.sync.yaml", "compose.seed.yaml", "compose.ssh.sync.yaml"}
+	"compose.ssh.yaml", "compose.editor.yaml", "compose.sync.yaml", "compose.seed.yaml", "compose.ssh.sync.yaml",
+	"compose.dns.yaml", "compose.dns.base.yaml", "compose.dns.dev.yaml", "compose.dns.setup.yaml",
+	"compose.dns.ssh.yaml", "compose.dns.editor.yaml"}
 
 // File is one retained regular template file from a release image.
 type File struct {

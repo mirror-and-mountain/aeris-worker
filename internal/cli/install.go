@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"os/user"
@@ -26,6 +27,7 @@ import (
 	"time"
 
 	"github.com/mirror-and-mountain/aeris-worker/internal/api"
+	"github.com/mirror-and-mountain/aeris-worker/internal/networkguard"
 	"github.com/mirror-and-mountain/aeris-worker/internal/sites"
 )
 
@@ -137,18 +139,24 @@ type installationConfig struct {
 	Path           string                 `json:"path,omitempty"`
 	Home           string                 `json:"home,omitempty"`
 	Resources      *installationResources `json:"resources,omitempty"`
+	NetworkGuard   *networkguard.Config   `json:"network_guard,omitempty"`
+	SiteIDStart    uint32                 `json:"site_id_start,omitempty"`
+	SiteIDEnd      uint32                 `json:"site_id_end,omitempty"`
 	ReuseData      bool                   `json:"-"`
 }
 
 type installPaths struct {
-	root          string
-	data          string
-	credentials   string
-	service       string
-	updateService string
-	binLink       string
-	serviceOS     string
-	sudo          bool
+	root           string
+	data           string
+	credentials    string
+	service        string
+	updateService  string
+	networkService string
+	networkTimer   string
+	dockerDropIn   string
+	binLink        string
+	serviceOS      string
+	sudo           bool
 }
 
 type serviceExecutor func(context.Context, string, ...string) error
@@ -352,6 +360,9 @@ func currentInstallPaths() (installPaths, error) {
 	case "linux":
 		paths.service = filepath.Join("/etc/systemd/system", workerServiceName+".service")
 		paths.updateService = filepath.Join("/etc/systemd/system", workerUpdateServiceName+".service")
+		paths.networkService = filepath.Join("/etc/systemd/system", "aeris-networkguard.service")
+		paths.networkTimer = filepath.Join("/etc/systemd/system", "aeris-networkguard.timer")
+		paths.dockerDropIn = filepath.Join("/etc/systemd/system", "docker.service.d", "10-aeris-networkguard.conf")
 	case "darwin":
 		if os.Geteuid() == 0 {
 			return installPaths{}, errors.New("macOS workers must run as the signed-in user, not root")
@@ -405,6 +416,95 @@ func validateServiceListenAddress(serviceOS, address string) error {
 	return nil
 }
 
+func parseNetworkGuardConfig(uplinksValue, protectedValue string) (*networkguard.Config, error) {
+	config := &networkguard.Config{Uplinks: splitCommaValues(uplinksValue)}
+	for _, value := range splitCommaValues(protectedValue) {
+		prefix, err := netip.ParsePrefix(value)
+		if err != nil || prefix != prefix.Masked() {
+			return nil, fmt.Errorf("protected subnet %q must be a canonical IPv4 or IPv6 prefix", value)
+		}
+		config.ProtectedSubnets = append(config.ProtectedSubnets, prefix)
+	}
+	if _, err := networkguard.Transaction(*config); err != nil {
+		return nil, err
+	}
+	return config, nil
+}
+
+func splitCommaValues(value string) []string {
+	if strings.TrimSpace(value) == "" {
+		return nil
+	}
+	values := strings.Split(value, ",")
+	for i := range values {
+		values[i] = strings.TrimSpace(values[i])
+	}
+	return values
+}
+
+func validateSiteIDRange(start, end uint32) error {
+	if start < 100000 || end < start || uint64(end)-uint64(start) > 65535 {
+		return errors.New("reserve an exclusive site UID/GID range of at most 65536 IDs starting at 100000 or higher")
+	}
+	return nil
+}
+
+func validateDockerRuntimeList(data []byte, required string) error {
+	var runtimes map[string]json.RawMessage
+	if err := json.Unmarshal(data, &runtimes); err != nil || runtimes == nil {
+		return errors.New("Docker did not report a valid runtime list")
+	}
+	if _, ok := runtimes[required]; !ok {
+		return fmt.Errorf("Docker runtime %q is unavailable; install and register gVisor before installing Aeris", required)
+	}
+	return nil
+}
+
+func checkDockerRuntime(ctx context.Context, config installationConfig, required string) error {
+	executable, err := findServiceExecutable(config.Engine, config.Path)
+	if err != nil {
+		return err
+	}
+	command := exec.CommandContext(ctx, executable, "info", "--format", "{{json .Runtimes}}")
+	command.Env = serviceEnvironment(config)
+	output, err := command.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("inspect Docker runtimes: %w: %s", err, strings.TrimSpace(string(output)))
+	}
+	return validateDockerRuntimeList(output, required)
+}
+
+func applyInstalledNetworkGuard(ctx context.Context, config installationConfig) error {
+	if config.NetworkGuard == nil {
+		return errors.New("network isolation configuration is missing")
+	}
+	bridges, err := networkguard.ManagedBridges(config.DataDir)
+	if err != nil {
+		return fmt.Errorf("read environment network reservations: %w", err)
+	}
+	policy := *config.NetworkGuard
+	policy.Bridges = bridges
+	return networkguard.Apply(ctx, policy)
+}
+
+func runNetworkGuard(args []string, stderr io.Writer) int {
+	if len(args) != 1 || args[0] != "apply" {
+		fmt.Fprintln(stderr, "Error: network-guard requires the apply action")
+		return 2
+	}
+	_, config, err := loadInstallation()
+	if err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		err = applyInstalledNetworkGuard(ctx, config)
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "Error applying network isolation policy: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
 func runInstall(ctx context.Context, args []string, input io.Reader, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("install", flag.ContinueOnError)
 	flags.SetOutput(stderr)
@@ -413,6 +513,10 @@ func runInstall(ctx context.Context, args []string, input io.Reader, stdout, std
 	reuseData := flags.Bool("reuse-data", false, "reattach the existing private Aeris data directory")
 	cpu := flags.Int64("cpu-millis", 0, "usable site CPU budget; omitted: prompt with detected recommendation")
 	memory := flags.Int64("memory-mb", 0, "usable site memory budget in MiB; omitted: prompt with detected recommendation")
+	uplinks := flags.String("network-uplinks", "", "comma-separated Docker host uplink interfaces (required on Linux)")
+	protectedSubnets := flags.String("network-protected-subnets", "", "comma-separated non-public routed subnets that environments must not reach")
+	siteIDStart := flags.Uint64("site-id-start", 0, "first host-reserved UID/GID for environment ownership (required on Linux)")
+	siteIDEnd := flags.Uint64("site-id-end", 0, "last host-reserved UID/GID for environment ownership (required on Linux)")
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
@@ -458,13 +562,50 @@ func runInstall(ctx context.Context, args []string, input io.Reader, stdout, std
 		}
 	}
 	config.Engine, config.ReuseData = *engine, *reuseData
+	if paths.serviceOS == "linux" {
+		if config.Engine != "docker" {
+			fmt.Fprintln(stderr, "Error: Linux isolation requires the local rootful Docker engine.")
+			return 1
+		}
+		config.NetworkGuard, err = parseNetworkGuardConfig(*uplinks, *protectedSubnets)
+		if err != nil {
+			fmt.Fprintf(stderr, "Error configuring network isolation: %v\n", err)
+			return 1
+		}
+		if *siteIDStart > 1<<31-1 || *siteIDEnd > 1<<31-1 {
+			fmt.Fprintln(stderr, "Error: site ID range exceeds the supported value.")
+			return 2
+		}
+		config.SiteIDStart, config.SiteIDEnd = uint32(*siteIDStart), uint32(*siteIDEnd)
+		if err := validateSiteIDRange(config.SiteIDStart, config.SiteIDEnd); err != nil {
+			fmt.Fprintf(stderr, "Error configuring environment ownership: %v\n", err)
+			return 1
+		}
+	}
 	if err := checkContainerEngine(ctx, config); err != nil {
 		fmt.Fprintf(stderr, "Error: %v\n", err)
 		return 1
 	}
+	if paths.serviceOS == "linux" {
+		if err := checkDockerRuntime(ctx, config, "runsc"); err != nil {
+			fmt.Fprintf(stderr, "Error configuring the gVisor runtime: %v\n", err)
+			return 1
+		}
+	}
 	if err := ensureNewInstallWithData(paths, config.ReuseData); err != nil {
 		fmt.Fprintf(stderr, "Error: %v\n", err)
 		return 1
+	}
+	if paths.serviceOS == "linux" && config.ReuseData {
+		bridges, err := networkguard.ManagedBridges(paths.data)
+		if err != nil {
+			fmt.Fprintf(stderr, "Error: Linux isolation cannot reattach existing environment data: %v\n", err)
+			return 1
+		}
+		if len(bridges) != 0 {
+			fmt.Fprintln(stderr, "Error: Linux isolation requires an empty worker data directory; remove existing environments before installation.")
+			return 1
+		}
 	}
 	host, err := inspectInstallationCapacity(ctx, config)
 	if err != nil {
@@ -511,6 +652,12 @@ func runInstall(ctx context.Context, args []string, input io.Reader, stdout, std
 	if err := installBundle(*bundleDir, paths, config); err != nil {
 		fmt.Fprintf(stderr, "Error installing bundle: %v\n", err)
 		return 1
+	}
+	if paths.serviceOS == "linux" {
+		if err := applyInstalledNetworkGuard(ctx, config); err != nil {
+			fmt.Fprintf(stderr, "Error applying the host network isolation policy: %v\n", err)
+			return 1
+		}
 	}
 	if err := serviceStart(ctx, paths, execService); err != nil {
 		disableErr := serviceDisable(ctx, paths, execService)
@@ -696,7 +843,7 @@ func ensureNewInstall(paths installPaths) error {
 }
 
 func ensureNewInstallWithData(paths installPaths, reuseData bool) error {
-	for _, path := range []string{paths.root, paths.service, paths.updateService, paths.credentials, paths.binLink} {
+	for _, path := range []string{paths.root, paths.service, paths.updateService, paths.networkService, paths.networkTimer, paths.dockerDropIn, paths.credentials, paths.binLink} {
 		if path == "" {
 			continue
 		}
@@ -762,9 +909,20 @@ func installBundle(bundleDir string, paths installPaths, config installationConf
 	}
 	cleanup := true
 	dataCreated := false
-	credentialsCreated, serviceCreated, updateServiceCreated, commandCreated := false, false, false, false
+	credentialsCreated, serviceCreated, updateServiceCreated := false, false, false
+	networkServiceCreated, networkTimerCreated, dockerDropInCreated, commandCreated := false, false, false, false
 	defer func() {
 		if cleanup {
+			if networkTimerCreated {
+				_ = os.Remove(paths.networkTimer)
+			}
+			if networkServiceCreated {
+				_ = os.Remove(paths.networkService)
+			}
+			if dockerDropInCreated {
+				_ = os.Remove(paths.dockerDropIn)
+				_ = os.Remove(filepath.Dir(paths.dockerDropIn))
+			}
 			if serviceCreated {
 				_ = os.Remove(paths.service)
 			}
@@ -828,6 +986,17 @@ func installBundle(bundleDir string, paths installPaths, config installationConf
 	if err != nil {
 		return err
 	}
+	var networkServiceContent, networkTimerContent string
+	if config.NetworkGuard != nil && paths.serviceOS == "linux" {
+		networkServiceContent, err = renderNetworkGuardService(paths, config)
+		if err != nil {
+			return err
+		}
+		networkTimerContent, err = renderNetworkGuardTimer()
+		if err != nil {
+			return err
+		}
+	}
 	if err := os.MkdirAll(filepath.Dir(paths.service), 0755); err != nil {
 		return fmt.Errorf("create service directory: %w", err)
 	}
@@ -839,6 +1008,35 @@ func installBundle(bundleDir string, paths installPaths, config installationConf
 		return fmt.Errorf("write update service file: %w", err)
 	}
 	updateServiceCreated = true
+	if networkServiceContent != "" {
+		if err := writeServiceDefinition(paths.networkService, networkServiceContent); err != nil {
+			return fmt.Errorf("write network guard service: %w", err)
+		}
+		networkServiceCreated = true
+		if err := writeServiceDefinition(paths.networkTimer, networkTimerContent); err != nil {
+			return fmt.Errorf("write network guard timer: %w", err)
+		}
+		networkTimerCreated = true
+	}
+	if config.NetworkGuard != nil && paths.serviceOS == "linux" {
+		dropIn, err := renderDockerNetworkGuardDropIn(paths, config)
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(paths.dockerDropIn), 0755); err != nil {
+			return fmt.Errorf("create Docker network guard directory: %w", err)
+		}
+		if err := applicationDirectory(filepath.Dir(paths.dockerDropIn)); err != nil {
+			return fmt.Errorf("validate Docker network guard directory: %w", err)
+		}
+		if !rootOwnedPath(filepath.Dir(paths.dockerDropIn)) {
+			return errors.New("Docker network guard directory must be root-owned and not writable by group or others")
+		}
+		if err := writeServiceDefinition(paths.dockerDropIn, dropIn); err != nil {
+			return fmt.Errorf("install Docker network guard: %w", err)
+		}
+		dockerDropInCreated = true
+	}
 	if err := os.MkdirAll(filepath.Dir(paths.binLink), 0755); err != nil {
 		return fmt.Errorf("create command directory: %w", err)
 	}
@@ -992,6 +1190,17 @@ func loadInstallation() (installPaths, installationConfig, error) {
 	if !releaseTagPattern.MatchString(config.Version) || (config.Engine != "docker" && config.Engine != "podman") {
 		return installPaths{}, installationConfig{}, errors.New("installation config has an invalid version or container engine")
 	}
+	if paths.serviceOS == "linux" {
+		if config.Engine != "docker" || config.NetworkGuard == nil {
+			return installPaths{}, installationConfig{}, errors.New("Linux worker installation is missing its enforced Docker network policy")
+		}
+		if err := validateSiteIDRange(config.SiteIDStart, config.SiteIDEnd); err != nil {
+			return installPaths{}, installationConfig{}, fmt.Errorf("invalid installed environment ownership range: %w", err)
+		}
+		if _, err := networkguard.Transaction(*config.NetworkGuard); err != nil {
+			return installPaths{}, installationConfig{}, fmt.Errorf("invalid installed network isolation configuration: %w", err)
+		}
+	}
 	return paths, config, nil
 }
 
@@ -999,7 +1208,7 @@ func renderService(paths installPaths, config installationConfig) (string, error
 	executable := filepath.Join(paths.root, "aeris")
 	switch paths.serviceOS {
 	case "linux":
-		return "[Unit]\nDescription=Aeris Worker\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nUser=root\nExecStart=" + systemdQuote(executable) + " serve-installed\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n", nil
+		return "[Unit]\nDescription=Aeris Worker\nAfter=network-online.target docker.service\nWants=network-online.target docker.service\n\n[Service]\nType=simple\nUser=root\nExecStart=" + systemdQuote(executable) + " serve-installed\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=multi-user.target\n", nil
 	case "darwin":
 		var buffer bytes.Buffer
 		buffer.WriteString(`<?xml version="1.0" encoding="UTF-8"?>` + "\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n")
@@ -1017,6 +1226,27 @@ func renderService(paths installPaths, config installationConfig) (string, error
 	default:
 		return "", fmt.Errorf("unsupported service platform %s", paths.serviceOS)
 	}
+}
+
+func renderDockerNetworkGuardDropIn(paths installPaths, config installationConfig) (string, error) {
+	if paths.serviceOS != "linux" || config.NetworkGuard == nil {
+		return "", errors.New("Docker network guard requires a Linux worker installation")
+	}
+	executable := filepath.Join(paths.root, "aeris")
+	return "[Service]\nExecStartPre=" + systemdQuote(executable) + " network-guard apply\n", nil
+}
+
+func renderNetworkGuardService(paths installPaths, config installationConfig) (string, error) {
+	if paths.serviceOS != "linux" || config.NetworkGuard == nil {
+		return "", errors.New("network policy service requires a Linux worker installation")
+	}
+	executable := filepath.Join(paths.root, "aeris")
+	return "[Unit]\nDescription=Aeris host network policy reconciliation\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=oneshot\nUser=root\nEnvironment=PATH=" +
+		systemdQuote(config.Path) + "\nExecStart=" + systemdQuote(executable) + " network-guard apply\n", nil
+}
+
+func renderNetworkGuardTimer() (string, error) {
+	return "[Unit]\nDescription=Reconcile the Aeris host network policy\n\n[Timer]\nOnBootSec=5s\nOnUnitActiveSec=5s\nAccuracySec=1s\nUnit=aeris-networkguard.service\n\n[Install]\nWantedBy=timers.target\n", nil
 }
 
 func renderUpdateService(paths installPaths, config installationConfig) (string, error) {
@@ -1166,6 +1396,52 @@ func serveInstalled(ctx context.Context, args []string, stdout, stderr io.Writer
 			return 1
 		}
 	}
+	if paths.serviceOS == "linux" {
+		if err := os.Setenv("AERIS_SITE_ID_START", strconv.FormatUint(uint64(config.SiteIDStart), 10)); err != nil {
+			fmt.Fprintf(stderr, "Error configuring environment identity range: %v\n", err)
+			return 1
+		}
+		if err := os.Setenv("AERIS_SITE_ID_END", strconv.FormatUint(uint64(config.SiteIDEnd), 10)); err != nil {
+			fmt.Fprintf(stderr, "Error configuring environment identity range: %v\n", err)
+			return 1
+		}
+		if err := os.Setenv("AERIS_NETWORKGUARD_ENABLED", "true"); err != nil {
+			fmt.Fprintf(stderr, "Error enabling network policy: %v\n", err)
+			return 1
+		}
+		if err := os.Setenv("AERIS_NETWORKGUARD_UPLINKS", strings.Join(config.NetworkGuard.Uplinks, ",")); err != nil {
+			fmt.Fprintf(stderr, "Error configuring network uplinks: %v\n", err)
+			return 1
+		}
+		protected := make([]string, len(config.NetworkGuard.ProtectedSubnets))
+		for i, prefix := range config.NetworkGuard.ProtectedSubnets {
+			protected[i] = prefix.String()
+		}
+		if err := os.Setenv("AERIS_NETWORKGUARD_PROTECTED_SUBNETS", strings.Join(protected, ",")); err != nil {
+			fmt.Fprintf(stderr, "Error configuring protected subnets: %v\n", err)
+			return 1
+		}
+		if err := os.Setenv("AERIS_CONTAINER_RUNTIME", "runsc"); err != nil {
+			fmt.Fprintf(stderr, "Error selecting gVisor runtime: %v\n", err)
+			return 1
+		}
+		if err := os.Setenv("AERIS_DNS_ENABLED", "true"); err != nil {
+			fmt.Fprintf(stderr, "Error enabling managed DNS isolation: %v\n", err)
+			return 1
+		}
+		if err := os.Setenv("AERIS_WORKER_BINARY", filepath.Join(config.InstallDir, "aeris")); err != nil {
+			fmt.Fprintf(stderr, "Error configuring managed DNS binary: %v\n", err)
+			return 1
+		}
+		if err := checkDockerRuntime(ctx, config, "runsc"); err != nil {
+			fmt.Fprintf(stderr, "Error verifying the gVisor runtime: %v\n", err)
+			return 1
+		}
+		if err := applyInstalledNetworkGuard(ctx, config); err != nil {
+			fmt.Fprintf(stderr, "Error applying network isolation policy: %v\n", err)
+			return 1
+		}
+	}
 	if err := configureServiceEnvironment(config); err != nil {
 		fmt.Fprintf(stderr, "Error configuring service environment: %v\n", err)
 		return 1
@@ -1203,6 +1479,11 @@ func serviceStart(ctx context.Context, paths installPaths, run serviceExecutor) 
 		}
 		if err := runServiceCommand(ctx, paths, run, "systemctl", "enable", workerUpdateServiceName+".service"); err != nil {
 			return fmt.Errorf("enable update recovery service: %w", err)
+		}
+		if paths.networkTimer != "" {
+			if err := runServiceCommand(ctx, paths, run, "systemctl", "enable", "--now", "aeris-networkguard.timer"); err != nil {
+				return fmt.Errorf("enable network policy reconciliation: %w", err)
+			}
 		}
 		return runServiceCommand(ctx, paths, run, "systemctl", "enable", "--now", workerServiceName+".service")
 	case "darwin":
@@ -2008,6 +2289,20 @@ func runUninstall(ctx context.Context, args []string, input io.Reader, stdout, s
 		fmt.Fprintf(stderr, "Error verifying update recovery service: %v\n", err)
 		return 1
 	}
+	var expectedNetworkService, expectedNetworkTimer, expectedDockerDropIn string
+	if paths.serviceOS == "linux" {
+		expectedNetworkService, err = renderNetworkGuardService(paths, config)
+		if err == nil {
+			expectedNetworkTimer, err = renderNetworkGuardTimer()
+		}
+		if err == nil {
+			expectedDockerDropIn, err = renderDockerNetworkGuardDropIn(paths, config)
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "Error verifying network policy services: %v\n", err)
+			return 1
+		}
+	}
 	updateServiceInfo, err := os.Lstat(paths.updateService)
 	if err != nil || !updateServiceInfo.Mode().IsRegular() || updateServiceInfo.Mode()&os.ModeSymlink != 0 {
 		fmt.Fprintf(stderr, "Error: update recovery service %s is missing or not a regular file; refusing to remove it.\n", paths.updateService)
@@ -2027,6 +2322,24 @@ func runUninstall(ctx context.Context, args []string, input io.Reader, stdout, s
 	if err != nil || string(current) != expected {
 		fmt.Fprintf(stderr, "Error: service definition %s is missing or changed; refusing to remove it.\n", paths.service)
 		return 1
+	}
+	if paths.serviceOS == "linux" {
+		for _, expectedFile := range []struct {
+			path    string
+			content string
+		}{
+			{paths.networkService, expectedNetworkService},
+			{paths.networkTimer, expectedNetworkTimer},
+			{paths.dockerDropIn, expectedDockerDropIn},
+		} {
+			info, err := os.Lstat(expectedFile.path)
+			data, readErr := os.ReadFile(expectedFile.path)
+			if err != nil || readErr != nil || !info.Mode().IsRegular() ||
+				info.Mode()&os.ModeSymlink != 0 || string(data) != expectedFile.content {
+				fmt.Fprintf(stderr, "Error: network isolation service file %s is missing or changed; refusing to remove it.\n", expectedFile.path)
+				return 1
+			}
+		}
 	}
 	commandLink := false
 	commandInfo, commandErr := os.Lstat(paths.binLink)
@@ -2064,6 +2377,34 @@ func runUninstall(ctx context.Context, args []string, input io.Reader, stdout, s
 		fmt.Fprintf(stderr, "Error: uninstall refused; managed site containers are running: %s. Run `%s decommission` first; the worker service is disabled.\n", strings.Join(running, ", "), filepath.Join(paths.root, "aeris"))
 		return 1
 	}
+	if paths.serviceOS == "linux" {
+		bridges, err := networkguard.ManagedBridges(config.DataDir)
+		if err != nil {
+			fmt.Fprintf(stderr, "Error checking environment network reservations: %v\n", err)
+			return 1
+		}
+		hostBridges, err := networkguard.HostBridges(ctx)
+		if err != nil {
+			fmt.Fprintf(stderr, "Error checking host network interfaces: %v\n", err)
+			return 1
+		}
+		if len(bridges) != 0 || len(hostBridges) != 0 {
+			fmt.Fprintln(stderr, "Error: purge all environments and remove Aeris bridges before uninstalling the worker; network isolation is retained.")
+			return 1
+		}
+		if err := runServiceCommand(ctx, paths, execService, "systemctl", "disable", "--now", "aeris-networkguard.timer"); err != nil {
+			fmt.Fprintf(stderr, "Error stopping network policy reconciliation: %v\n", err)
+			return 1
+		}
+		if err := runServiceCommand(ctx, paths, execService, "systemctl", "stop", "aeris-networkguard.service"); err != nil {
+			fmt.Fprintf(stderr, "Error stopping network policy service: %v\n", err)
+			return 1
+		}
+		if err := networkguard.Remove(ctx); err != nil {
+			fmt.Fprintf(stderr, "Error removing the empty-worker network policy: %v\n", err)
+			return 1
+		}
+	}
 	if err := os.Remove(paths.service); err != nil {
 		fmt.Fprintf(stderr, "Error removing service definition: %v\n", err)
 		return 1
@@ -2071,6 +2412,15 @@ func runUninstall(ctx context.Context, args []string, input io.Reader, stdout, s
 	if err := os.Remove(paths.updateService); err != nil {
 		fmt.Fprintf(stderr, "Error removing update recovery service definition: %v\n", err)
 		return 1
+	}
+	if paths.serviceOS == "linux" {
+		for _, path := range []string{paths.networkTimer, paths.networkService, paths.dockerDropIn} {
+			if err := os.Remove(path); err != nil {
+				fmt.Fprintf(stderr, "Error removing network isolation service file %s: %v\n", path, err)
+				return 1
+			}
+		}
+		_ = os.Remove(filepath.Dir(paths.dockerDropIn))
 	}
 	if commandLink {
 		if err := os.Remove(paths.binLink); err != nil {

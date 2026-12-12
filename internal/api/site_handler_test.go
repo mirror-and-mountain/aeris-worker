@@ -68,34 +68,25 @@ func TestCapacityRejectionHasStableJSONOnlyOnStartAndResize(t *testing.T) {
 	}
 }
 
-func (*fakeSites) AutomationSSHStatus(string) (sites.AutomationSSHStatus, error) {
-	return sites.AutomationSSHStatus{SSHStatus: sites.SSHStatus{Fingerprints: []string{}}}, nil
-}
-func (*fakeSites) ConfigureAutomationSSH(_ string, req sites.AutomationSSHRequest) (sites.AutomationSSHStatus, error) {
-	if req.PublicKey == "" {
-		return sites.AutomationSSHStatus{}, sites.ErrInvalid
-	}
-	return sites.AutomationSSHStatus{SSHStatus: sites.SSHStatus{Enabled: req.Enable, Fingerprints: []string{}}, AutomationFingerprint: "SHA256:test"}, nil
-}
 func (*fakeSites) StartEnvironmentSync(_ string, req sites.EnvironmentSyncRequest) (sites.EnvironmentSyncStatus, error) {
 	if req.OperationID == "" {
 		return sites.EnvironmentSyncStatus{}, sites.ErrInvalid
 	}
-	return sites.EnvironmentSyncStatus{OperationID: req.OperationID, State: "queued", SSHRestored: true}, nil
+	return sites.EnvironmentSyncStatus{OperationID: req.OperationID, State: "queued"}, nil
 }
 func (*fakeSites) EnvironmentSyncStatus(_ string, id string) (sites.EnvironmentSyncStatus, error) {
-	return sites.EnvironmentSyncStatus{OperationID: id, State: "succeeded", SSHRestored: true}, nil
+	return sites.EnvironmentSyncStatus{OperationID: id, State: "succeeded"}, nil
 }
 func (*fakeSites) RestoreEnvironmentSync(_ string, id string) (sites.EnvironmentSyncStatus, error) {
 	message := "SSH restoration completed."
-	return sites.EnvironmentSyncStatus{OperationID: id, State: "failed", SSHRestored: true, Error: &message}, nil
+	return sites.EnvironmentSyncStatus{OperationID: id, State: "failed", Error: &message}, nil
 }
 func (*fakeSites) CancelEnvironmentSync(_ string, id string, req sites.EnvironmentSyncCancelRequest) (sites.EnvironmentSyncStatus, error) {
 	if req.Source == "" || req.Destination == "" || req.Source == req.Destination {
 		return sites.EnvironmentSyncStatus{}, sites.ErrInvalid
 	}
 	message := "Environment synchronization was canceled before it started."
-	return sites.EnvironmentSyncStatus{OperationID: id, State: "failed", SSHRestored: true, Error: &message}, nil
+	return sites.EnvironmentSyncStatus{OperationID: id, State: "failed", Error: &message}, nil
 }
 
 func (s *fakeSites) Create(request sites.Request) (sites.Site, error) {
@@ -154,13 +145,6 @@ func (*fakeSites) ReleaseManagedIngress(_ string, _ string, confirmed bool) erro
 		return sites.ErrInvalid
 	}
 	return nil
-}
-
-func (*fakeSites) ConfigureEnvironments(_ string, req sites.EnvironmentConfigRequest) (sites.EnvironmentConfigStatus, error) {
-	if len(req.SyncTemplates) == 0 {
-		return sites.EnvironmentConfigStatus{}, sites.ErrInvalid
-	}
-	return sites.EnvironmentConfigStatus{Configured: true, Environments: []string{"development"}, Pending: []string{}}, nil
 }
 
 func (*fakeSites) UpdateWordPressAddress(slug, _, newURL string) (sites.Site, error) {

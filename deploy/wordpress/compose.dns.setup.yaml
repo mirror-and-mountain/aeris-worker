@@ -1,0 +1,10 @@
+services:
+  setup:
+    volumes:
+      - type: bind
+        source: ${AERIS_DNS_RESOLV_CONF:?Set AERIS_DNS_RESOLV_CONF}
+        target: /etc/resolv.conf
+        read_only: true
+    depends_on:
+      dns-proxy:
+        condition: service_healthy

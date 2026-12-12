@@ -142,7 +142,9 @@ func testReleaseArchive(t *testing.T, extra []tarEntry) []byte {
 	t.Helper()
 	files := []tarEntry{{name: "templates/", kind: tar.TypeDir}}
 	for _, name := range []string{"Dockerfile", "compose.yaml", "compose.dev.yaml", "compose.setup.yaml",
-		"compose.ssh.yaml", "compose.editor.yaml", "compose.sync.yaml", "compose.seed.yaml", "compose.ssh.sync.yaml"} {
+		"compose.ssh.yaml", "compose.editor.yaml", "compose.sync.yaml", "compose.seed.yaml", "compose.ssh.sync.yaml",
+		"compose.dns.yaml", "compose.dns.base.yaml", "compose.dns.dev.yaml", "compose.dns.setup.yaml",
+		"compose.dns.ssh.yaml", "compose.dns.editor.yaml"} {
 		files = append(files, tarEntry{name: "templates/" + name, data: "template " + name})
 	}
 	files = append(files, extra...)

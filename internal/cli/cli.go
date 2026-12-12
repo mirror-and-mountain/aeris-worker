@@ -10,6 +10,7 @@ import (
 
 	"github.com/mirror-and-mountain/aeris-worker/internal/api"
 	"github.com/mirror-and-mountain/aeris-worker/internal/connectors"
+	"github.com/mirror-and-mountain/aeris-worker/internal/dnsproxy"
 	"github.com/mirror-and-mountain/aeris-worker/internal/sites"
 )
 
@@ -44,6 +45,18 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return serveInstalled(ctx, args[1:], stdout, stderr)
 	case "update-executor":
 		return runUpdateExecutor(ctx, args[1:], stdout, stderr)
+	case "dns-proxy":
+		if len(args) != 1 {
+			fmt.Fprintln(stderr, "Error: dns-proxy takes no arguments")
+			return 2
+		}
+		if err := dnsproxy.Run(ctx); err != nil {
+			fmt.Fprintf(stderr, "Error running DNS proxy: %v\n", err)
+			return 1
+		}
+		return 0
+	case "network-guard":
+		return runNetworkGuard(args[1:], stderr)
 	case "stop":
 		return stopInstalledService(args[1:], stdout, stderr)
 	case "update":

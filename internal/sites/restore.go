@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/mirror-and-mountain/aeris-worker/internal/backup"
+	"github.com/mirror-and-mountain/aeris-worker/internal/networkguard"
 	"github.com/mirror-and-mountain/aeris-worker/internal/runtimerelease"
 )
 
@@ -562,7 +563,24 @@ func (m *Manager) reserveRestoreSite(slug string, c RestoreCreate, demo *demoRec
 	if c.PublicURL != "" {
 		url = c.PublicURL
 	}
-	rec := record{Site: Site{Slug: slug, ThemeSlug: c.ThemeSlug, Environment: c.Environment, SourceSiteSlug: c.SourceSiteSlug, Title: c.Title, Port: port, URL: url, Status: "provisioning", Resources: *c.Resources}, Project: "aeris-" + slug + "-" + suffix, DBPassword: db, RootPassword: rootPassword, ManagedIngress: c.ManagedIngress, QuotaProjectID: quotaProjectID, Demo: demo}
+	rec := record{
+		Site:            Site{Slug: slug, ThemeSlug: c.ThemeSlug, Environment: c.Environment, SourceSiteSlug: c.SourceSiteSlug, Title: c.Title, Port: port, URL: url, Status: "provisioning", Resources: *c.Resources},
+		Project:         "aeris-" + slug + "-" + suffix,
+		DBPassword:      db,
+		RootPassword:    rootPassword,
+		ManagedIngress:  c.ManagedIngress,
+		QuotaProjectID:  quotaProjectID,
+		Demo:            demo,
+		DNSProxyEnabled: m.dnsEnabled,
+	}
+	rec.NetworkBridge, err = networkguard.BridgeForProject(rec.Project)
+	if err != nil {
+		return record{}, fmt.Errorf("reserve environment network: %w", err)
+	}
+	rec.Identity, err = m.reserveSiteIdentity(slug)
+	if err != nil {
+		return record{}, fmt.Errorf("reserve site ownership: %w", err)
+	}
 	if demo == nil {
 		if err := m.applyRuntimeDefault(&rec); err != nil {
 			return record{}, err
@@ -955,7 +973,6 @@ func (m *Manager) restoreCommandContext(ctx context.Context, rec record, args []
 }
 
 func (m *Manager) bindDemoRuntime(ctx context.Context, rec *record, source *backup.Runtime) error {
-	var binding *runtimeBinding
 	if source != nil {
 		if !validRuntimeID(source.SiteUID) || !validRuntimeID(source.SiteGID) {
 			return errors.New("demo backup has invalid runtime ownership")
@@ -963,7 +980,6 @@ func (m *Manager) bindDemoRuntime(ctx context.Context, rec *record, source *back
 		if _, err := runtimerelease.VerifyForUse(m.root, source.Release); err != nil {
 			return fmt.Errorf("verify demo source runtime: %w", err)
 		}
-		binding = &runtimeBinding{Release: source.Release, SiteUID: source.SiteUID, SiteGID: source.SiteGID}
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -977,7 +993,12 @@ func (m *Manager) bindDemoRuntime(ctx context.Context, rec *record, source *back
 	if current.Demo == nil || current.Status != "operating" || current.Operation != "restore" {
 		return fmt.Errorf("%w: demo restore reservation changed", ErrConflict)
 	}
-	current.Runtime = binding
+	if source == nil {
+		current.Runtime = nil
+	} else {
+		uid, gid := m.runtimeIDs(current)
+		current.Runtime = &runtimeBinding{Release: source.Release, SiteUID: uid, SiteGID: gid}
+	}
 	if err := m.writeRecord(current); err != nil {
 		return fmt.Errorf("save demo source runtime: %w", err)
 	}
@@ -1104,7 +1125,7 @@ func (m *Manager) applyRestore(ctx context.Context, rec record, j *restoreJourna
 	}
 
 	// The engine owns the bind mount mapping, including rootless and desktop engines.
-	if err := m.restoreCommandContext(ctx, rec, m.siteFilesOwnershipArgs(rec), nil, log); err != nil {
+	if err := m.restoreCommandContext(ctx, rec, m.siteFilesOwnershipArgs(rec, "/var/www/html", true), nil, log); err != nil {
 		return fmt.Errorf("set restored file ownership: %w", err)
 	}
 	if err := m.restorePhase(ctx, j, "rewriting URLs"); err != nil {

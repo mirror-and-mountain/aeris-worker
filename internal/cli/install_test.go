@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/mirror-and-mountain/aeris-worker/internal/networkguard"
 	"github.com/mirror-and-mountain/aeris-worker/internal/sites"
 )
 
@@ -360,7 +361,8 @@ func TestRenderServiceEscapesPlatformPaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(unit, `ExecStart="/Users/example/Worker \"one\"/aeris" serve-installed`) {
+	if !strings.Contains(unit, `ExecStart="/Users/example/Worker \"one\"/aeris" serve-installed`) ||
+		!strings.Contains(unit, "After=network-online.target docker.service") {
 		t.Fatalf("systemd unit did not quote executable path: %s", unit)
 	}
 	paths.serviceOS = "darwin"
@@ -370,6 +372,61 @@ func TestRenderServiceEscapesPlatformPaths(t *testing.T) {
 	}
 	if !strings.Contains(plist, "Worker &#34;one&#34;") || !strings.Contains(plist, "/Users/example/logs/worker.log") {
 		t.Fatalf("launchd plist did not XML-escape paths: %s", plist)
+	}
+}
+
+func TestNetworkGuardInstallationConfiguration(t *testing.T) {
+	config, err := parseNetworkGuardConfig("eth0,eth1", "10.20.0.0/16,2001:4860::/32")
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded networkguard.Config
+	if err := json.Unmarshal(encoded, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := networkguard.Transaction(decoded); err != nil {
+		t.Fatalf("serialized policy no longer validates: %v", err)
+	}
+	for _, test := range []struct {
+		uplinks   string
+		protected string
+	}{
+		{"", ""},
+		{"eth0;flush", ""},
+		{"eth0,eth0", ""},
+		{"eth0", "10.20.0.1/16"},
+	} {
+		if _, err := parseNetworkGuardConfig(test.uplinks, test.protected); err == nil {
+			t.Errorf("accepted network config %#v", test)
+		}
+	}
+	for _, test := range [][2]uint32{{0, 0}, {540000, 539999}, {540000, 610000}} {
+		if err := validateSiteIDRange(test[0], test[1]); err == nil {
+			t.Errorf("accepted site ID range %v", test)
+		}
+	}
+	if err := validateSiteIDRange(540000, 540255); err != nil {
+		t.Fatalf("valid site ID range rejected: %v", err)
+	}
+	if err := validateDockerRuntimeList([]byte(`{"runc":{},"runsc":{}}`), "runsc"); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateDockerRuntimeList([]byte(`{"runc":{}}`), "runsc"); err == nil {
+		t.Fatal("accepted Docker without runsc")
+	}
+
+	paths := installPaths{root: "/opt/aeris-worker", serviceOS: "linux"}
+	if _, err := renderDockerNetworkGuardDropIn(paths, installationConfig{}); err == nil {
+		t.Fatal("rendered a drop-in without network isolation settings")
+	}
+	installConfig := installationConfig{NetworkGuard: config}
+	dropIn, err := renderDockerNetworkGuardDropIn(paths, installConfig)
+	if err != nil || !strings.Contains(dropIn, `ExecStartPre="/opt/aeris-worker/aeris" network-guard apply`) {
+		t.Fatalf("invalid Docker network guard drop-in %q: %v", dropIn, err)
 	}
 }
 

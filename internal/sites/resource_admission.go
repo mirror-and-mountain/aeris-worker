@@ -7,6 +7,10 @@ func (m *Manager) admitEnvironmentResources(environment string, allocation Resou
 	if err != nil {
 		return err
 	}
+	if m.dnsEnabled {
+		total.CPUMillis += dnsProxyResourceLimit.CPUMillis
+		total.MemoryMB += dnsProxyResourceLimit.MemoryMB
+	}
 	status, err := m.resourceStatusLocked()
 	if err != nil {
 		return err

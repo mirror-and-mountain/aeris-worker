@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/mail"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -23,6 +24,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mirror-and-mountain/aeris-worker/internal/networkguard"
 	"github.com/mirror-and-mountain/aeris-worker/internal/runtimerelease"
 )
 
@@ -98,7 +100,10 @@ type record struct {
 	ConfirmedStopped       bool            `json:"confirmed_stopped,omitempty"`
 	Demo                   *demoRecord     `json:"demo,omitempty"`
 	Runtime                *runtimeBinding `json:"runtime_release,omitempty"`
+	Identity               *siteIdentity   `json:"site_identity,omitempty"`
 	DatabaseDirectory      string          `json:"database_directory,omitempty"`
+	NetworkBridge          string          `json:"network_bridge,omitempty"`
+	DNSProxyEnabled        bool            `json:"dns_proxy_enabled,omitempty"`
 	RetainedDatabases      []string        `json:"retained_databases,omitempty"`
 	RuntimeUpgradeID       string          `json:"runtime_upgrade_id,omitempty"`
 }
@@ -108,6 +113,57 @@ type Runner interface {
 }
 
 type commandRunner struct{}
+
+func ensureNetworkPolicy(ctx context.Context, engine string, args, environment []string) error {
+	if engine != "docker" || len(args) == 0 || args[0] != "compose" {
+		return nil
+	}
+	values := make(map[string]string, len(environment))
+	for _, entry := range environment {
+		key, value, ok := strings.Cut(entry, "=")
+		if ok {
+			values[key] = value
+		}
+	}
+	if values["AERIS_NETWORKGUARD_ENABLED"] != "true" {
+		return nil
+	}
+	uplinks := splitNetworkValues(values["AERIS_NETWORKGUARD_UPLINKS"])
+	if len(uplinks) == 0 {
+		return errors.New("managed Docker operation refused: network uplinks are not configured")
+	}
+	var protected []netip.Prefix
+	for _, value := range splitNetworkValues(values["AERIS_NETWORKGUARD_PROTECTED_SUBNETS"]) {
+		prefix, err := netip.ParsePrefix(value)
+		if err != nil || prefix != prefix.Masked() {
+			return fmt.Errorf("managed Docker operation refused: invalid protected subnet %q", value)
+		}
+		protected = append(protected, prefix)
+	}
+	dataDir := values["AERIS_DATA_DIR"]
+	if dataDir == "" {
+		return errors.New("managed Docker operation refused: worker data directory is not configured")
+	}
+	bridges, err := networkguard.ManagedBridges(dataDir)
+	if err != nil {
+		return fmt.Errorf("managed Docker operation refused: read environment network reservations: %w", err)
+	}
+	if err := networkguard.Apply(ctx, networkguard.Config{Bridges: bridges, Uplinks: uplinks, ProtectedSubnets: protected}); err != nil {
+		return fmt.Errorf("managed Docker operation refused because the host network policy could not be verified: %w", err)
+	}
+	return nil
+}
+
+func splitNetworkValues(value string) []string {
+	if strings.TrimSpace(value) == "" {
+		return nil
+	}
+	values := strings.Split(value, ",")
+	for i := range values {
+		values[i] = strings.TrimSpace(values[i])
+	}
+	return values
+}
 
 func operationCommand(ctx context.Context, engine string, args []string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, engine, args...)
@@ -124,6 +180,10 @@ func operationCommand(ctx context.Context, engine string, args []string) *exec.C
 }
 
 func (commandRunner) Run(ctx context.Context, engine string, args, env []string, output io.Writer) error {
+	args, env, err := prepareManagedCompose(ctx, engine, args, env)
+	if err != nil {
+		return err
+	}
 	cmd := operationCommand(ctx, engine, args)
 	cmd.Env = env
 	cmd.Stdout = output
@@ -132,6 +192,10 @@ func (commandRunner) Run(ctx context.Context, engine string, args, env []string,
 }
 
 func (commandRunner) RunInput(ctx context.Context, engine string, args, env []string, input io.Reader, output io.Writer) error {
+	args, env, err := prepareManagedCompose(ctx, engine, args, env)
+	if err != nil {
+		return err
+	}
 	cmd := operationCommand(ctx, engine, args)
 	cmd.Env = env
 	cmd.Stdin = input
@@ -141,6 +205,10 @@ func (commandRunner) RunInput(ctx context.Context, engine string, args, env []st
 }
 
 func (commandRunner) RunInputSplit(ctx context.Context, engine string, args, env []string, input io.Reader, stdout, stderr io.Writer) error {
+	args, env, err := prepareManagedCompose(ctx, engine, args, env)
+	if err != nil {
+		return err
+	}
 	cmd := operationCommand(ctx, engine, args)
 	cmd.Env = env
 	cmd.Stdin = input
@@ -150,6 +218,10 @@ func (commandRunner) RunInputSplit(ctx context.Context, engine string, args, env
 }
 
 func (commandRunner) RunSplit(ctx context.Context, engine string, args, env []string, stdout, stderr io.Writer) error {
+	args, env, err := prepareManagedCompose(ctx, engine, args, env)
+	if err != nil {
+		return err
+	}
 	cmd := operationCommand(ctx, engine, args)
 	cmd.Env = env
 	cmd.Stdout = stdout
@@ -177,6 +249,7 @@ type Manager struct {
 	demoDone           chan struct{}
 	gitHosts           map[string]bool
 	publicURLs         bool
+	dnsEnabled         bool
 	sshBind            string
 	syncRuns           map[string]*portalSyncRun
 	restoreUploads     map[string]int
@@ -197,6 +270,9 @@ type Manager struct {
 	diskBudgetMB       int64
 	runtimeDefault     *runtimerelease.Snapshot
 	runtimeDefaultErr  error
+	identityMu         sync.RWMutex
+	identities         *siteIdentityRegistry
+	identityErr        error
 }
 
 func NewManager(ctx context.Context, root, templates, engine string) (*Manager, error) {
@@ -246,6 +322,13 @@ func newManagerWithWorkerLock(ctx context.Context, root, templates, engine strin
 			return nil, errors.New("AERIS_EXPERIMENTAL_PUBLIC_SITE_URLS must be true or false")
 		}
 	}
+	dnsEnabled := false
+	if value := os.Getenv("AERIS_DNS_ENABLED"); value != "" {
+		dnsEnabled, err = strconv.ParseBool(value)
+		if err != nil {
+			return nil, errors.New("AERIS_DNS_ENABLED must be true or false")
+		}
+	}
 	root, err = filepath.Abs(root)
 	if err != nil {
 		return nil, fmt.Errorf("resolve data directory: %w", err)
@@ -254,7 +337,13 @@ func newManagerWithWorkerLock(ctx context.Context, root, templates, engine strin
 	if err != nil {
 		return nil, fmt.Errorf("resolve Compose directory: %w", err)
 	}
-	for _, name := range []string{"compose.yaml", "compose.setup.yaml", "compose.dev.yaml", "Dockerfile", "setup.sh", "deny-git.conf"} {
+	requiredTemplates := []string{"compose.yaml", "compose.setup.yaml", "compose.dev.yaml", "Dockerfile", "setup.sh", "deny-git.conf"}
+	if dnsEnabled {
+		requiredTemplates = append(requiredTemplates,
+			"compose.dns.yaml", "compose.dns.base.yaml", "compose.dns.dev.yaml",
+			"compose.dns.setup.yaml", "compose.dns.ssh.yaml", "compose.dns.editor.yaml")
+	}
+	for _, name := range requiredTemplates {
 		if _, err := os.Stat(filepath.Join(templates, name)); err != nil {
 			return nil, fmt.Errorf("access Compose template %s: %w", name, err)
 		}
@@ -303,7 +392,11 @@ func newManagerWithWorkerLock(ctx context.Context, root, templates, engine strin
 		lock.Close()
 		return nil, errors.New("AERIS_SSH_BIND_ADDRESS must be a literal IP address")
 	}
-	m := &Manager{root: root, templates: templates, engine: engine, siteUID: uid, siteGID: gid, ctx: ctx, runner: runner, lock: lock, gitHosts: gitHosts, publicURLs: publicURLs, sshBind: bind, hostname: hostname, syncRuns: make(map[string]*portalSyncRun)}
+	m := &Manager{root: root, templates: templates, engine: engine, siteUID: uid, siteGID: gid, ctx: ctx, runner: runner, lock: lock, gitHosts: gitHosts, publicURLs: publicURLs, dnsEnabled: dnsEnabled, sshBind: bind, hostname: hostname, syncRuns: make(map[string]*portalSyncRun)}
+	if err := m.configureSiteIdentities(); err != nil {
+		_ = lock.Close()
+		return nil, err
+	}
 	m.emergency, err = newEmergencyRegistry(root)
 	if err != nil {
 		_ = lock.Close()
@@ -594,6 +687,11 @@ func (m *Manager) Create(req Request) (Site, error) {
 	if err != nil {
 		return Site{}, err
 	}
+	for _, site := range existing {
+		if site.Slug == req.Slug {
+			return Site{}, fmt.Errorf("%w: %s", ErrExists, req.Slug)
+		}
+	}
 	if req.SourceSiteSlug != "" {
 		for _, site := range existing {
 			if site.SourceSiteSlug == req.SourceSiteSlug && site.Environment == req.Environment {
@@ -664,8 +762,21 @@ func (m *Manager) Create(req Request) (Site, error) {
 		siteURL = req.PublicURL
 	}
 	rec := record{
-		Site:    Site{Slug: req.Slug, ThemeSlug: req.ThemeSlug, Environment: req.Environment, SourceSiteSlug: req.SourceSiteSlug, Title: req.Title, Port: req.Port, URL: siteURL, Status: "provisioning", Resources: *req.Resources},
-		Project: "aeris-" + req.Slug + "-" + suffix, DBPassword: dbPassword, RootPassword: rootPassword, ManagedIngress: req.ManagedIngress, QuotaProjectID: quotaProjectID,
+		Site:            Site{Slug: req.Slug, ThemeSlug: req.ThemeSlug, Environment: req.Environment, SourceSiteSlug: req.SourceSiteSlug, Title: req.Title, Port: req.Port, URL: siteURL, Status: "provisioning", Resources: *req.Resources},
+		Project:         "aeris-" + req.Slug + "-" + suffix,
+		DBPassword:      dbPassword,
+		RootPassword:    rootPassword,
+		ManagedIngress:  req.ManagedIngress,
+		QuotaProjectID:  quotaProjectID,
+		DNSProxyEnabled: m.dnsEnabled,
+	}
+	rec.NetworkBridge, err = networkguard.BridgeForProject(rec.Project)
+	if err != nil {
+		return Site{}, fmt.Errorf("reserve environment network: %w", err)
+	}
+	rec.Identity, err = m.reserveSiteIdentity(req.Slug)
+	if err != nil {
+		return Site{}, fmt.Errorf("reserve site ownership: %w", err)
 	}
 	if err := m.applyRuntimeDefault(&rec); err != nil {
 		return Site{}, err
@@ -901,6 +1012,17 @@ func (m *Manager) readRecord(slug string) (record, error) {
 }
 
 func (m *Manager) readRecordUnchecked(slug string) (record, error) {
+	rec, err := m.readRecordMetadata(slug)
+	if err != nil {
+		return record{}, err
+	}
+	if err := m.validateSiteIdentity(rec); err != nil {
+		return record{}, fmt.Errorf("validate site ownership: %w", err)
+	}
+	return rec, nil
+}
+
+func (m *Manager) readRecordMetadata(slug string) (record, error) {
 	var rec record
 	data, err := os.ReadFile(filepath.Join(m.root, slug, "site.json"))
 	if errors.Is(err, os.ErrNotExist) {
@@ -914,6 +1036,12 @@ func (m *Manager) readRecordUnchecked(slug string) (record, error) {
 	}
 	if rec.Slug != slug || rec.Project == "" {
 		return rec, errors.New("invalid site metadata")
+	}
+	if rec.NetworkBridge != "" {
+		expected, err := networkguard.BridgeForProject(rec.Project)
+		if err != nil || rec.NetworkBridge != expected {
+			return record{}, errors.New("invalid site network bridge reservation")
+		}
 	}
 	return rec, nil
 }
@@ -1024,7 +1152,7 @@ func (m *Manager) provision(ctx context.Context, rec record, req Request) {
 		setup = append(setup, "--profile", "setup", "run", "--rm", "--build", "setup")
 		err = ctx.Err()
 		if err == nil {
-			ownership := append(append([]string{}, base...), m.siteFilesOwnershipArgs(rec)...)
+			ownership := append(append([]string{}, base...), m.siteFilesOwnershipArgs(rec, "/var/www/html", true)...)
 			err = m.runner.Run(ctx, m.engine, ownership, m.environment(rec, Request{}), output)
 			if err != nil {
 				fmt.Fprintf(output, "Failed to prepare site file ownership: %v\n", err)
@@ -1074,9 +1202,14 @@ func (m *Manager) provision(ctx context.Context, rec record, req Request) {
 }
 
 // siteFilesOwnershipArgs prepares bind-mount ownership through the container engine.
-func (m *Manager) siteFilesOwnershipArgs(rec record) []string {
+func (m *Manager) siteFilesOwnershipArgs(rec record, path string, build bool) []string {
 	uid, gid := m.runtimeIDs(rec)
-	return []string{"run", "--build", "--rm", "--no-deps", "--user", "0", "--entrypoint", "chown", "wordpress", "-R", uid + ":" + gid, "/var/www/html"}
+	args := []string{"run"}
+	if build {
+		args = append(args, "--build")
+	}
+	return append(args, "--rm", "--no-deps", "--user", "0", "--cap-add", "CHOWN", "--cap-add", "DAC_OVERRIDE",
+		"--entrypoint", "chown", "wordpress", "-R", uid+":"+gid, path)
 }
 
 func waitForSite(ctx context.Context, port int) error {
@@ -1153,6 +1286,10 @@ func (m *Manager) environment(rec record, req Request) []string {
 		aerisEnvironment = "demo"
 	}
 	uid, gid := m.runtimeIDs(rec)
+	bridge := rec.NetworkBridge
+	if bridge == "" {
+		bridge, _ = networkguard.BridgeForProject(rec.Project)
+	}
 	values := map[string]string{
 		"COMPOSE_DISABLE_ENV_FILE":    "1",
 		"COMPOSE_PROFILES":            "",
@@ -1162,6 +1299,9 @@ func (m *Manager) environment(rec record, req Request) []string {
 		"AERIS_DEMO_STARTED_AT":       "",
 		"AERIS_DEMO_EXPIRES_AT":       "",
 		"SITE_FILES_PATH":             filepath.Join(m.root, rec.Slug, "files"),
+		"AERIS_NETWORK_NAME":          rec.Project + "-net",
+		"AERIS_NETWORK_BRIDGE":        bridge,
+		"AERIS_CONTAINER_RUNTIME":     "runc",
 		"SITE_DB_STORAGE":             "mariadb_data",
 		"SITE_EDITOR_HOME_STORAGE":    "editor_home",
 		"SITE_SSH_HOME_STORAGE":       "editor_ssh_home",
@@ -1197,6 +1337,9 @@ func (m *Manager) environment(rec record, req Request) []string {
 		values["AERIS_SSH_IMAGE"] = "aeris-site-ssh" + suffix
 		values["AERIS_EDITOR_IMAGE"] = "aeris-site-editor" + suffix
 		values["AERIS_MARIADB_IMAGE"] = rec.Runtime.Release.Manifest.Images["mariadb"]
+	}
+	if runtime := os.Getenv("AERIS_CONTAINER_RUNTIME"); runtime != "" {
+		values["AERIS_CONTAINER_RUNTIME"] = runtime
 	}
 	if rec.Resources.DiskMB > 0 {
 		values["SITE_DB_STORAGE"] = filepath.Join(m.root, rec.Slug, "database")

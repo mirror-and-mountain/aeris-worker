@@ -89,7 +89,8 @@ func (m *Manager) applyRuntimeDefault(rec *record) error {
 	if _, err := runtimerelease.VerifyForUse(m.root, *m.runtimeDefault); err != nil {
 		return fmt.Errorf("verify default runtime: %w", err)
 	}
-	rec.Runtime = &runtimeBinding{Release: *m.runtimeDefault, SiteUID: m.siteUID, SiteGID: m.siteGID}
+	uid, gid := m.runtimeIDs(*rec)
+	rec.Runtime = &runtimeBinding{Release: *m.runtimeDefault, SiteUID: uid, SiteGID: gid}
 	rec.RuntimeVersion = m.runtimeDefault.Manifest.Version
 	rec.RuntimeReference = m.runtimeDefault.Reference
 	rec.MariaDBSeries = m.runtimeDefault.Manifest.MariaDBSeries
@@ -152,6 +153,10 @@ func validRuntimeID(id string) bool {
 }
 
 func (m *Manager) runtimeIDs(rec record) (string, string) {
+	if rec.Identity != nil {
+		id := strconv.FormatUint(uint64(rec.Identity.ID), 10)
+		return id, id
+	}
 	if rec.Runtime != nil {
 		return rec.Runtime.SiteUID, rec.Runtime.SiteGID
 	}
@@ -172,7 +177,8 @@ func runtimeImageSuffix(rec record, uid, gid string) string {
 
 func (m *Manager) runtimeImage(rec record) string {
 	if rec.Runtime == nil {
-		return "aeris-site-runtime:" + m.siteUID + "-" + m.siteGID
+		uid, gid := m.runtimeIDs(rec)
+		return "aeris-site-runtime:" + uid + "-" + gid
 	}
 	uid, gid := m.runtimeIDs(rec)
 	return "aeris-site-runtime" + runtimeImageSuffix(rec, uid, gid)

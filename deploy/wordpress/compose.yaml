@@ -1,5 +1,6 @@
 services:
   wordpress:
+    runtime: ${AERIS_CONTAINER_RUNTIME:-runc}
     cpus: ${AERIS_WORDPRESS_CPUS:?Set AERIS_WORDPRESS_CPUS}
     mem_limit: ${AERIS_WORDPRESS_MEMORY:?Set AERIS_WORDPRESS_MEMORY}
     image: ${AERIS_WORDPRESS_IMAGE:-aeris-site-runtime:${SITE_UID:-33}-${SITE_GID:-33}}
@@ -11,6 +12,10 @@ services:
         WWW_UID: ${SITE_UID:-33}
         WWW_GID: ${SITE_GID:-33}
     restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     environment:
       MEROS_ENVIRONMENT: ${SITE_ENVIRONMENT:-development}
       AERIS_MANAGED: "true"
@@ -27,9 +32,9 @@ services:
       - type: bind
         source: ${SITE_FILES_PATH:?Set SITE_FILES_PATH to the WordPress site-files directory}
         target: /var/www/html
-      - sync_data:/run/meros-sync:ro
 
   mariadb:
+    runtime: ${AERIS_CONTAINER_RUNTIME:-runc}
     cpus: ${AERIS_DATABASE_CPUS:?Set AERIS_DATABASE_CPUS}
     mem_limit: ${AERIS_DATABASE_MEMORY:?Set AERIS_DATABASE_MEMORY}
     image: ${AERIS_MARIADB_IMAGE:-mariadb:10.11}
@@ -49,4 +54,10 @@ services:
 
 volumes:
   mariadb_data:
-  sync_data:
+
+networks:
+  default:
+    name: ${AERIS_NETWORK_NAME:?Set AERIS_NETWORK_NAME}
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: ${AERIS_NETWORK_BRIDGE:?Set AERIS_NETWORK_BRIDGE}

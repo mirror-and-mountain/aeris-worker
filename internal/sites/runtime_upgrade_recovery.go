@@ -188,7 +188,7 @@ func (m *Manager) applyRuntimeRecovery(ctx context.Context, rec record, j *runti
 	if err != nil {
 		return err
 	}
-	err = m.restoreCommandContext(ctx, target, m.siteFilesOwnershipArgs(target), nil, log)
+	err = m.restoreCommandContext(ctx, target, m.siteFilesOwnershipArgs(target, "/var/www/html", true), nil, log)
 	if err := errors.Join(err, log.Close()); err != nil {
 		return fmt.Errorf("restore site file ownership: %w", err)
 	}

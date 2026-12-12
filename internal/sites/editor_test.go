@@ -76,11 +76,8 @@ func TestEditorBrowserAvailabilityIsIndependentOfPreparation(t *testing.T) {
 func TestEditorDesktopMergesKeysAndStopPreservesUnopenedSSH(t *testing.T) {
 	m := newTestManager(t, &sshRunner{})
 	rec := editorFixture(t, m)
-	first, second, automation := testPublicKey(t), testPublicKey(t), testPublicKey(t)
+	first, second := testPublicKey(t), testPublicKey(t)
 	if _, err := m.ConfigureSSH(rec.Slug, SSHRequest{PublicKeys: []string{first}}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := m.ConfigureAutomationSSH(rec.Slug, AutomationSSHRequest{PublicKey: automation}); err != nil {
 		t.Fatal(err)
 	}
 	unopened, err := m.StopThemeEditor(rec.Slug)
@@ -91,11 +88,11 @@ func TestEditorDesktopMergesKeysAndStopPreservesUnopenedSSH(t *testing.T) {
 	if err != nil || status.State != "ready" || status.SSH == nil || !status.SSH.Enabled || status.ThemePath != "/var/www/html/public/wp-content/themes/actual-theme" {
 		t.Fatalf("desktop: %#v %v", status, err)
 	}
-	if len(status.SSH.Fingerprints) != 3 {
+	if len(status.SSH.Fingerprints) != 2 {
 		t.Fatalf("keys were replaced: %#v", status.SSH)
 	}
 	status, err = m.ThemeEditorDesktop(rec.Slug, ThemeEditorDesktopRequest{PublicKey: second})
-	if err != nil || len(status.SSH.Fingerprints) != 3 {
+	if err != nil || len(status.SSH.Fingerprints) != 2 {
 		t.Fatalf("key merge is not idempotent: %#v %v", status, err)
 	}
 	// Closing an opened workspace must remain possible during an external recovery fence.
@@ -110,12 +107,12 @@ func TestEditorDesktopMergesKeysAndStopPreservesUnopenedSSH(t *testing.T) {
 		t.Fatal("developer SSH sessions were not closed")
 	}
 	keys, _, err := m.userSSHKeys(rec)
-	if err != nil || strings.Contains(string(keys), second) || !strings.Contains(string(keys), first) || rec.SSH.AutomationKey != automation || len(rec.Editor.PublicKeys) != 0 {
+	if err != nil || strings.Contains(string(keys), second) || !strings.Contains(string(keys), first) || len(rec.Editor.PublicKeys) != 0 {
 		t.Fatalf("stop did not preserve independent keys and revoke workspace keys: %v", err)
 	}
 	replacement := testPublicKey(t)
 	status, err = m.ThemeEditorDesktop(rec.Slug, ThemeEditorDesktopRequest{PublicKey: replacement})
-	if err != nil || status.SSH == nil || len(status.SSH.Fingerprints) != 3 {
+	if err != nil || status.SSH == nil || len(status.SSH.Fingerprints) != 2 {
 		t.Fatalf("reopened workspace: %#v %v", status, err)
 	}
 	authorized, err := os.ReadFile(filepath.Join(m.root, rec.Slug, "ssh", "authorized_keys"))
@@ -164,9 +161,6 @@ func TestEditorFencesAndDevelopmentOnly(t *testing.T) {
 	}
 	if _, err := m.StartBackup(rec.Slug, "12345678-1234-4234-8234-123456789abc"); !errors.Is(err, ErrConflict) {
 		t.Fatalf("backup bypassed fence: %v", err)
-	}
-	if _, err := m.ConfigureEnvironments(rec.Slug, EnvironmentConfigRequest{SyncTemplates: []byte("{}")}); !errors.Is(err, ErrConflict) {
-		t.Fatalf("group mutation bypassed fence: %v", err)
 	}
 	if busy, err := m.UpdateBusy(); err != nil || !busy {
 		t.Fatalf("update did not detect editor: %v %v", busy, err)

@@ -1,5 +1,6 @@
 services:
   editor:
+    runtime: ${AERIS_CONTAINER_RUNTIME:-runc}
     cpus: ${AERIS_EDITOR_CPUS:?Set AERIS_EDITOR_CPUS}
     mem_limit: ${AERIS_EDITOR_MEMORY:?Set AERIS_EDITOR_MEMORY}
     image: ${AERIS_EDITOR_IMAGE:-aeris-site-editor:4.146.0-${SITE_UID:-33}-${SITE_GID:-33}}
@@ -12,6 +13,12 @@ services:
         WWW_GID: ${SITE_GID:-33}
     profiles: ["editor"]
     restart: "no"
+    cap_drop:
+      - ALL
+    cap_add:
+      - DAC_OVERRIDE
+      - SETGID
+      - SETUID
     environment:
       MEROS_ENVIRONMENT: ${SITE_ENVIRONMENT:?Set SITE_ENVIRONMENT}
       AERIS_MANAGED: "true"
@@ -35,10 +42,8 @@ services:
         bind:
           create_host_path: false
       - ${SITE_EDITOR_HOME_STORAGE:-editor_home}:/home/www-data
-      - sync_data:/run/meros-sync:ro
     security_opt:
       - no-new-privileges:true
 
 volumes:
   editor_home:
-  sync_data:

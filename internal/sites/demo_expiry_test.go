@@ -117,6 +117,39 @@ func TestExpiredDemoRetriesFailedDataDestruction(t *testing.T) {
 	}
 }
 
+func TestExpiredDemoStopsWhenIdentityRegistryIsMissing(t *testing.T) {
+	runner := &demoExpiryRunner{emergencyRunner: emergencyRunner{running: true}}
+	m := newTestManager(t, runner)
+	m.demoCancel()
+	<-m.demoDone
+	dir := filepath.Join(m.root, "example", "files")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "demo-data")
+	if err := os.WriteFile(file, []byte("private"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m.identities = &siteIdentityRegistry{Start: 540000, End: 540000, Next: 540001, Reservations: map[string]string{"540000": "example"}}
+	rec := record{Site: Site{Slug: "example", Environment: "development", Status: "ready"},
+		Project: "aeris-example-012345abcdef", Identity: &siteIdentity{ID: 540000},
+		Demo: &demoRecord{ProvisionDeadline: time.Now().Add(-time.Hour)}}
+	if err := m.writeRecord(rec); err != nil {
+		t.Fatal(err)
+	}
+	m.checkDemoExpiries(context.Background(), time.Now())
+	if runner.running {
+		t.Fatal("expired demo containers remained running")
+	}
+	if _, err := os.Stat(file); err != nil || runner.downCalls != 0 {
+		t.Fatalf("unverified demo data was removed: %v", err)
+	}
+	intent, err := m.emergency.readIntent(rec.Slug)
+	if err != nil || intent == nil || intent.State != "active" {
+		t.Fatalf("demo did not retain its emergency fence: %#v %v", intent, err)
+	}
+}
+
 func TestExpiredDemoRejectsUnsafeDataDirectoryBeforeTeardown(t *testing.T) {
 	runner := &demoExpiryRunner{emergencyRunner: emergencyRunner{running: true}}
 	m := newTestManager(t, runner)

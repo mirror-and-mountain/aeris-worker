@@ -27,7 +27,9 @@ func demoTestRuntime(t *testing.T, m *Manager, character string) runtimerelease.
 	}
 	templates := map[string]runtimerelease.File{}
 	for _, name := range []string{"Dockerfile", "compose.yaml", "compose.dev.yaml", "compose.setup.yaml",
-		"compose.ssh.yaml", "compose.editor.yaml", "compose.sync.yaml", "compose.seed.yaml", "compose.ssh.sync.yaml"} {
+		"compose.ssh.yaml", "compose.editor.yaml", "compose.sync.yaml", "compose.seed.yaml", "compose.ssh.sync.yaml",
+		"compose.dns.yaml", "compose.dns.base.yaml", "compose.dns.dev.yaml", "compose.dns.setup.yaml",
+		"compose.dns.ssh.yaml", "compose.dns.editor.yaml"} {
 		content, err := os.ReadFile(filepath.Join("..", "..", "deploy", "wordpress", name))
 		if err != nil {
 			t.Fatal(err)
@@ -99,8 +101,8 @@ func TestDemoRestoreUsesRuntimeRecordedInBackup(t *testing.T) {
 					t.Fatal("legacy backup unexpectedly received the worker default")
 				}
 			} else if rec.Runtime == nil || rec.Runtime.Release.Reference != source.Reference ||
-				rec.Runtime.SiteUID != "1234" || rec.Runtime.SiteGID != "1235" {
-				t.Fatalf("demo did not retain the source runtime: %#v", rec.Runtime)
+				rec.Runtime.SiteUID != m.siteUID || rec.Runtime.SiteGID != m.siteGID {
+				t.Fatalf("demo did not retain the source release with destination ownership: %#v", rec.Runtime)
 			}
 		})
 	}

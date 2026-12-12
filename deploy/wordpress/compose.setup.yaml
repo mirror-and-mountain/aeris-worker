@@ -1,9 +1,14 @@
 services:
   setup:
+    runtime: ${AERIS_CONTAINER_RUNTIME:-runc}
     cpus: ${AERIS_SETUP_CPUS:?Set AERIS_SETUP_CPUS}
     mem_limit: ${AERIS_SETUP_MEMORY:?Set AERIS_SETUP_MEMORY}
     image: ${AERIS_SETUP_IMAGE:-aeris-site-setup:${SITE_UID:-33}-${SITE_GID:-33}}
     profiles: ["setup"]
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     build:
       context: .
       dockerfile: ${AERIS_RUNTIME_DOCKERFILE:-Dockerfile}

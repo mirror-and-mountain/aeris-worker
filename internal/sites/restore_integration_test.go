@@ -11,7 +11,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -25,8 +27,14 @@ func TestDockerRestoreSmoke(t *testing.T) {
 	}
 	t.Setenv("AERIS_SITE_UID", "33")
 	t.Setenv("AERIS_SITE_GID", "33")
-	t.Setenv("AERIS_HOST_CPU_MILLIS", "6500")
-	t.Setenv("AERIS_HOST_MEMORY_MB", "6500")
+	t.Setenv("AERIS_HOST_CPU_MILLIS", "")
+	t.Setenv("AERIS_HOST_MEMORY_MB", "")
+	identityMode := os.Getenv("AERIS_TEST_IDENTITY_RESTORE") == "1"
+	if identityMode {
+		requireIdentityTestHost(t)
+		t.Setenv("AERIS_SITE_ID_START", "540200")
+		t.Setenv("AERIS_SITE_ID_END", "540203")
+	}
 	suffix, err := randomHex(6)
 	if err != nil {
 		t.Fatal(err)
@@ -62,15 +70,23 @@ func TestDockerRestoreSmoke(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	dockerfile := fmt.Sprintf("FROM %s AS runtime\nUSER root\nCOPY --chmod=0644 managed-environment.php /opt/aeris/managed-environment.php\nUSER www-data\nFROM %s AS development-tools\nUSER root\nCOPY --chmod=0644 managed-environment.php /opt/aeris/managed-environment.php\nUSER www-data\n", runtimeBase, devBase)
+	identitySetup := ""
+	if identityMode {
+		identitySetup = "ARG WWW_UID\nARG WWW_GID\nRUN docker-php-serversideup-set-id www-data ${WWW_UID}:${WWW_GID} && docker-php-serversideup-set-file-permissions --owner ${WWW_UID}:${WWW_GID}\n"
+	}
+	dockerfile := fmt.Sprintf("FROM %s AS runtime\nUSER root\n%sCOPY --chmod=0644 managed-environment.php /opt/aeris/managed-environment.php\nUSER www-data\nFROM %s AS development-tools\nUSER root\n%sCOPY --chmod=0644 managed-environment.php /opt/aeris/managed-environment.php\nUSER www-data\n", runtimeBase, identitySetup, devBase, identitySetup)
 	if err := os.WriteFile(filepath.Join(templates, "Dockerfile"), []byte(dockerfile), 0600); err != nil {
 		t.Fatal(err)
 	}
 	runner := &runtimeSmokeRunner{dockerfile: "Dockerfile", image: runtimeImage + ":33-33", devImage: devImage + ":33-33"}
+	if identityMode {
+		runner.image, runner.devImage, runner.perIdentityImages = runtimeImage, devImage, true
+	}
 	m, err := newManager(context.Background(), filepath.Join(workspace, "state"), templates, "docker", runner)
 	if err != nil {
 		t.Fatal(err)
 	}
+	m.hostBudget = ServiceLimit{CPUMillis: 1000000, MemoryMB: 1000000}
 	m.demoCancel()
 	<-m.demoDone
 	m.checkReady = m.waitForContainerSite
@@ -88,7 +104,15 @@ func TestDockerRestoreSmoke(t *testing.T) {
 		if err := m.Close(); err != nil {
 			t.Error(err)
 		}
-		for _, image := range []string{runtimeImage + ":33-33", devImage + ":33-33"} {
+		images := []string{runtimeImage + ":33-33", devImage + ":33-33"}
+		if identityMode {
+			images = nil
+			for id := 540200; id <= 540203; id++ {
+				suffix := ":" + strconv.Itoa(id) + "-" + strconv.Itoa(id)
+				images = append(images, runtimeImage+suffix, devImage+suffix)
+			}
+		}
+		for _, image := range images {
 			if err := exec.Command("docker", "image", "inspect", image).Run(); err == nil {
 				if output, err := exec.Command("docker", "image", "rm", image).CombinedOutput(); err != nil {
 					t.Errorf("remove disposable image %s: %v: %s", image, err, output)
@@ -119,7 +143,27 @@ func TestDockerRestoreSmoke(t *testing.T) {
 	if err := m.runLifecycle(source, []string{"up", "-d", "--wait", "mariadb"}); err != nil {
 		t.Fatal(err)
 	}
-	run(source, "run", "--build", "--rm", "--no-deps", "--user", "0", "--entrypoint", "chown", "wordpress", "-R", "33:33", "/var/www/html")
+	run(source, m.siteFilesOwnershipArgs(source, "/var/www/html", true)...)
+	assertIdentity := func(rec record) {
+		t.Helper()
+		if !identityMode {
+			return
+		}
+		if rec.Identity == nil {
+			t.Fatal("environment has no allocated identity")
+		}
+		info, err := os.Stat(filepath.Join(m.root, rec.Slug, "files"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || stat.Uid != rec.Identity.ID || stat.Gid != rec.Identity.ID || info.Mode().Perm() != 0700 {
+			t.Fatalf("incorrect site file ownership or permissions for %s: %v", rec.Slug, info)
+		}
+		run(rec, "run", "--rm", "--no-deps", "--entrypoint", "sh", "wordpress", "-c",
+			fmt.Sprintf(`test "$(id -u)" = %d && test "$(id -g)" = %d && test -w /var/www/html`, rec.Identity.ID, rec.Identity.ID))
+	}
+	assertIdentity(source)
 	wp := func(rec record, args ...string) string {
 		t.Helper()
 		command := []string{"run", "--rm", "--no-deps", "--entrypoint", "wp", "wordpress", "--path=/var/www/html/public", "--skip-plugins", "--skip-themes"}
@@ -142,7 +186,7 @@ func TestDockerRestoreSmoke(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(theme, "style.css"), []byte("/* Theme Name: Test */"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	run(source, "run", "--rm", "--no-deps", "--user", "0", "--entrypoint", "chown", "wordpress", "-R", "33:33", "/var/www/html")
+	run(source, m.siteFilesOwnershipArgs(source, "/var/www/html", false)...)
 	wp(source, "core", "install", "--url=https://source.example", "--title=Test", "--admin_user=admin", "--admin_password=disposable-test-password", "--admin_email=admin@example.test", "--skip-email")
 	wp(source, "eval", `update_option("restore_serialized", ["url" => "https://source.example"]);`)
 	db := filepath.Join(workspace, "database.sql")
@@ -189,6 +233,24 @@ func TestDockerRestoreSmoke(t *testing.T) {
 		t.Fatal("new destination identity, credentials or automatic port were not isolated")
 	}
 	destFiles := filepath.Join(m.root, dest.Slug, "files")
+	assertIdentity(dest)
+	if identityMode && dest.Identity.ID == source.Identity.ID {
+		t.Fatal("restored environment reused the source identity")
+	}
+	if identityMode {
+		for _, pair := range [][2]record{{source, dest}, {dest, source}} {
+			visitor, owner := pair[0], pair[1]
+			id := strconv.FormatUint(uint64(visitor.Identity.ID), 10)
+			image := runtimeImage + ":" + id + "-" + id
+			path := filepath.Join(m.root, owner.Slug, "files")
+			command := exec.Command("docker", "run", "--rm", "--network", "none", "--cap-drop", "ALL",
+				"--user", id+":"+id, "--mount", "type=bind,source="+path+",target=/foreign",
+				"--entrypoint", "sh", image, "-c", "test ! -r /foreign && test ! -w /foreign")
+			if output, err := command.CombinedOutput(); err != nil {
+				t.Fatalf("%s could access %s's files: %v: %s", visitor.Slug, owner.Slug, err, output)
+			}
+		}
+	}
 	destConfig, err := os.ReadFile(filepath.Join(destFiles, "public", "wp-config.php"))
 	if err != nil || !bytes.Contains(destConfig, []byte(dest.DBPassword)) || bytes.Contains(destConfig, []byte(source.DBPassword)) || !bytes.Contains(destConfig, []byte(`"custom_"`)) {
 		t.Fatal("destination configuration did not retain its database credentials and source prefix")
@@ -261,6 +323,10 @@ func TestDockerRestoreSmoke(t *testing.T) {
 	demoRecord, err := m.lifecycleRecord("smoke-demo")
 	if err != nil || demoRecord.Demo == nil || demoRecord.Demo.StartedAt == nil || demoRecord.Demo.ExpiresAt == nil {
 		t.Fatalf("demo expiry missing: %#v %v", demoRecord.Demo, err)
+	}
+	assertIdentity(demoRecord)
+	if identityMode && (demoRecord.Identity.ID == source.Identity.ID || demoRecord.Identity.ID == dest.Identity.ID) {
+		t.Fatal("demo environment reused another environment's identity")
 	}
 	var countdown bytes.Buffer
 	if err := m.restoreCommandContext(context.Background(), demoRecord, []string{

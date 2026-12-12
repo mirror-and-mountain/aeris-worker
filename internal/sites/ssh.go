@@ -34,112 +34,11 @@ type SSHStatus struct {
 }
 
 type sshRecord struct {
-	State         string   `json:"state,omitempty"`
-	Port          int      `json:"port,omitempty"`
-	PreviousPort  int      `json:"previous_port,omitempty"`
-	HostKey       string   `json:"host_key,omitempty"`
-	Fingerprints  []string `json:"fingerprints,omitempty"`
-	AutomationKey string   `json:"automation_public_key,omitempty"`
-}
-
-type AutomationSSHRequest struct {
-	PublicKey string `json:"public_key"`
-	Enable    bool   `json:"enable"`
-}
-
-type AutomationSSHStatus struct {
-	SSHStatus
-	AutomationFingerprint string `json:"automation_fingerprint"`
-}
-
-func (m *Manager) AutomationSSHStatus(slug string) (AutomationSSHStatus, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	rec, err := m.lifecycleRecord(slug)
-	if err != nil {
-		return AutomationSSHStatus{}, err
-	}
-	return m.automationSSHStatusLocked(rec)
-}
-
-func (m *Manager) automationSSHStatusLocked(rec record) (AutomationSSHStatus, error) {
-	status, err := m.sshStatusLocked(rec)
-	result := AutomationSSHStatus{SSHStatus: status}
-	if rec.SSH.AutomationKey != "" {
-		_, fps, parseErr := validateSSHKeys([]string{rec.SSH.AutomationKey})
-		if parseErr != nil {
-			return result, parseErr
-		}
-		result.AutomationFingerprint = fps[0]
-	}
-	return result, err
-}
-
-func (m *Manager) ConfigureAutomationSSH(slug string, req AutomationSSHRequest) (AutomationSSHStatus, error) {
-	key, _, err := validateSSHKeys([]string{req.PublicKey})
-	if err != nil {
-		return AutomationSSHStatus{}, err
-	}
-	parsed, _, _, _, _ := ssh.ParseAuthorizedKey(key)
-	if parsed.Type() != ssh.KeyAlgoED25519 {
-		return AutomationSSHStatus{}, fmt.Errorf("%w: automation key must be Ed25519", ErrInvalid)
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	rec, err := m.lifecycleRecord(slug)
-	if err != nil {
-		return AutomationSSHStatus{}, err
-	}
-	if err := m.syncConflictLocked(rec); err != nil {
-		return AutomationSSHStatus{}, err
-	}
-	if rec.Status != "ready" && req.Enable {
-		return AutomationSSHStatus{}, fmt.Errorf("%w: site must be ready to enable SSH", ErrConflict)
-	}
-	if rec.Status != "ready" && rec.Status != "stopped" && rec.Status != "removed" {
-		return AutomationSSHStatus{}, fmt.Errorf("%w: site is not available for key rotation", ErrConflict)
-	}
-	if rec.SSH.State != "" && rec.SSH.State != "disabled" && rec.SSH.State != "enabled" {
-		return AutomationSSHStatus{}, fmt.Errorf("%w: resolve interrupted SSH configuration first", ErrConflict)
-	}
-	if req.Enable || (rec.SSH.State == "enabled" && rec.Status == "ready") {
-		if err := m.assertReservationsWithinBudget(); err != nil {
-			return AutomationSSHStatus{}, err
-		}
-	}
-	rec.SSH.AutomationKey = strings.TrimSpace(string(key))
-	if err := m.writeRecord(rec); err != nil {
-		return AutomationSSHStatus{}, err
-	}
-	if req.Enable || (rec.SSH.State == "enabled" && rec.Status == "ready") {
-		keys, fps, err := m.userSSHKeys(rec)
-		if err != nil {
-			return AutomationSSHStatus{}, err
-		}
-		if _, err := m.configureSSHLocked(rec, SSHRequest{Port: rec.SSH.Port}, keys, fps); err != nil {
-			return AutomationSSHStatus{}, err
-		}
-		rec, err = m.readRecord(slug)
-		if err != nil {
-			return AutomationSSHStatus{}, err
-		}
-	} else if rec.SSH.State == "enabled" {
-		keys, fps, err := m.userSSHKeys(rec)
-		if err == nil {
-			keys, fps, err = m.authorizedSSHKeys(rec, keys, fps)
-		}
-		if err == nil {
-			err = writePrivateFile(filepath.Join(m.root, slug, "ssh", "authorized_keys"), keys)
-		}
-		if err != nil {
-			return AutomationSSHStatus{}, err
-		}
-		rec.SSH.Fingerprints = fps
-		if err := m.writeRecord(rec); err != nil {
-			return AutomationSSHStatus{}, err
-		}
-	}
-	return m.automationSSHStatusLocked(rec)
+	State        string   `json:"state,omitempty"`
+	Port         int      `json:"port,omitempty"`
+	PreviousPort int      `json:"previous_port,omitempty"`
+	HostKey      string   `json:"host_key,omitempty"`
+	Fingerprints []string `json:"fingerprints,omitempty"`
 }
 
 func (m *Manager) userSSHKeys(rec record) ([]byte, []string, error) {
@@ -157,11 +56,7 @@ func (m *Manager) userSSHKeys(rec record) ([]byte, []string, error) {
 }
 
 func (m *Manager) authorizedSSHKeys(rec record, keys []byte, fingerprints []string) ([]byte, []string, error) {
-	managed, err := os.ReadFile(filepath.Join(m.root, rec.Slug, "ssh", "managed_key"))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, nil, err
-	}
-	additional := []string{strings.TrimSpace(string(managed)), rec.SSH.AutomationKey}
+	var additional []string
 	if rec.Environment == "development" && (rec.Editor.State == "ready" || rec.Editor.State == "starting") {
 		additional = append(additional, rec.Editor.PublicKeys...)
 	}
@@ -354,7 +249,7 @@ func (m *Manager) configureSSHContextLocked(ctx context.Context, rec record, req
 	if oldPort == req.Port {
 		oldPort = 0
 	}
-	rec.SSH = sshRecord{State: "updating", Port: req.Port, PreviousPort: oldPort, HostKey: hostKey, Fingerprints: fingerprints, AutomationKey: rec.SSH.AutomationKey}
+	rec.SSH = sshRecord{State: "updating", Port: req.Port, PreviousPort: oldPort, HostKey: hostKey, Fingerprints: fingerprints}
 	if err := m.writeRecord(rec); err != nil {
 		return SSHStatus{}, err
 	}

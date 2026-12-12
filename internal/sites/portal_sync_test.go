@@ -187,7 +187,7 @@ func TestNativeEnvironmentSyncCopiesOnlySelectedThemeAndIsIdempotent(t *testing.
 		t.Fatalf("operation ID reused with a different selection: %v", err)
 	}
 	status := awaitSync(t, m, req)
-	if status.State != "succeeded" || !status.SSHRestored || status.Error != nil {
+	if status.State != "succeeded" || status.Error != nil {
 		t.Fatalf("sync result = %#v", status)
 	}
 	if marker, err := os.ReadFile(filepath.Join(destinationTheme, "sync-marker.txt")); err != nil || string(marker) != "from-source" {
@@ -379,7 +379,7 @@ func TestNativeDatabaseSyncUsesComposeAndPreservesDestinationIdentity(t *testing
 				t.Fatal(err)
 			}
 			status := awaitSync(t, m, req)
-			if status.State != "succeeded" || !status.SSHRestored {
+			if status.State != "succeeded" {
 				t.Fatalf("database sync = %#v", status)
 			}
 			wantInputs := 1
@@ -559,7 +559,7 @@ func TestNativeSyncRecoveryMarksInterruptionWithoutRepeating(t *testing.T) {
 	m, _ := syncTestGroup(t, runner, "development")
 	req := syncRequest("")
 	op := portalSyncOperation{
-		EnvironmentSyncStatus: EnvironmentSyncStatus{OperationID: req.OperationID, State: "running", SSHRestored: true},
+		EnvironmentSyncStatus: EnvironmentSyncStatus{OperationID: req.OperationID, State: "running"},
 		Root:                  "root-site", Source: req.Source, Destination: req.Destination, SourceSlug: "child-staging",
 		DestinationSlug: "root-site", Selection: req.Selection, Mutated: true, Phase: "copying files",
 	}
@@ -581,36 +581,27 @@ func TestNativeSyncRecoveryMarksInterruptionWithoutRepeating(t *testing.T) {
 	}
 }
 
-func TestLegacySyncJournalIsFencedAndNeverReplayed(t *testing.T) {
+func TestSyncRecoveryRejectsInvalidJournal(t *testing.T) {
 	runner := &nativeSyncRunner{}
 	m, _ := syncTestGroup(t, runner, "development")
 	id := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 	if err := os.MkdirAll(m.syncOperationDir(), 0700); err != nil {
 		t.Fatal(err)
 	}
-	legacy := map[string]any{
+	journal := map[string]any{
 		"operation_id": id, "state": "running", "root": "root-site",
 		"source": "staging", "destination": "development", "source_slug": "child-staging",
 		"destination_slug": "root-site", "source_touched": true,
 	}
-	data, err := json.Marshal(legacy)
+	data, err := json.Marshal(journal)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := writePrivateFile(m.syncOperationPath(id, ".json"), data); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.recoverPortalSyncs(); err != nil {
-		t.Fatal(err)
-	}
-	op, err := m.readSyncOperation(id)
-	if err != nil || !op.Legacy || op.State != "failed" {
-		t.Fatalf("legacy journal migration = %#v %v", op, err)
-	}
-	req := syncRequest("")
-	req.OperationID = id
-	if _, err := m.StartEnvironmentSync("root-site", req); !errors.Is(err, ErrConflict) {
-		t.Fatalf("legacy operation was replayed: %v", err)
+	if err := m.recoverPortalSyncs(); err == nil {
+		t.Fatal("invalid synchronization journal did not stop recovery")
 	}
 }
 

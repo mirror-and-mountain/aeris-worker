@@ -531,10 +531,10 @@ func ValidateWorkerDataDirectory(root string) error {
 			lockFound = true
 			continue
 		}
-		if entry.Name() == runtimeDefaultFile {
+		if entry.Name() == runtimeDefaultFile || entry.Name() == siteIdentityFile || entry.Name() == siteIdentityMarker || entry.Name() == siteIdentityJournal {
 			if !entryInfo.Mode().IsRegular() || entryInfo.Mode()&os.ModeSymlink != 0 ||
 				entryInfo.Mode().Perm()&0077 != 0 {
-				return errors.New("default runtime configuration must be a private regular file")
+				return errors.New("worker configuration must be a private regular file")
 			}
 			continue
 		}

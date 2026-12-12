@@ -1,5 +1,6 @@
 services:
   ssh:
+    runtime: ${AERIS_CONTAINER_RUNTIME:-runc}
     cpus: ${AERIS_SSH_CPUS:?Set AERIS_SSH_CPUS}
     mem_limit: ${AERIS_SSH_MEMORY:?Set AERIS_SSH_MEMORY}
     image: ${AERIS_SSH_IMAGE:-aeris-site-ssh:${SITE_UID:-33}-${SITE_GID:-33}}
@@ -12,6 +13,19 @@ services:
         WWW_GID: ${SITE_GID:-33}
     profiles: ["ssh"]
     restart: "no"
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - KILL
+      - NET_BIND_SERVICE
+      - SETGID
+      - SETUID
+      - SYS_CHROOT
+    security_opt:
+      - no-new-privileges:true
     environment:
       MEROS_ENVIRONMENT: ${SITE_ENVIRONMENT:-development}
       AERIS_MANAGED: "true"
@@ -35,7 +49,6 @@ services:
         source: ${SSH_AUTHORIZED_KEYS_PATH:?Set SSH_AUTHORIZED_KEYS_PATH}
         target: /etc/ssh/aeris_authorized_keys
         read_only: true
-      - sync_data:/run/meros-sync:ro
 
 volumes:
   editor_ssh_home:

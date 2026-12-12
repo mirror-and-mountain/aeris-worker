@@ -62,8 +62,17 @@ func TestInspectRuntimeReleaseRetainsVerifiedTemplatesWithoutCreatingASite(t *te
 	}
 	templates := map[string][]byte{"runtime-release.json": manifestBytes}
 	for _, name := range []string{"Dockerfile", "compose.yaml", "compose.dev.yaml", "compose.setup.yaml",
-		"compose.ssh.yaml", "compose.editor.yaml", "compose.sync.yaml", "compose.seed.yaml", "compose.ssh.sync.yaml"} {
-		templates["templates/"+name] = []byte(name)
+		"compose.ssh.yaml", "compose.editor.yaml", "compose.sync.yaml", "compose.seed.yaml", "compose.ssh.sync.yaml",
+		"compose.dns.yaml", "compose.dns.base.yaml", "compose.dns.dev.yaml", "compose.dns.setup.yaml",
+		"compose.dns.ssh.yaml", "compose.dns.editor.yaml"} {
+		content := []byte(name)
+		if strings.HasPrefix(name, "compose.dns.") {
+			content, err = os.ReadFile(filepath.Join("..", "..", "deploy", "wordpress", name))
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		templates["templates/"+name] = content
 	}
 	templates["templates/compose.yaml"] = []byte("${AERIS_WORDPRESS_IMAGE ${AERIS_MARIADB_IMAGE ${AERIS_RUNTIME_DOCKERFILE")
 	templates["templates/compose.dev.yaml"] = []byte("${AERIS_DEV_TOOLS_IMAGE ${AERIS_MARIADB_IMAGE ${AERIS_RUNTIME_DOCKERFILE")

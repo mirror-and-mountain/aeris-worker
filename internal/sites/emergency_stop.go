@@ -5,12 +5,35 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
 )
 
 var emergencyContainerIDPattern = regexp.MustCompile(`^[a-f0-9]{12,64}$`)
+
+func (m *Manager) emergencyStopRecord(slug string) (record, error) {
+	if !slugPattern.MatchString(slug) {
+		return record{}, ErrNotFound
+	}
+	info, err := os.Lstat(filepath.Join(m.root, slug))
+	if err != nil {
+		return record{}, fmt.Errorf("inspect site directory: %w", err)
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return record{}, errors.New("site directory is not a real directory")
+	}
+	rec, err := m.readRecordMetadata(slug)
+	if err != nil {
+		return record{}, err
+	}
+	if !ownedProjectName(rec.Project, slug) {
+		return record{}, errors.New("site container ownership could not be confirmed")
+	}
+	return rec, nil
+}
 
 // TrackSiteRequest prevents a delayed HTTP mutation from starting after an
 // emergency intent and lets a stop wait for in-flight handlers to return.
@@ -62,7 +85,7 @@ func (m *Manager) emergencyStop(slug, confirmation string, expiry bool) error {
 		return fmt.Errorf("inspect emergency intent; stop is unconfirmed: %w", priorIntentErr)
 	}
 	if expiry && priorIntent != nil && priorIntent.State != "released" && priorIntent.Purpose != "demo-expiry" {
-		rec, err := m.emergencyRecord(slug)
+		rec, err := m.emergencyStopRecord(slug)
 		if err != nil || !ownedProjectName(rec.Project, slug) {
 			return errors.Join(errors.New("existing emergency fence requires inspection"), err)
 		}
@@ -78,7 +101,7 @@ func (m *Manager) emergencyStop(slug, confirmation string, expiry bool) error {
 	if expiry {
 		purpose = "demo-expiry"
 		check = func() error {
-			rec, err := m.emergencyRecord(slug)
+			rec, err := m.emergencyStopRecord(slug)
 			if err != nil {
 				return err
 			}
@@ -92,7 +115,7 @@ func (m *Manager) emergencyStop(slug, confirmation string, expiry bool) error {
 	if err != nil {
 		return fmt.Errorf("emergency intent could not be persisted; outcome unconfirmed: %w", err)
 	}
-	rec, err := m.emergencyRecord(slug)
+	rec, err := m.emergencyStopRecord(slug)
 	if err != nil {
 		return fmt.Errorf("cancellation was requested, but site ownership cannot yet be confirmed; inspect worker before recovery: %w", err)
 	}
@@ -119,7 +142,7 @@ func (m *Manager) emergencyStop(slug, confirmation string, expiry bool) error {
 		}
 	}
 	defer m.mu.Unlock()
-	rec, err = m.emergencyRecord(slug)
+	rec, err = m.emergencyStopRecord(slug)
 	if err != nil {
 		return fmt.Errorf("inspect site ownership; stop is unconfirmed: %w", err)
 	}

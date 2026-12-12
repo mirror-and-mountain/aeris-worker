@@ -1,0 +1,38 @@
+services:
+  dns-proxy:
+    image: ${AERIS_WORDPRESS_IMAGE:?Set AERIS_WORDPRESS_IMAGE}
+    entrypoint: ["/opt/aeris/aeris"]
+    command: ["dns-proxy"]
+    runtime: runc
+    user: "65534:65534"
+    cpus: 0.1
+    mem_limit: 64m
+    pids_limit: 32
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "php", "-r", "$$s=@fsockopen('127.0.0.1',53);if(!$$s)exit(1);fclose($$s);"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+    volumes:
+      - type: bind
+        source: ${AERIS_WORKER_BINARY:?Set AERIS_WORKER_BINARY}
+        target: /opt/aeris/aeris
+        read_only: true
+    networks:
+      default:
+        ipv4_address: ${AERIS_DNS_PROXY_IP:?Set AERIS_DNS_PROXY_IP}
+
+networks:
+  default:
+    name: ${AERIS_NETWORK_NAME:?Set AERIS_NETWORK_NAME}
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: ${AERIS_NETWORK_BRIDGE:?Set AERIS_NETWORK_BRIDGE}

@@ -129,7 +129,7 @@ func (m *Manager) AcquireDistributedSyncFence(slug string, req DistributedSyncFe
 		return DistributedSyncFenceStatus{}, err
 	}
 	op := portalSyncOperation{
-		EnvironmentSyncStatus: EnvironmentSyncStatus{OperationID: req.OperationID, State: "running", SSHRestored: true},
+		EnvironmentSyncStatus: EnvironmentSyncStatus{OperationID: req.OperationID, State: "running"},
 		Mode:                  "distributed", Role: req.Role, Root: root, Source: req.Source, Destination: req.Destination,
 		SourceSlug: req.SourceSlug, DestinationSlug: req.DestinationSlug, Selection: req.Selection, Phase: "fenced",
 	}
@@ -167,7 +167,7 @@ func (m *Manager) ReleaseDistributedSyncFence(slug string, req DistributedSyncFe
 		}
 		message := "Synchronization was canceled before it started."
 		op = portalSyncOperation{
-			EnvironmentSyncStatus: EnvironmentSyncStatus{OperationID: req.OperationID, State: "failed", Error: &message, SSHRestored: true},
+			EnvironmentSyncStatus: EnvironmentSyncStatus{OperationID: req.OperationID, State: "failed", Error: &message},
 			Mode:                  "distributed", Role: req.Role, Root: root, Source: req.Source, Destination: req.Destination,
 			CancelRequested: true, CanceledBeforeStart: true, Resolved: true,
 		}

@@ -38,9 +38,6 @@ func TestEnvironmentAddressAndIngressAPIValidation(t *testing.T) {
 		method, path, body, auth string
 		want                     int
 	}{
-		{"PUT", "/v1/sites/example/environment-config", `{"sync_templates":{}}`, "", 401},
-		{"PUT", "/v1/sites/example/environment-config", `{"sync_templates":{}}`, "Bearer test-token", 200},
-		{"PUT", "/v1/sites/example/environment-config", `{"sync_templates":{},"unknown":true}`, "Bearer test-token", 400},
 		{"POST", "/v1/sites/example/address", `{"expected_url":"https://old.example.test","public_url":"https://new.example.test"}`, "", 401},
 		{"POST", "/v1/sites/example/address", `{"expected_url":"https://old.example.test","public_url":"https://new.example.test"}`, "Bearer test-token", 200},
 		{"POST", "/v1/sites/example/address", `{"public_url":"x","extra":true}`, "Bearer test-token", 400},
@@ -64,11 +61,6 @@ func TestPortalAutomationAndSyncAPI(t *testing.T) {
 		method, path, body string
 		want               int
 	}{
-		{"GET", "/v1/sites/example/ssh/automation", "", 200},
-		{"PUT", "/v1/sites/example/ssh/automation", `{"public_key":"ssh-ed25519 key","enable":false}`, 200},
-		{"PUT", "/v1/sites/example/ssh/automation", `{"public_key":"key","private_key":"secret"}`, 400},
-		{"PUT", "/v1/sites/example/ssh/automation", `{"public_key":"key"} {}`, 400},
-		{"PUT", "/v1/sites/example/ssh/automation", `{}`, 400},
 		{"POST", "/v1/sites/example/environment-sync", selectionRequest, 202},
 		{"POST", "/v1/sites/example/environment-sync", `{"operation_id":"12345678-1234-4234-8234-123456789abc","source":"development","destination":"staging","private_key":"secret","temporary_ssh":true}`, 400},
 		{"POST", "/v1/sites/example/environment-sync", `{"operation_id":"uuid","command":"whoami"}`, 400},
@@ -100,10 +92,7 @@ func TestPortalAutomationAndSyncAPI(t *testing.T) {
 			if strings.Contains(response.Body.String(), "secret") {
 				t.Fatal("private key reflected in response")
 			}
-			if authorized && want == 200 && strings.HasSuffix(tc.path, "/ssh/automation") && !strings.Contains(response.Body.String(), `"automation_fingerprint":`) {
-				t.Fatal("automation response missing fingerprint")
-			}
-			if authorized && want == 202 && (!strings.Contains(response.Body.String(), `"error":null`) || !strings.Contains(response.Body.String(), `"ssh_restored":true`)) {
+			if authorized && want == 202 && (!strings.Contains(response.Body.String(), `"error":null`) || strings.Contains(response.Body.String(), `"ssh_restored"`)) {
 				t.Fatal("sync response does not match contract")
 			}
 		}
@@ -128,7 +117,7 @@ type retainedCancelFakeSites struct {
 func (*retainedCancelFakeSites) RetainedSyncCancellationSupported() bool { return true }
 func (s *retainedCancelFakeSites) CancelEnvironmentSync(_ string, id string, req sites.EnvironmentSyncCancelRequest) (sites.EnvironmentSyncStatus, error) {
 	s.request = req
-	return sites.EnvironmentSyncStatus{OperationID: id, State: "running", SSHRestored: true}, nil
+	return sites.EnvironmentSyncStatus{OperationID: id, State: "running"}, nil
 }
 
 func TestNativeSyncCapabilitiesAndTableListAPI(t *testing.T) {

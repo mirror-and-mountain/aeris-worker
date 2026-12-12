@@ -6,6 +6,7 @@ ARG WWW_GID=33
 USER root
 COPY --from=docker.io/wordpress:cli-2.12.0-php8.4 /usr/local/bin/wp /usr/local/bin/wp
 COPY --chmod=644 deny-git.conf /etc/apache2/conf-enabled/aeris-deny-git.conf
+COPY --chmod=644 deny-upload-scripts.conf /etc/apache2/conf-enabled/aeris-deny-upload-scripts.conf
 RUN apt-get update \
     && apt-get install -y --no-install-recommends mariadb-client openssh-client rsync \
     && rm -rf /var/lib/apt/lists/* \

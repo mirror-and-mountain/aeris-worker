@@ -11,8 +11,10 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -20,7 +22,23 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-type editorDockerRunner struct{ commandRunner }
+type editorDockerRunner struct {
+	commandRunner
+	editorImage string
+	sshImage    string
+}
+
+func (r editorDockerRunner) environment(env []string) []string {
+	result := append([]string(nil), env...)
+	for i, value := range result {
+		if strings.HasPrefix(value, "AERIS_EDITOR_IMAGE=") {
+			result[i] = "AERIS_EDITOR_IMAGE=" + r.editorImage
+		} else if strings.HasPrefix(value, "AERIS_SSH_IMAGE=") {
+			result[i] = "AERIS_SSH_IMAGE=" + r.sshImage
+		}
+	}
+	return result
+}
 
 func (r editorDockerRunner) Run(ctx context.Context, engine string, args, env []string, out io.Writer) error {
 	// This disposable transport test does not provision WordPress or a database.
@@ -29,7 +47,7 @@ func (r editorDockerRunner) Run(ctx context.Context, engine string, args, env []
 		_, err := io.WriteString(out, healthyRuntimeJSON)
 		return err
 	}
-	return r.commandRunner.Run(ctx, engine, args, env, out)
+	return r.commandRunner.Run(ctx, engine, args, r.environment(env), out)
 }
 
 func (r editorDockerRunner) RunSplit(ctx context.Context, engine string, args, env []string, out, stderr io.Writer) error {
@@ -37,7 +55,7 @@ func (r editorDockerRunner) RunSplit(ctx context.Context, engine string, args, e
 		_, err := io.WriteString(out, healthyRuntimeJSON)
 		return err
 	}
-	return r.commandRunner.RunSplit(ctx, engine, args, env, out, stderr)
+	return r.commandRunner.RunSplit(ctx, engine, args, r.environment(env), out, stderr)
 }
 
 // Run with AERIS_TEST_EDITOR_DOCKER=1. It creates only uniquely named containers,
@@ -56,12 +74,19 @@ func TestEditorDockerTransport(t *testing.T) {
 	templates, _ := filepath.Abs("../../deploy/wordpress")
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
 	defer cancel()
-	m, err := newManager(ctx, root, templates, "docker", editorDockerRunner{})
+	suffix, err := randomHex(6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := editorDockerRunner{
+		editorImage: "aeris-editor-integration-" + suffix + "-editor:test",
+		sshImage:    "aeris-editor-integration-" + suffix + "-ssh:test",
+	}
+	m, err := newManager(ctx, root, templates, "docker", runner)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	suffix, _ := randomHex(6)
 	rec := record{Site: Site{Slug: "editor-check", ThemeSlug: "fixture-theme", Environment: "development", Status: "ready", Resources: DefaultAllocation("development")},
 		Project: "aeris-editor-check-" + suffix}
 	m.hostBudget, _ = rec.Resources.total(rec.Environment)
@@ -99,9 +124,19 @@ func TestEditorDockerTransport(t *testing.T) {
 				t.Errorf("cleanup SSH project: %v", err)
 			}
 		}
+		if latest.Editor.Port != 0 {
+			cleanupEditor = latest
+		}
 		if cleanupEditor.Editor.Port != 0 {
 			if err := m.runEditor(cleanupCtx, cleanupEditor, []string{"down", "--volumes", "--remove-orphans"}, io.Discard); err != nil {
 				t.Errorf("cleanup editor project: %v", err)
+			}
+		}
+		for _, image := range []string{runner.editorImage, runner.sshImage} {
+			if err := exec.Command("docker", "image", "inspect", image).Run(); err == nil {
+				if output, err := exec.Command("docker", "image", "rm", image).CombinedOutput(); err != nil {
+					t.Errorf("remove disposable editor image: %v: %s", err, output)
+				}
 			}
 		}
 	}()
@@ -132,6 +167,19 @@ if (result.status !== 0 || result.stdout !== "terminal-ready") {
 }`
 	if err := m.runEditor(ctx, latest, []string{"exec", "-T", "editor", "runuser", "-u", "www-data", "--", "node", "-e", terminalScript}, io.Discard); err != nil {
 		t.Fatalf("launch terminal with the editor account's default shell and persistent home: %v", err)
+	}
+	var editorPrivileges strings.Builder
+	if err := m.runEditor(ctx, latest, []string{"exec", "-T", "--user", "www-data", "editor", "sh", "-c",
+		`grep -E '^(NoNewPrivs|CapBnd):' /proc/self/status`}, &editorPrivileges); err != nil {
+		t.Fatalf("editor privilege restrictions not applied: %v", err)
+	}
+	fields := strings.Fields(editorPrivileges.String())
+	if len(fields) != 4 || fields[0] != "CapBnd:" || fields[2] != "NoNewPrivs:" || fields[3] != "1" {
+		t.Fatalf("invalid editor privilege status: %s", editorPrivileges.String())
+	}
+	bounding, err := strconv.ParseUint(fields[1], 16, 64)
+	if err != nil || bounding & ^uint64(0xc2) != 0 {
+		t.Fatalf("editor has an unsafe capability bounding set: %s %v", editorPrivileges.String(), err)
 	}
 	var extensions strings.Builder
 	if err := m.runEditor(ctx, latest, []string{"exec", "-T", "--user", "www-data", "editor", "/opt/code-server/bin/code-server",
@@ -333,10 +381,30 @@ if (result.status !== 0 || result.stdout !== "terminal-ready") {
 		if err != nil {
 			t.Fatal(err)
 		}
-		output, err := shell.CombinedOutput("node --version && npm --version && php --version | head -1; composer --version | head -1; git --version; printf 'persisted-desktop-home' > \"$HOME/editor-home-fixture\"; node -e 'const fs=require(\"node:fs\"),path=require(\"node:path\");const root=path.join(process.env.HOME,\".vscode-server/extensions\");if(!fs.readdirSync(root).some(entry=>entry.startsWith(\"mirror-and-mountain.aeris-editor-idle-\")&&fs.existsSync(path.join(root,entry,\"extension.js\"))))throw new Error(\"Desktop idle warning extension missing\");'")
+		output, err := shell.CombinedOutput("set -e; node --version; npm --version; php --version | head -1; composer --version; git --version; printf 'persisted-desktop-home' > \"$HOME/editor-home-fixture\"; node -e 'const fs=require(\"node:fs\"),path=require(\"node:path\");const root=path.join(process.env.HOME,\".vscode-server/extensions\");if(!fs.readdirSync(root).some(entry=>entry.startsWith(\"mirror-and-mountain.aeris-editor-idle-\")&&fs.existsSync(path.join(root,entry,\"extension.js\"))))throw new Error(\"Desktop idle warning extension missing\");'")
 		_ = shell.Close()
 		if err != nil || !strings.Contains(string(output), "v22.") || !strings.Contains(string(output), "Composer version") {
 			t.Fatalf("SSH editor toolchain: %s %v", output, err)
+		}
+		shell, err = sshClient.NewSession()
+		if err != nil {
+			t.Fatal(err)
+		}
+		output, err = shell.CombinedOutput("grep -E '^(NoNewPrivs|CapBnd):' /proc/self/status")
+		_ = shell.Close()
+		if err != nil || !strings.Contains(string(output), "NoNewPrivs:\t1") {
+			t.Fatalf("SSH session lacks no-new-privileges: %s %v", output, err)
+		}
+		var bounding uint64
+		for _, line := range strings.Split(string(output), "\n") {
+			if strings.HasPrefix(line, "CapBnd:") {
+				bounding, err = strconv.ParseUint(strings.TrimSpace(strings.TrimPrefix(line, "CapBnd:")), 16, 64)
+				break
+			}
+		}
+		const sshCapabilities = 1<<0 | 1<<1 | 1<<3 | 1<<5 | 1<<6 | 1<<7 | 1<<10 | 1<<18
+		if err != nil || bounding == 0 || bounding & ^uint64(sshCapabilities) != 0 {
+			t.Fatalf("SSH session has an unsafe capability bounding set: %s %v", output, err)
 		}
 		forward, err := sshClient.Dial("tcp", "127.0.0.1:22")
 		if err != nil {
@@ -408,6 +476,7 @@ if (result.status !== 0 || result.stdout !== "terminal-ready") {
 		for _, environment := range []string{"staging", "production"} {
 			current, _ := m.readRecord(rec.Slug)
 			current.Environment = environment
+			current.Resources = DefaultAllocation(environment)
 			if err := m.writeRecord(current); err != nil {
 				t.Fatal(err)
 			}
@@ -421,7 +490,43 @@ if (result.status !== 0 || result.stdout !== "terminal-ready") {
 				_ = local.Close()
 				t.Fatalf("%s forwarding was enabled", environment)
 			}
+			session, err := restricted.NewSession()
+			if err != nil {
+				t.Fatal(err)
+			}
+			output, err := session.CombinedOutput("composer --version")
+			_ = session.Close()
+			if err != nil || !strings.Contains(string(output), "Composer version") {
+				t.Fatalf("%s SSH managed environment: %s %v", environment, output, err)
+			}
 			_ = restricted.Close()
+		}
+		current, err := m.readRecord(rec.Slug)
+		if err != nil {
+			t.Fatal(err)
+		}
+		started := time.Now().UTC().Truncate(time.Second)
+		expires := started.Add(time.Hour)
+		current.Demo = &demoRecord{ProvisionDeadline: expires, LifetimeSeconds: 3600, StartedAt: &started, ExpiresAt: &expires}
+		if err := m.writeRecord(current); err != nil {
+			t.Fatal(err)
+		}
+		statusSSH, err := m.ConfigureSSH(rec.Slug, SSHRequest{PublicKeys: []string{publicKey}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		status.SSH = &statusSSH
+		demo := dialSSH(status)
+		session, err := demo.NewSession()
+		if err != nil {
+			t.Fatal(err)
+		}
+		output, err = session.CombinedOutput("composer --version; printf '%s %s %s\\n' \"$AERIS_DEMO_LIFETIME_SECONDS\" \"$AERIS_DEMO_STARTED_AT\" \"$AERIS_DEMO_EXPIRES_AT\"")
+		_ = session.Close()
+		_ = demo.Close()
+		wantTiming := fmt.Sprintf("3600 %d %d", started.Unix(), expires.Unix())
+		if err != nil || !strings.Contains(string(output), "Composer version") || !strings.Contains(string(output), wantTiming) {
+			t.Fatalf("demo SSH managed environment: %s %v", output, err)
 		}
 		t.Log("verified live theme writes, password-protected browser backend, POST ticket bootstrap, prefixed HTML/assets, real VS Code WebSocket, host-pinned desktop SSH, Node/npm/PHP/Composer/Git, persistent desktop home, development-only loopback forwarding, remote-forwarding denial, staging/production forwarding denial and stop revocation")
 	})
