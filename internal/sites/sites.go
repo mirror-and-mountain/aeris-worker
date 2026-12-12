@@ -884,13 +884,15 @@ func (m *Manager) Get(slug string) (Site, error) {
 	if err != nil {
 		return Site{}, err
 	}
-	if _, err := m.observeRuntimeLocked(rec); err != nil {
+	observed, err := m.observeRuntimeLocked(rec)
+	if err != nil {
 		return Site{}, err
 	}
 	rec, err = m.readRecord(slug)
 	if err != nil {
 		return Site{}, err
 	}
+	rec.Site = observed
 	return m.withUptimeLocked(m.siteWithReservationLocked(rec))
 }
 
@@ -906,7 +908,7 @@ func (m *Manager) List() ([]Site, error) {
 		if err != nil {
 			return nil, err
 		}
-		_, err = m.observeRuntimeLocked(rec)
+		observed, err := m.observeRuntimeLocked(rec)
 		if err != nil {
 			return nil, err
 		}
@@ -914,6 +916,7 @@ func (m *Manager) List() ([]Site, error) {
 		if err != nil {
 			return nil, err
 		}
+		rec.Site = observed
 		sites[i], err = m.withUptimeLocked(m.siteWithReservationLocked(rec))
 		if err != nil {
 			return nil, err

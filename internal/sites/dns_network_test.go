@@ -7,6 +7,32 @@ import (
 	"testing"
 )
 
+func TestDNSAddressRangeReservesProxyOutsideDynamicPool(t *testing.T) {
+	tests := []struct {
+		subnet, gateway, address, pool string
+	}{
+		{"172.18.0.0/16", "172.18.0.1", "172.18.0.2", "172.18.128.0/17"},
+		{"10.1.2.0/24", "10.1.2.1", "10.1.2.2", "10.1.2.128/25"},
+		{"10.1.2.32/27", "10.1.2.33", "10.1.2.34", "10.1.2.48/28"},
+	}
+	for _, tt := range tests {
+		address, pool, err := dnsAddressRange(tt.subnet, tt.gateway)
+		if err != nil || address.String() != tt.address || pool.String() != tt.pool {
+			t.Fatalf("dnsAddressRange(%q, %q) = %s, %s, %v", tt.subnet, tt.gateway, address, pool, err)
+		}
+	}
+	for _, tt := range [][2]string{
+		{"10.1.2.0/28", "10.1.2.1"},
+		{"10.1.2.0/24", "10.1.2.128"},
+		{"10.1.2.0/24", "10.1.3.1"},
+		{"fd00::/64", "fd00::1"},
+	} {
+		if _, _, err := dnsAddressRange(tt[0], tt[1]); err == nil {
+			t.Fatalf("accepted unsafe subnet and gateway %q, %q", tt[0], tt[1])
+		}
+	}
+}
+
 func TestWriteDNSResolverPublishesPrivateSiteResolver(t *testing.T) {
 	root := t.TempDir()
 	if err := os.Chmod(root, 0700); err != nil {

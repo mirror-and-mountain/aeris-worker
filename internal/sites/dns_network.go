@@ -23,6 +23,7 @@ type dockerNetwork struct {
 		Config []struct {
 			Subnet  string `json:"Subnet"`
 			Gateway string `json:"Gateway"`
+			IPRange string `json:"IPRange"`
 		} `json:"Config"`
 	} `json:"IPAM"`
 	Containers map[string]struct {
@@ -104,7 +105,21 @@ func prepareDNSCompose(ctx context.Context, engine string, args, environment []s
 		}
 		overlays[i] = overlay
 	}
-	address, err := ensureDNSNetwork(ctx, engine, project, networkName, bridge)
+	insert := 1
+findCommand:
+	for insert < len(args) {
+		switch args[insert] {
+		case "-p", "--project-name", "-f", "--file", "--profile", "--project-directory", "--env-file":
+			insert += 2
+		default:
+			break findCommand
+		}
+	}
+	if insert >= len(args) {
+		return nil, nil, errors.New("managed DNS could not locate the Compose subcommand")
+	}
+	allowUnsafe := args[insert] == "ps" || args[insert] == "stop" || args[insert] == "down" || args[insert] == "rm"
+	address, err := ensureDNSNetwork(ctx, engine, project, networkName, bridge, allowUnsafe)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -114,20 +129,11 @@ func prepareDNSCompose(ctx context.Context, engine string, args, environment []s
 	}
 	environment = setEnvironmentValue(environment, "AERIS_DNS_PROXY_IP", address.String())
 	environment = setEnvironmentValue(environment, "AERIS_DNS_RESOLV_CONF", resolver)
-	insert := 1
-	for insert < len(args) {
-		switch args[insert] {
-		case "-p", "--project-name", "-f", "--file", "--profile", "--project-directory", "--env-file":
-			insert += 2
-		default:
-			prefix := append([]string{}, args[:insert]...)
-			for _, overlay := range overlays {
-				prefix = append(prefix, "-f", overlay)
-			}
-			return append(prefix, args[insert:]...), environment, nil
-		}
+	prefix := append([]string{}, args[:insert]...)
+	for _, overlay := range overlays {
+		prefix = append(prefix, "-f", overlay)
 	}
-	return nil, nil, errors.New("managed DNS could not locate the Compose subcommand")
+	return append(prefix, args[insert:]...), environment, nil
 }
 
 func setEnvironmentValue(environment []string, key, value string) []string {
@@ -141,7 +147,7 @@ func setEnvironmentValue(environment []string, key, value string) []string {
 	return append(result, key+"="+value)
 }
 
-func ensureDNSNetwork(ctx context.Context, engine, project, name, bridge string) (netip.Addr, error) {
+func ensureDNSNetwork(ctx context.Context, engine, project, name, bridge string, allowUnsafe bool) (netip.Addr, error) {
 	list := exec.CommandContext(ctx, engine, "network", "ls", "--filter", "name=^"+name+"$", "--format", "{{.Name}}")
 	output, err := list.Output()
 	if err != nil {
@@ -152,55 +158,124 @@ func ensureDNSNetwork(ctx context.Context, engine, project, name, bridge string)
 		if err != nil {
 			return netip.Addr{}, fmt.Errorf("inspect Docker Compose version: %w", err)
 		}
-		create := exec.CommandContext(ctx, engine, "network", "create",
+		createArgs := []string{"network", "create",
 			"--driver", "bridge",
-			"--label", "com.docker.compose.project="+project,
+			"--label", "com.docker.compose.project=" + project,
 			"--label", "com.docker.compose.network=default",
-			"--label", "com.docker.compose.version="+strings.TrimSpace(string(version)),
-			"--opt", "com.docker.network.bridge.name="+bridge,
-			name)
-		if output, err := create.CombinedOutput(); err != nil {
+			"--label", "com.docker.compose.version=" + strings.TrimSpace(string(version)),
+			"--opt", "com.docker.network.bridge.name=" + bridge,
+		}
+		create := exec.CommandContext(ctx, engine, append(append([]string{}, createArgs...), name)...)
+		created, err := create.CombinedOutput()
+		if err != nil {
+			return netip.Addr{}, fmt.Errorf("create provisional managed DNS network: %w: %s", err, strings.TrimSpace(string(created)))
+		}
+		id := strings.TrimSpace(string(created))
+		network, inspectErr := inspectDNSNetwork(ctx, engine, id)
+		var subnet, gateway, pool string
+		if inspectErr == nil {
+			for _, config := range network.IPAM.Config {
+				_, dynamicRange, err := dnsAddressRange(config.Subnet, config.Gateway)
+				if err == nil {
+					subnet, gateway, pool = config.Subnet, config.Gateway, dynamicRange.String()
+					break
+				}
+			}
+			if pool == "" {
+				inspectErr = errors.New("provisional managed DNS network has no usable IPv4 subnet")
+			}
+		}
+		remove := exec.CommandContext(ctx, engine, "network", "rm", id)
+		if output, err := remove.CombinedOutput(); err != nil {
+			return netip.Addr{}, errors.Join(inspectErr, fmt.Errorf("remove provisional managed DNS network: %w: %s", err, strings.TrimSpace(string(output))))
+		}
+		if inspectErr != nil {
+			return netip.Addr{}, inspectErr
+		}
+		createArgs = append(createArgs, "--subnet", subnet, "--gateway", gateway, "--ip-range", pool, name)
+		if output, err := exec.CommandContext(ctx, engine, createArgs...).CombinedOutput(); err != nil {
 			return netip.Addr{}, fmt.Errorf("create managed DNS network: %w: %s", err, strings.TrimSpace(string(output)))
 		}
 	} else if strings.TrimSpace(string(output)) != name {
 		return netip.Addr{}, fmt.Errorf("managed DNS network lookup returned an unexpected name: %q", strings.TrimSpace(string(output)))
 	}
-	inspect := exec.CommandContext(ctx, engine, "network", "inspect", name)
-	output, err = inspect.Output()
+	network, err := inspectDNSNetwork(ctx, engine, name)
 	if err != nil {
-		return netip.Addr{}, fmt.Errorf("inspect managed DNS network: %w", err)
+		return netip.Addr{}, err
 	}
-	var networks []dockerNetwork
-	if err := json.Unmarshal(output, &networks); err != nil || len(networks) != 1 {
-		return netip.Addr{}, errors.New("decode managed DNS network inspection")
-	}
-	network := networks[0]
 	if network.Driver != "bridge" || network.Options["com.docker.network.bridge.name"] != bridge ||
 		network.Labels["com.docker.compose.project"] != project || network.Labels["com.docker.compose.network"] != "default" {
 		return netip.Addr{}, errors.New("managed DNS network does not match its reserved project and bridge")
 	}
 	for _, config := range network.IPAM.Config {
-		subnet, err := netip.ParsePrefix(config.Subnet)
-		if err != nil || !subnet.Addr().Is4() {
+		address, err := dnsProxyAddress(config.Subnet, config.Gateway)
+		if err != nil {
 			continue
 		}
-		gateway, err := netip.ParseAddr(config.Gateway)
-		if err != nil || !gateway.Is4() || !subnet.Contains(gateway) {
-			continue
-		}
-		address := gateway.Next()
-		if !address.IsValid() || !subnet.Contains(address) {
-			continue
+		if !allowUnsafe {
+			_, expectedRange, rangeErr := dnsAddressRange(config.Subnet, config.Gateway)
+			dynamicRange, parseErr := netip.ParsePrefix(config.IPRange)
+			if rangeErr != nil || parseErr != nil || dynamicRange.Masked() != expectedRange {
+				return netip.Addr{}, errors.New("managed DNS network does not reserve the proxy address; remove and recreate the environment containers without deleting its data")
+			}
 		}
 		for _, container := range network.Containers {
 			assigned, err := netip.ParsePrefix(container.IPv4Address)
-			if err == nil && assigned.Addr() == address && strings.TrimPrefix(container.Name, "/") != project+"-dns-proxy-1" {
+			if !allowUnsafe && err == nil && assigned.Addr() == address && strings.TrimPrefix(container.Name, "/") != project+"-dns-proxy-1" {
 				return netip.Addr{}, errors.New("reserved managed DNS address is already assigned to another container")
 			}
 		}
 		return address, nil
 	}
 	return netip.Addr{}, errors.New("managed DNS network has no usable IPv4 gateway")
+}
+
+func inspectDNSNetwork(ctx context.Context, engine, name string) (dockerNetwork, error) {
+	output, err := exec.CommandContext(ctx, engine, "network", "inspect", name).Output()
+	if err != nil {
+		return dockerNetwork{}, fmt.Errorf("inspect managed DNS network: %w", err)
+	}
+	var networks []dockerNetwork
+	if err := json.Unmarshal(output, &networks); err != nil || len(networks) != 1 {
+		return dockerNetwork{}, errors.New("decode managed DNS network inspection")
+	}
+	return networks[0], nil
+}
+
+func dnsProxyAddress(subnetValue, gatewayValue string) (netip.Addr, error) {
+	subnet, err := netip.ParsePrefix(subnetValue)
+	if err != nil || !subnet.Addr().Is4() {
+		return netip.Addr{}, errors.New("managed DNS requires an IPv4 subnet")
+	}
+	gateway, err := netip.ParseAddr(gatewayValue)
+	if err != nil || !gateway.Is4() || !subnet.Contains(gateway) {
+		return netip.Addr{}, errors.New("managed DNS network has an invalid gateway")
+	}
+	address := gateway.Next()
+	if !address.IsValid() || !subnet.Contains(address) {
+		return netip.Addr{}, errors.New("managed DNS network has no usable proxy address")
+	}
+	return address, nil
+}
+
+func dnsAddressRange(subnetValue, gatewayValue string) (netip.Addr, netip.Prefix, error) {
+	address, err := dnsProxyAddress(subnetValue, gatewayValue)
+	if err != nil {
+		return netip.Addr{}, netip.Prefix{}, err
+	}
+	subnet, _ := netip.ParsePrefix(subnetValue)
+	if subnet.Bits() > 27 {
+		return netip.Addr{}, netip.Prefix{}, errors.New("managed DNS requires an IPv4 subnet with room for its services")
+	}
+	subnet = subnet.Masked()
+	gateway, _ := netip.ParseAddr(gatewayValue)
+	bytes := subnet.Addr().As4()
+	bytes[subnet.Bits()/8] |= 1 << (7 - uint(subnet.Bits()%8))
+	dynamicRange := netip.PrefixFrom(netip.AddrFrom4(bytes), subnet.Bits()+1)
+	if !address.IsValid() || !subnet.Contains(address) || dynamicRange.Contains(address) || dynamicRange.Contains(gateway) {
+		return netip.Addr{}, netip.Prefix{}, errors.New("managed DNS proxy address is not outside the dynamic address range")
+	}
+	return address, dynamicRange, nil
 }
 
 func writeDNSResolver(siteFiles string, address netip.Addr) (string, error) {

@@ -272,6 +272,27 @@ AERIS_TEST_MARIADB_HEALTH=1 go test ./internal/sites -run '^TestDockerMariaDBSlo
 Set `AERIS_TEST_MARIADB_RUNTIME=runsc` to test with gVisor. The test uses
 network-isolated disposable containers and removes them afterward.
 
+Managed DNS networks reserve the proxy address outside Docker's dynamic IP
+range. Networks created by older workers do not gain that reservation on
+upgrade. Recreate their containers and network using the worker's `remove`
+and `start` lifecycle operations; `remove` preserves site files and volumes,
+unlike deletion. Inspect and resolve active or uncertain operations first.
+Portal-managed environments also require a portal version that accepts a
+confirmed stopped or removed worker result after an observed DNS failure.
+
+The DNS restart regression requires root, Docker Compose, a local Alpine image,
+an executable worker binary, and an otherwise empty **disposable Linux VM**. It
+restarts Docker:
+
+```sh
+go build -o /tmp/aeris-dns-test ./cmd/aeris
+sudo -A env AERIS_TEST_DNS_RESTART=1 AERIS_TEST_DNS_IMAGE=alpine:3.21 AERIS_TEST_DNS_PROXY_BINARY=/tmp/aeris-dns-test \
+  go test ./internal/sites -run '^TestDockerManagedDNS(DaemonRestart|LegacyNetworkRecovery)$' -count=1 -timeout=6m
+```
+
+This checks DNS forwarding, address allocation and retained volume data with
+synthetic services; it does not replace an end-to-end WordPress test.
+
 The opt-in runtime migration smoke test uses disposable Compose resources and
 requires local `mariadb:10.11`, `mariadb:11.4`, `aeris-site-runtime:33-33` and
 `aeris-site-dev-tools:33-33` images:

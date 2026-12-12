@@ -62,6 +62,9 @@ func (m *Manager) inspectRuntimeLocked(rec record, persist bool) (Site, error) {
 	if rec.Environment != "" && rec.Environment != "development" {
 		delete(required, "dev-tools")
 	}
+	if rec.DNSProxyEnabled {
+		required["dns-proxy"] = false
+	}
 	active, found, unhealthy, anyActive := false, false, false, false
 	for _, container := range containers {
 		state := strings.ToLower(container.State)
@@ -76,10 +79,17 @@ func (m *Manager) inspectRuntimeLocked(rec record, persist bool) (Site, error) {
 			active = true
 		}
 		healthy := state == "running" && (container.Health == "" || container.Health == "healthy")
+		if container.Service == "dns-proxy" {
+			healthy = state == "running" && container.Health == "healthy"
+		}
 		required[container.Service] = healthy
 		if !healthy {
 			unhealthy = true
 		}
+	}
+	allRequired := true
+	for _, healthy := range required {
+		allRequired = allRequired && healthy
 	}
 	site := rec.Site
 	switch {
@@ -87,7 +97,7 @@ func (m *Manager) inspectRuntimeLocked(rec record, persist bool) (Site, error) {
 		site.Status = "removed"
 	case !anyActive && !active:
 		site.Status = "stopped"
-	case !unhealthy && required["wordpress"] && required["mariadb"] && (len(required) == 2 || required["dev-tools"]):
+	case !unhealthy && allRequired:
 		site.Status = "ready"
 	default:
 		site.Status = "failed"
@@ -97,7 +107,14 @@ func (m *Manager) inspectRuntimeLocked(rec record, persist bool) (Site, error) {
 		site.Error = ""
 	}
 	confirmed := !anyActive && (site.Status == "stopped" || site.Status == "removed")
-	if persist && (site.Status != rec.Status || rec.Error != site.Error || rec.ConfirmedStopped != confirmed) {
+	// Keep lifecycle recovery available when the DNS sidecar is unavailable.
+	dnsUnavailable := rec.DNSProxyEnabled && !required["dns-proxy"] && site.Status == "failed"
+	for service, healthy := range required {
+		if service != "dns-proxy" && !healthy {
+			dnsUnavailable = false
+		}
+	}
+	if persist && !dnsUnavailable && (site.Status != rec.Status || rec.Error != site.Error || rec.ConfirmedStopped != confirmed) {
 		rec.Site = site
 		rec.ConfirmedStopped = confirmed
 		if err := m.writeRecord(rec); err != nil {

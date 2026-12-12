@@ -94,6 +94,52 @@ func TestRuntimeStatusDoesNotRequireDevelopmentToolsOutsideDevelopment(t *testin
 	}
 }
 
+func TestRuntimeStatusRequiresManagedDNS(t *testing.T) {
+	for _, tt := range []struct {
+		name, output, want string
+	}{
+		{"missing", healthyRuntimeJSON, "failed"},
+		{"stopped", strings.TrimSuffix(healthyRuntimeJSON, "]") + `,{"Service":"dns-proxy","State":"exited"}]`, "failed"},
+		{"unverified", strings.TrimSuffix(healthyRuntimeJSON, "]") + `,{"Service":"dns-proxy","State":"running"}]`, "failed"},
+		{"healthy", strings.TrimSuffix(healthyRuntimeJSON, "]") + `,{"Service":"dns-proxy","State":"running","Health":"healthy"}]`, "ready"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			m := newTestManager(t, &runtimeRunner{output: tt.output})
+			rec := runtimeFixture(t, m, "ready")
+			rec.DNSProxyEnabled = true
+			if err := m.writeRecord(rec); err != nil {
+				t.Fatal(err)
+			}
+
+			got, err := m.Get(rec.Slug)
+			if err != nil || got.Status != tt.want {
+				t.Fatalf("Get = %#v, %v; want %s", got, err, tt.want)
+			}
+			saved, err := m.readRecord(rec.Slug)
+			if err != nil || saved.Status != "ready" {
+				t.Fatalf("DNS outage changed durable lifecycle state: %#v, %v", saved, err)
+			}
+		})
+	}
+}
+
+func TestRuntimeStatusPersistsNonDNSFailuresDuringDNSOutage(t *testing.T) {
+	output := `[{"Service":"wordpress","State":"exited"},{"Service":"mariadb","State":"running","Health":"healthy"},{"Service":"dev-tools","State":"running"}]`
+	m := newTestManager(t, &runtimeRunner{output: output})
+	rec := runtimeFixture(t, m, "ready")
+	rec.DNSProxyEnabled = true
+	if err := m.writeRecord(rec); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Get(rec.Slug); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := m.readRecord(rec.Slug)
+	if err != nil || saved.Status != "failed" {
+		t.Fatalf("non-DNS failure was not persisted: %#v, %v", saved, err)
+	}
+}
+
 func TestRuntimeStatusPreservesPendingAndFailedOperations(t *testing.T) {
 	for _, state := range []string{"provisioning", "operating", "purging", "purge_failed", "failed"} {
 		t.Run(state, func(t *testing.T) {
