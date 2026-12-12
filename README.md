@@ -257,6 +257,21 @@ Keep the `deploy/wordpress/` templates available alongside the worker. See
 the [testing guide](https://github.com/mirror-and-mountain/aeris-docs/blob/main/development/worker-testing.md) for optional
 integration tests and their prerequisites.
 
+While starting, MariaDB health checks allow five minutes for initialization
+before failures count toward the unhealthy threshold. A successful check marks
+the database healthy immediately; later failures count normally. Existing
+environments pinned to an earlier runtime retain its templates until explicitly
+upgraded.
+
+To test slow MariaDB startup with a locally available `mariadb:10.11` image:
+
+```sh
+AERIS_TEST_MARIADB_HEALTH=1 go test ./internal/sites -run '^TestDockerMariaDBSlowStartup$' -count=1 -timeout=6m
+```
+
+Set `AERIS_TEST_MARIADB_RUNTIME=runsc` to test with gVisor. The test uses
+network-isolated disposable containers and removes them afterward.
+
 The opt-in runtime migration smoke test uses disposable Compose resources and
 requires local `mariadb:10.11`, `mariadb:11.4`, `aeris-site-runtime:33-33` and
 `aeris-site-dev-tools:33-33` images:
