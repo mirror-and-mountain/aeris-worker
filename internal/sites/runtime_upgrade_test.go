@@ -14,16 +14,27 @@ import (
 )
 
 type runtimeUpgradeRunner struct {
-	commands   []string
-	imported   string
-	badMount   bool
-	failImport bool
-	managedDNS bool
+	commands         []string
+	imported         string
+	badMount         bool
+	failImport       bool
+	managedDNS       bool
+	builtRuntime     bool
+	failRuntimeBuild bool
 }
 
 func (r *runtimeUpgradeRunner) Run(_ context.Context, _ string, args, _ []string, out io.Writer) error {
 	command := strings.Join(args, " ")
 	r.commands = append(r.commands, command)
+	if contains(args, "build") && contains(args, "wordpress") {
+		if r.failRuntimeBuild {
+			return errors.New("runtime image build failed")
+		}
+		r.builtRuntime = true
+	}
+	if r.managedDNS && contains(args, "up") && contains(args, "--wait") && contains(args, "mariadb") && !r.builtRuntime {
+		return errors.New("DNS proxy runtime image is unavailable")
+	}
 	if strings.Contains(command, "config get table_prefix") {
 		_, err := io.WriteString(out, "custom_\n")
 		return err
@@ -109,15 +120,17 @@ func TestRuntimeUpgradeImportsIntoFreshDatabaseAndFencesFailures(t *testing.T) {
 		badMount   bool
 		failImport bool
 		managedDNS bool
+		failBuild  bool
 		success    bool
 	}{
 		{name: "success", success: true},
 		{name: "managed DNS", managedDNS: true, success: true},
+		{name: "runtime build failure", managedDNS: true, failBuild: true},
 		{name: "wrong mount", badMount: true},
 		{name: "import failure", failImport: true},
 	} {
 		t.Run(spec.name, func(t *testing.T) {
-			runner := &runtimeUpgradeRunner{badMount: spec.badMount, failImport: spec.failImport, managedDNS: spec.managedDNS}
+			runner := &runtimeUpgradeRunner{badMount: spec.badMount, failImport: spec.failImport, managedDNS: spec.managedDNS, failRuntimeBuild: spec.failBuild}
 			m, rec, journal := runtimeUpgradeFixture(t, runner)
 			rec.DNSProxyEnabled = spec.managedDNS
 			if err := m.writeRecord(rec); err != nil {
@@ -149,8 +162,8 @@ func TestRuntimeUpgradeImportsIntoFreshDatabaseAndFencesFailures(t *testing.T) {
 				if err := m.DeleteBackup(rec.Slug, journal.BackupID); !errors.Is(err, ErrConflict) {
 					t.Fatalf("safety backup was not retained: %v", err)
 				}
-				if spec.badMount && strings.Contains(commands, "up -d --wait mariadb") {
-					t.Fatal("database started before its mount was verified")
+				if (spec.badMount || spec.failBuild) && strings.Contains(commands, "up -d --wait mariadb") {
+					t.Fatal("database started before its mount and runtime image were ready")
 				}
 			}
 		})
@@ -184,6 +197,28 @@ func TestRuntimeUpgradeRecoveryWithManagedDNS(t *testing.T) {
 	original, err := os.ReadFile(filepath.Join(m.root, rec.Slug, "database", "original"))
 	if err != nil || string(original) != "untouched" {
 		t.Fatalf("original database was changed: %q %v", original, err)
+	}
+}
+
+func TestRuntimeUpgradeRecoveryBuildFailureKeepsFence(t *testing.T) {
+	runner := &runtimeUpgradeRunner{badMount: true, managedDNS: true}
+	m, rec, j := runtimeUpgradeFixture(t, runner)
+	rec.DNSProxyEnabled = true
+	if err := m.writeRecord(rec); err != nil {
+		t.Fatal(err)
+	}
+	m.runRuntimeUpgrade(context.Background(), rec, j)
+	runner.badMount, runner.failRuntimeBuild = false, true
+	recoveryID := "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
+	if _, err := m.RecoverRuntimeUpgrade(rec.Slug, j.OperationID, recoveryID, true); err != nil {
+		t.Fatal(err)
+	}
+	m.jobs.Wait()
+	status, err := m.RuntimeUpgrade(rec.Slug, j.OperationID)
+	current, readErr := m.readRecord(rec.Slug)
+	if err != nil || readErr != nil || status.State != "failed" || current.RuntimeUpgradeID != j.OperationID ||
+		current.Status != "failed" || runner.imported != "" || strings.Contains(strings.Join(runner.commands, "\n"), "up -d --wait mariadb") {
+		t.Fatalf("recovery build failure was not fenced: %+v %+v %v %v", status, current.Site, err, readErr)
 	}
 }
 

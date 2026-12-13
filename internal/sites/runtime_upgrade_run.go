@@ -83,7 +83,7 @@ func (m *Manager) applyRuntimeUpgrade(ctx context.Context, rec record, j *runtim
 	if err := m.runtimeUpgradePhase(ctx, j, "starting fresh database"); err != nil {
 		return err
 	}
-	if err := m.runLifecycleContext(ctx, target, []string{"up", "-d", "--wait", "mariadb"}); err != nil {
+	if err := m.startRuntimeUpgradeDatabase(ctx, target); err != nil {
 		return err
 	}
 	if err := m.runtimeUpgradePhase(ctx, j, "importing safety backup"); err != nil {
@@ -93,6 +93,15 @@ func (m *Manager) applyRuntimeUpgrade(ctx context.Context, rec record, j *runtim
 		return err
 	}
 	return m.startUpgradedRuntime(ctx, target, j)
+}
+
+func (m *Manager) startRuntimeUpgradeDatabase(ctx context.Context, target record) error {
+	if target.DNSProxyEnabled {
+		if err := m.runLifecycleContext(ctx, target, []string{"build", "wordpress"}); err != nil {
+			return fmt.Errorf("build runtime image for managed DNS: %w", err)
+		}
+	}
+	return m.runLifecycleContext(ctx, target, []string{"up", "-d", "--wait", "mariadb"})
 }
 
 func (m *Manager) prepareRuntimeUpgradeDatabase(ctx context.Context, rec record, j *runtimeUpgradeJournal, binding *runtimeBinding, name string) (record, error) {

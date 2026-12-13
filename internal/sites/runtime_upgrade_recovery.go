@@ -139,7 +139,7 @@ func (m *Manager) applyRuntimeRecovery(ctx context.Context, rec record, j *runti
 	if err := m.runtimeUpgradePhase(ctx, j, "starting recovery database"); err != nil {
 		return err
 	}
-	if err := m.runLifecycleContext(ctx, target, []string{"up", "-d", "--wait", "mariadb"}); err != nil {
+	if err := m.startRuntimeUpgradeDatabase(ctx, target); err != nil {
 		return err
 	}
 	if err := m.runtimeUpgradePhase(ctx, j, "importing recovery database"); err != nil {
