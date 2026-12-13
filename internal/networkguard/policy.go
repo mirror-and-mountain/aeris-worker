@@ -119,7 +119,7 @@ func Apply(ctx context.Context, config Config) error {
 	if err != nil {
 		return err
 	}
-	tableExists, err := tableExists(ctx)
+	tableExists, err := tableExists(ctx, "aeris_isolation")
 	if err != nil {
 		return err
 	}
@@ -138,7 +138,7 @@ func Apply(ctx context.Context, config Config) error {
 	return nil
 }
 
-func tableExists(ctx context.Context) (bool, error) {
+func tableExists(ctx context.Context, table string) (bool, error) {
 	command := exec.CommandContext(ctx, "nft", "list", "tables")
 	output, err := command.Output()
 	if err != nil {
@@ -146,7 +146,7 @@ func tableExists(ctx context.Context) (bool, error) {
 	}
 	for _, line := range strings.Split(string(output), "\n") {
 		fields := strings.Fields(line)
-		if len(fields) == 3 && fields[0] == "table" && fields[1] == "inet" && fields[2] == "aeris_isolation" {
+		if len(fields) == 3 && fields[0] == "table" && fields[1] == "inet" && fields[2] == table {
 			return true, nil
 		}
 	}

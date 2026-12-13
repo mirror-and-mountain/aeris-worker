@@ -28,6 +28,9 @@ type DevelopmentSSHStatus struct {
 	IdleWarningSeconds int        `json:"idle_warning_seconds"`
 	IdleExpiresAt      *time.Time `json:"idle_expires_at"`
 	IdleWarning        bool       `json:"idle_warning"`
+	FirewallMode       string     `json:"firewall_mode"`
+	PortStart          int        `json:"port_start"`
+	PortEnd            int        `json:"port_end"`
 }
 
 func nativeSSHOpen(rec record) bool {
@@ -35,7 +38,7 @@ func nativeSSHOpen(rec record) bool {
 }
 
 // ValidSSHConfiguration validates optional operator settings. Empty values
-// retain the legacy loopback defaults.
+// leave native SSH unavailable through the loopback defaults.
 func ValidSSHConfiguration(bind, host string) error {
 	if bind != "" && net.ParseIP(bind) == nil {
 		return errors.New("SSH bind address must be a literal IP address")
@@ -99,6 +102,7 @@ func (m *Manager) developmentSSHStatusLocked(rec record) DevelopmentSSHStatus {
 			HostKey: rec.SSH.HostKey, Fingerprints: []string{}},
 		Hostname: m.sshPublicHost, IdleTimeoutSeconds: int(editorIdleTimeout / time.Second),
 		IdleWarningSeconds: int(editorIdleWarning / time.Second),
+		FirewallMode:       m.sshPolicy.Mode, PortStart: m.sshPolicy.PortStart, PortEnd: m.sshPolicy.PortEnd,
 	}
 	if nativeSSHOpen(rec) {
 		status.Fingerprints = append(status.Fingerprints, rec.SSH.Fingerprints...)
@@ -112,6 +116,8 @@ func (m *Manager) developmentSSHStatusLocked(rec record) DevelopmentSSHStatus {
 	}
 	var reason string
 	switch {
+	case m.sshPolicy.Mode == "managed" && !m.sshFirewallActive:
+		reason = "The managed worker SSH firewall is unavailable."
 	case !m.nativeSSHConfigured():
 		reason = "Configure an externally reachable SSH bind address and public host."
 	case !m.nativeSSHTemplateAvailable():
@@ -145,7 +151,7 @@ func (m *Manager) ConfigureDevelopmentSSH(slug string, req SSHRequest) (Developm
 	if err != nil {
 		return DevelopmentSSHStatus{}, err
 	}
-	if req.Port < 0 || (req.Port != 0 && (req.Port < 1024 || req.Port > 65535)) {
+	if req.Port < 0 || (req.Port != 0 && (req.Port < m.sshPolicy.PortStart || req.Port > m.sshPolicy.PortEnd)) {
 		return DevelopmentSSHStatus{}, fmt.Errorf("%w: invalid SSH port", ErrInvalid)
 	}
 	m.mu.Lock()
@@ -175,7 +181,7 @@ func (m *Manager) ConfigureDevelopmentSSH(slug string, req SSHRequest) (Developm
 	if req.Port == 0 && rec.DevelopmentSSH.State == "enabled" {
 		req.Port = rec.SSH.Port
 	}
-	if req.Port == 0 && rec.DevelopmentSSH.LastPort != 0 {
+	if req.Port == 0 && rec.DevelopmentSSH.LastPort >= m.sshPolicy.PortStart && rec.DevelopmentSSH.LastPort <= m.sshPolicy.PortEnd {
 		sites, listErr := m.listLocked()
 		if listErr != nil {
 			return DevelopmentSSHStatus{}, listErr
@@ -207,6 +213,10 @@ func (m *Manager) ConfigureDevelopmentSSH(slug string, req SSHRequest) (Developm
 	if err := m.writeRecord(rec); err != nil {
 		return DevelopmentSSHStatus{}, err
 	}
+	if err := m.reconcileSSHFirewall(m.ctx); err != nil {
+		cleanup := m.runSSH(rec, []string{"rm", "-s", "-f", "ssh"}, io.Discard)
+		return DevelopmentSSHStatus{}, errors.Join(err, cleanup)
+	}
 	dir := filepath.Join(m.root, slug, "ssh")
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return DevelopmentSSHStatus{}, err
@@ -231,6 +241,11 @@ func (m *Manager) ConfigureDevelopmentSSH(slug string, req SSHRequest) (Developm
 	rec.DevelopmentSSH.LastPort = rec.SSH.Port
 	if err := m.writeRecord(rec); err != nil {
 		return DevelopmentSSHStatus{}, err
+	}
+	if err := m.reconcileSSHFirewall(ctx); err != nil {
+		cleanup := m.runSSHContext(ctx, rec, []string{"rm", "-s", "-f", "ssh"}, io.Discard)
+		rec.DevelopmentSSH.State = "failed"
+		return DevelopmentSSHStatus{}, errors.Join(err, cleanup, m.writeRecord(rec))
 	}
 	m.nativeIdle[slug] = &editorIdleState{generation: generation, expires: time.Now().Add(editorIdleTimeout), samples: make(map[string]string)}
 	return m.developmentSSHStatusLocked(rec), nil
@@ -257,8 +272,9 @@ func (m *Manager) disableDevelopmentSSHLocked(rec record, ctx context.Context) (
 	if err := m.writeRecord(rec); err != nil {
 		return DevelopmentSSHStatus{}, err
 	}
-	if _, err := m.disableSSHLocked(rec, ctx); err != nil {
-		return DevelopmentSSHStatus{}, err
+	firewallErr := m.reconcileSSHFirewall(ctx)
+	if _, err := m.disableSSHLocked(rec, ctx); err != nil || firewallErr != nil {
+		return DevelopmentSSHStatus{}, errors.Join(err, firewallErr)
 	}
 	if err := os.Remove(filepath.Join(m.root, rec.Slug, "ssh", "user_keys")); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return DevelopmentSSHStatus{}, err
@@ -308,6 +324,18 @@ func (m *Manager) checkDevelopmentSSHIdle(ctx context.Context, now func() time.T
 		if err == nil && rec.DevelopmentSSH.Generation == idle.generation && nativeSSHOpen(rec) {
 			records = append(records, rec)
 		}
+	}
+	if err := m.reconcileSSHFirewall(ctx); err != nil {
+		for _, rec := range records {
+			stop, cancel := context.WithTimeout(ctx, 10*time.Second)
+			cleanup := m.runSSHContext(stop, rec, []string{"rm", "-s", "-f", "ssh"}, io.Discard)
+			cancel()
+			rec.DevelopmentSSH.State = "failed"
+			err = errors.Join(err, cleanup, m.writeRecord(rec))
+		}
+		slog.Error("worker SSH firewall reconciliation failed; attempted to stop native listeners", "error", err)
+		m.mu.Unlock()
+		return
 	}
 	m.mu.Unlock()
 	for _, rec := range records {

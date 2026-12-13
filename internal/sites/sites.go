@@ -58,6 +58,7 @@ type Request struct {
 	ThemeRepository string              `json:"theme_repository,omitempty"`
 	ThemeRef        string              `json:"theme_ref,omitempty"`
 	Resources       *ResourceAllocation `json:"resources,omitempty"`
+	ResourceHoldID  string              `json:"resource_hold_id,omitempty"`
 }
 
 type Site struct {
@@ -84,6 +85,7 @@ type Site struct {
 
 type record struct {
 	Site
+	ResourceHoldID         string               `json:"resource_hold_id,omitempty"`
 	Project                string               `json:"project"`
 	DBPassword             string               `json:"db_password"`
 	RootPassword           string               `json:"root_password"`
@@ -254,6 +256,9 @@ type Manager struct {
 	publicURLs          bool
 	dnsEnabled          bool
 	sshBind             string
+	sshPolicy           SSHPolicy
+	sshFirewallActive   bool
+	applySSHIngress     func(context.Context, networkguard.SSHIngress) error
 	syncRuns            map[string]*portalSyncRun
 	restoreUploads      map[string]int
 	editor              *editorGateway
@@ -398,6 +403,11 @@ func newManagerWithWorkerLock(ctx context.Context, root, templates, engine strin
 		return nil, errors.New("AERIS_SSH_BIND_ADDRESS must be a literal IP address")
 	}
 	m := &Manager{root: root, templates: templates, engine: engine, siteUID: uid, siteGID: gid, ctx: ctx, runner: runner, lock: lock, gitHosts: gitHosts, publicURLs: publicURLs, dnsEnabled: dnsEnabled, sshBind: bind, hostname: hostname, syncRuns: make(map[string]*portalSyncRun)}
+	m.sshPolicy, err = configuredSSHPolicy()
+	if err != nil {
+		_ = lock.Close()
+		return nil, err
+	}
 	if err := m.configureSiteIdentities(); err != nil {
 		_ = lock.Close()
 		return nil, err
@@ -470,6 +480,10 @@ func newManagerWithWorkerLock(ctx context.Context, root, templates, engine strin
 		return nil, err
 	}
 	if err := m.recoverDevelopmentSSH(); err != nil {
+		m.Close()
+		return nil, err
+	}
+	if err := m.initializeSSHFirewall(); err != nil {
 		m.Close()
 		return nil, err
 	}
@@ -672,7 +686,7 @@ func (m *Manager) Create(req Request) (Site, error) {
 	if err := operation.ctx.Err(); err != nil {
 		return Site{}, err
 	}
-	if err := m.admitEnvironmentResources(req.Environment, *req.Resources); err != nil {
+	if err := m.admitHeldEnvironment(req); err != nil {
 		return Site{}, err
 	}
 	quotaProjectID, err := m.reserveQuotaProject(*req.Resources)
@@ -785,6 +799,7 @@ func (m *Manager) Create(req Request) (Site, error) {
 		siteURL = req.PublicURL
 	}
 	rec := record{
+		ResourceHoldID:  req.ResourceHoldID,
 		Site:            Site{Slug: req.Slug, ThemeSlug: req.ThemeSlug, Environment: req.Environment, SourceSiteSlug: req.SourceSiteSlug, Title: req.Title, Port: req.Port, URL: siteURL, Status: "provisioning", Resources: *req.Resources},
 		Project:         "aeris-" + req.Slug + "-" + suffix,
 		DBPassword:      dbPassword,
@@ -989,7 +1004,7 @@ func (m *Manager) listSites(recoverFencedRuntime bool) ([]Site, error) {
 	}
 	sites := make([]Site, 0)
 	for _, entry := range entries {
-		if !entry.IsDir() || entry.Name() == ".environment-sync" || entry.Name() == ".restores" || entry.Name() == ".emergency-intents" || entry.Name() == ".runtime-releases" {
+		if !entry.IsDir() || entry.Name() == ".environment-sync" || entry.Name() == ".restores" || entry.Name() == ".emergency-intents" || entry.Name() == ".runtime-releases" || entry.Name() == ".capacity-holds" {
 			continue
 		}
 		rec, err := m.readRecord(entry.Name())

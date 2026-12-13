@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"github.com/mirror-and-mountain/aeris-worker/internal/sites"
 )
@@ -20,6 +21,9 @@ func runConfigure(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	memory := flags.Int64("memory-mb", 0, "total site RAM budget in MiB")
 	sshBind := flags.String("ssh-bind-address", "", "SSH listener bind IP (empty restores loopback)")
 	sshHost := flags.String("ssh-public-host", "", "public SSH hostname or IP (empty restores localhost)")
+	sshMode := flags.String("ssh-firewall-mode", "", "SSH firewall ownership: manual or managed (Linux Docker/nftables)")
+	sshStart := flags.Int("ssh-port-start", 0, "first exclusively reserved native SSH TCP port (default 49152)")
+	sshEnd := flags.Int("ssh-port-end", 0, "last exclusively reserved native SSH TCP port (default 65535)")
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
@@ -118,8 +122,25 @@ func runConfigure(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	if provided["ssh-public-host"] {
 		config.SSHPublicHost = *sshHost
 	}
+	if provided["ssh-firewall-mode"] {
+		config.SSHFirewallMode = *sshMode
+	}
+	if provided["ssh-port-start"] {
+		config.SSHPortStart = *sshStart
+	}
+	if provided["ssh-port-end"] {
+		config.SSHPortEnd = *sshEnd
+	}
 	if err := sites.ValidSSHConfiguration(config.SSHBindAddress, config.SSHPublicHost); err != nil {
 		fmt.Fprintf(stderr, "Error configuring SSH: %v\n", err)
+		return 1
+	}
+	if err := sites.ValidSSHPolicy(config.SSHFirewallMode, config.SSHPortStart, config.SSHPortEnd); err != nil {
+		fmt.Fprintf(stderr, "Error configuring SSH: %v\n", err)
+		return 1
+	}
+	if config.SSHFirewallMode == "managed" && (runtime.GOOS != "linux" || config.Engine != "docker") {
+		fmt.Fprintln(stderr, "Error configuring SSH: managed firewall requires a Linux Docker worker.")
 		return 1
 	}
 	if err := replaceInstallationConfig(paths.root, config); err != nil {

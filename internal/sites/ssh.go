@@ -10,11 +10,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	mathrand "math/rand/v2"
 	"net"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -226,7 +228,11 @@ func (m *Manager) configureSSHContextLocked(ctx context.Context, rec record, req
 		return SSHStatus{}, err
 	}
 	if req.Port == 0 {
-		req.Port, err = chooseSSHPort(reserved, m.sshBind)
+		if nativeSSHOpen(rec) {
+			req.Port, err = chooseNativeSSHPort(reserved, m.sshBind, m.sshPolicy.PortStart, m.sshPolicy.PortEnd)
+		} else {
+			req.Port, err = chooseSSHPort(reserved, m.sshBind)
+		}
 		if err != nil {
 			return SSHStatus{}, err
 		}
@@ -354,7 +360,31 @@ func chooseSSHPort(reserved []Site, bind string) (int, error) {
 	}
 	return 0, errors.New("could not select an unassigned SSH port")
 }
-
+func chooseNativeSSHPort(reserved []Site, bind string, start, end int) (int, error) {
+	used := make(map[int]bool, len(reserved))
+	for _, site := range reserved {
+		used[site.Port] = true
+	}
+	offset := mathrand.IntN(end - start + 1)
+	for i := 0; i <= end-start; i++ {
+		port := start + (offset+i)%(end-start+1)
+		if used[port] {
+			continue
+		}
+		listener, err := net.Listen("tcp", net.JoinHostPort(bind, strconv.Itoa(port)))
+		if errors.Is(err, syscall.EADDRINUSE) {
+			continue
+		}
+		if err != nil {
+			return 0, fmt.Errorf("allocate native SSH port: %w", err)
+		}
+		if err := listener.Close(); err != nil {
+			return 0, err
+		}
+		return port, nil
+	}
+	return 0, errors.New("native SSH port range is exhausted")
+}
 func (m *Manager) ensureHostKey(rec record) (string, error) {
 	dir := filepath.Join(m.root, rec.Slug, "ssh")
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -388,20 +418,28 @@ func (m *Manager) ensureHostKey(rec record) (string, error) {
 func writePrivateFile(path string, data []byte) error {
 	f, err := os.CreateTemp(filepath.Dir(path), ".ssh-*")
 	if err != nil {
-		return fmt.Errorf("create private SSH file: %w", err)
+		return fmt.Errorf("create private file: %w", err)
 	}
 	defer os.Remove(f.Name())
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
-		return fmt.Errorf("write private SSH file: %w", err)
+		return fmt.Errorf("write private file: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("sync private file: %w", err)
 	}
 	if err := f.Close(); err != nil {
-		return fmt.Errorf("close private SSH file: %w", err)
+		return fmt.Errorf("close private file: %w", err)
 	}
 	if err := os.Rename(f.Name(), path); err != nil {
-		return fmt.Errorf("save private SSH file: %w", err)
+		return fmt.Errorf("save private file: %w", err)
 	}
-	return nil
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return fmt.Errorf("open private file directory: %w", err)
+	}
+	return errors.Join(dir.Sync(), dir.Close())
 }
 
 func (m *Manager) runSSH(rec record, operation []string, output io.Writer) error {

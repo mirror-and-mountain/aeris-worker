@@ -130,21 +130,24 @@ func parseCertificatePEM(data []byte, name string) ([]*x509.Certificate, error) 
 }
 
 type installationConfig struct {
-	Listen         string                 `json:"listen"`
-	Version        string                 `json:"version"`
-	InstallDir     string                 `json:"install_dir"`
-	DataDir        string                 `json:"data_dir"`
-	CredentialsDir string                 `json:"credentials_dir"`
-	Engine         string                 `json:"engine"`
-	Path           string                 `json:"path,omitempty"`
-	Home           string                 `json:"home,omitempty"`
-	Resources      *installationResources `json:"resources,omitempty"`
-	NetworkGuard   *networkguard.Config   `json:"network_guard,omitempty"`
-	SiteIDStart    uint32                 `json:"site_id_start,omitempty"`
-	SiteIDEnd      uint32                 `json:"site_id_end,omitempty"`
-	SSHBindAddress string                 `json:"ssh_bind_address,omitempty"`
-	SSHPublicHost  string                 `json:"ssh_public_host,omitempty"`
-	ReuseData      bool                   `json:"-"`
+	Listen          string                 `json:"listen"`
+	Version         string                 `json:"version"`
+	InstallDir      string                 `json:"install_dir"`
+	DataDir         string                 `json:"data_dir"`
+	CredentialsDir  string                 `json:"credentials_dir"`
+	Engine          string                 `json:"engine"`
+	Path            string                 `json:"path,omitempty"`
+	Home            string                 `json:"home,omitempty"`
+	Resources       *installationResources `json:"resources,omitempty"`
+	NetworkGuard    *networkguard.Config   `json:"network_guard,omitempty"`
+	SiteIDStart     uint32                 `json:"site_id_start,omitempty"`
+	SiteIDEnd       uint32                 `json:"site_id_end,omitempty"`
+	SSHBindAddress  string                 `json:"ssh_bind_address,omitempty"`
+	SSHPublicHost   string                 `json:"ssh_public_host,omitempty"`
+	SSHFirewallMode string                 `json:"ssh_firewall_mode,omitempty"`
+	SSHPortStart    int                    `json:"ssh_port_start,omitempty"`
+	SSHPortEnd      int                    `json:"ssh_port_end,omitempty"`
+	ReuseData       bool                   `json:"-"`
 }
 
 type installPaths struct {
@@ -272,7 +275,18 @@ func configureServiceEnvironment(config installationConfig) error {
 	if err := sites.ValidSSHConfiguration(config.SSHBindAddress, config.SSHPublicHost); err != nil {
 		return err
 	}
-	for name, value := range map[string]string{"AERIS_SSH_BIND_ADDRESS": config.SSHBindAddress, "AERIS_SSH_PUBLIC_HOST": config.SSHPublicHost} {
+	if err := sites.ValidSSHPolicy(config.SSHFirewallMode, config.SSHPortStart, config.SSHPortEnd); err != nil {
+		return err
+	}
+	values := map[string]string{"AERIS_SSH_BIND_ADDRESS": config.SSHBindAddress, "AERIS_SSH_PUBLIC_HOST": config.SSHPublicHost,
+		"AERIS_SSH_FIREWALL_MODE": config.SSHFirewallMode, "AERIS_SSH_PORT_START": "", "AERIS_SSH_PORT_END": ""}
+	if config.SSHPortStart != 0 {
+		values["AERIS_SSH_PORT_START"] = strconv.Itoa(config.SSHPortStart)
+	}
+	if config.SSHPortEnd != 0 {
+		values["AERIS_SSH_PORT_END"] = strconv.Itoa(config.SSHPortEnd)
+	}
+	for name, value := range values {
 		if err := os.Setenv(name, value); err != nil {
 			return fmt.Errorf("configure %s: %w", name, err)
 		}
@@ -1198,6 +1212,9 @@ func loadInstallation() (installPaths, installationConfig, error) {
 		return installPaths{}, installationConfig{}, fmt.Errorf("invalid installation config: %w", err)
 	}
 	if err := sites.ValidSSHConfiguration(config.SSHBindAddress, config.SSHPublicHost); err != nil {
+		return installPaths{}, installationConfig{}, fmt.Errorf("invalid installation config: %w", err)
+	}
+	if err := sites.ValidSSHPolicy(config.SSHFirewallMode, config.SSHPortStart, config.SSHPortEnd); err != nil {
 		return installPaths{}, installationConfig{}, fmt.Errorf("invalid installation config: %w", err)
 	}
 	if !releaseTagPattern.MatchString(config.Version) || (config.Engine != "docker" && config.Engine != "podman") {

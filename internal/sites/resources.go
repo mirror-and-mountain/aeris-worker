@@ -115,21 +115,23 @@ func (a ResourceAllocation) total(environment string) (ServiceLimit, error) {
 }
 
 type ResourceStatus struct {
-	HostID                  string        `json:"host_id"`
-	Hostname                string        `json:"hostname,omitempty"`
-	Configured              bool          `json:"configured"`
-	Budget                  ServiceLimit  `json:"budget"`
-	Reserved                ServiceLimit  `json:"reserved"`
-	Remaining               ServiceLimit  `json:"remaining"`
-	DiskQuota               bool          `json:"disk_quota_supported"`
-	DiskBudgetMB            int64         `json:"disk_budget_mb"`
-	DiskReservedMB          int64         `json:"disk_reserved_mb"`
-	DiskRemainingMB         int64         `json:"disk_remaining_mb"`
-	Error                   string        `json:"error,omitempty"`
-	Capacity                *ServiceLimit `json:"capacity,omitempty"`
-	Overhead                *ServiceLimit `json:"overhead,omitempty"`
-	EnvironmentReservations bool          `json:"environment_reservations"`
-	EnvironmentsRegistered  int64         `json:"environments_registered"`
+	HostID                  string            `json:"host_id"`
+	Hostname                string            `json:"hostname,omitempty"`
+	Configured              bool              `json:"configured"`
+	Budget                  ServiceLimit      `json:"budget"`
+	Reserved                ServiceLimit      `json:"reserved"`
+	Remaining               ServiceLimit      `json:"remaining"`
+	DiskQuota               bool              `json:"disk_quota_supported"`
+	DiskBudgetMB            int64             `json:"disk_budget_mb"`
+	DiskReservedMB          int64             `json:"disk_reserved_mb"`
+	DiskRemainingMB         int64             `json:"disk_remaining_mb"`
+	Error                   string            `json:"error,omitempty"`
+	Capacity                *ServiceLimit     `json:"capacity,omitempty"`
+	Overhead                *ServiceLimit     `json:"overhead,omitempty"`
+	EnvironmentReservations bool              `json:"environment_reservations"`
+	EnvironmentsRegistered  int64             `json:"environments_registered"`
+	ResourceHoldsSupported  bool              `json:"resource_holds_supported"`
+	HeldCapacity            ReservationCredit `json:"held_capacity"`
 }
 
 // ReservationCredit is the capacity already charged for an installed environment.
@@ -228,7 +230,7 @@ func (m *Manager) ResourceStatus() (ResourceStatus, error) {
 
 func (m *Manager) resourceStatusLocked() (ResourceStatus, error) {
 	s := ResourceStatus{HostID: m.hostID, Hostname: m.hostname, Configured: m.hostBudget != (ServiceLimit{}), Budget: m.hostBudget, DiskQuota: m.quota != nil, DiskBudgetMB: m.diskBudgetMB,
-		EnvironmentReservations: true}
+		EnvironmentReservations: true, ResourceHoldsSupported: true}
 	if m.hostCapacity != (ServiceLimit{}) {
 		capacity, overhead := m.hostCapacity, m.hostOverhead
 		s.Capacity, s.Overhead = &capacity, &overhead
@@ -259,6 +261,42 @@ func (m *Manager) resourceStatusLocked() (ResourceStatus, error) {
 		s.Reserved.MemoryMB += credit.MemoryMB
 		s.DiskReservedMB += credit.DiskMB
 	}
+	holds, err := m.activeResourceHolds()
+	if err != nil {
+		return s, err
+	}
+	for _, hold := range holds {
+		for name, environment := range hold.Environments {
+			credit, err := heldCredit(name, environment, hold.ManagedDNS)
+			if err != nil {
+				return s, err
+			}
+			for _, site := range sites {
+				if site.Slug == environment.Slug {
+					rec, err := m.readRecord(site.Slug)
+					if err != nil {
+						return s, err
+					}
+					if rec.ResourceHoldID != hold.ID || environmentName(rec) != name || rec.Resources != environment.Resources {
+						return s, fmt.Errorf("capacity hold %s conflicts with an installed environment", hold.ID)
+					}
+					installed, err := reservationCredit(rec)
+					if err != nil {
+						return s, err
+					}
+					credit.CPUMillis = max(0, credit.CPUMillis-installed.CPUMillis)
+					credit.MemoryMB = max(0, credit.MemoryMB-installed.MemoryMB)
+					credit.DiskMB = max(0, credit.DiskMB-installed.DiskMB)
+				}
+			}
+			s.HeldCapacity.CPUMillis += credit.CPUMillis
+			s.HeldCapacity.MemoryMB += credit.MemoryMB
+			s.HeldCapacity.DiskMB += credit.DiskMB
+		}
+	}
+	s.Reserved.CPUMillis += s.HeldCapacity.CPUMillis
+	s.Reserved.MemoryMB += s.HeldCapacity.MemoryMB
+	s.DiskReservedMB += s.HeldCapacity.DiskMB
 	s.Remaining.CPUMillis = s.Budget.CPUMillis - s.Reserved.CPUMillis
 	s.Remaining.MemoryMB = s.Budget.MemoryMB - s.Reserved.MemoryMB
 	s.DiskRemainingMB = s.DiskBudgetMB - s.DiskReservedMB
@@ -368,6 +406,24 @@ func (m *Manager) admitStartLocked(rec record) error {
 		need.CPUMillis += dnsProxyResourceLimit.CPUMillis
 		need.MemoryMB += dnsProxyResourceLimit.MemoryMB
 	}
+	if rec.ResourceHoldID != "" {
+		hold, err := m.readResourceHold(rec.ResourceHoldID)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		if err == nil && time.Now().Before(hold.ExpiresAt) {
+			environment, found := hold.Environments[environmentName(rec)]
+			if !found || environment.Slug != rec.Slug || environment.Resources != rec.Resources {
+				return fmt.Errorf("%w: environment differs from its active checkout hold", ErrConflict)
+			}
+			held, err := heldCredit(environmentName(rec), environment, hold.ManagedDNS)
+			if err != nil {
+				return err
+			}
+			credit.CPUMillis = max(credit.CPUMillis, held.CPUMillis)
+			credit.MemoryMB = max(credit.MemoryMB, held.MemoryMB)
+		}
+	}
 	return m.checkCapacity(status, ServiceLimit{need.CPUMillis - credit.CPUMillis, need.MemoryMB - credit.MemoryMB}, 0)
 }
 
@@ -378,6 +434,15 @@ func (m *Manager) UpdateResources(slug string, allocation ResourceAllocation) (S
 	rec, err := m.lifecycleRecord(slug)
 	if err != nil {
 		return Site{}, err
+	}
+	if rec.ResourceHoldID != "" {
+		hold, err := m.readResourceHold(rec.ResourceHoldID)
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			return Site{}, err
+		}
+		if err == nil && time.Now().Before(hold.ExpiresAt) {
+			return Site{}, fmt.Errorf("%w: release the active checkout hold before resizing its environment", ErrConflict)
+		}
 	}
 	if err := m.syncConflictLocked(rec); err != nil {
 		return Site{}, err

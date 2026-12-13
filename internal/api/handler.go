@@ -1339,6 +1339,7 @@ func NewHandlerWithGate(token string, service SiteService, updater WorkerUpdateS
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
 	}))
+	registerResourceHoldRoutes(mux, authorized, service)
 	return &gateAwareHandler{Handler: mux, gate: gate}
 }
 

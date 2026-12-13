@@ -60,11 +60,13 @@ func TestConfigureInstalledWorkerPreservesSettingsAndRequiresStoppedWorker(t *te
 		t.Fatalf("saved unexpected settings: %#v", saved)
 	}
 	errors.Reset()
-	if code := runConfigure(context.Background(), []string{"--ssh-bind-address", "0.0.0.0", "--ssh-public-host", "worker.example"}, &output, &errors); code != 0 {
+	if code := runConfigure(context.Background(), []string{"--ssh-bind-address", "0.0.0.0", "--ssh-public-host", "worker.example",
+		"--ssh-firewall-mode", "manual", "--ssh-port-start", "52000", "--ssh-port-end", "52100"}, &output, &errors); code != 0 {
 		t.Fatalf("configure SSH returned %d: %s", code, errors.String())
 	}
 	_, saved, err = loadInstallation()
-	if err != nil || saved.SSHBindAddress != "0.0.0.0" || saved.SSHPublicHost != "worker.example" {
+	if err != nil || saved.SSHBindAddress != "0.0.0.0" || saved.SSHPublicHost != "worker.example" ||
+		saved.SSHFirewallMode != "manual" || saved.SSHPortStart != 52000 || saved.SSHPortEnd != 52100 {
 		t.Fatalf("SSH configuration not persisted: %#v %v", saved, err)
 	}
 	data, err = os.ReadFile(filepath.Join(paths.root, "config.json"))
@@ -77,6 +79,13 @@ func TestConfigureInstalledWorkerPreservesSettingsAndRequiresStoppedWorker(t *te
 	}
 	if after, err := os.ReadFile(filepath.Join(paths.root, "config.json")); err != nil || !bytes.Equal(data, after) {
 		t.Fatal("invalid SSH configuration was saved")
+	}
+	errors.Reset()
+	if code := runConfigure(context.Background(), []string{"--ssh-firewall-mode", "managed"}, &output, &errors); code == 0 {
+		t.Fatal("unsupported managed firewall was accepted on macOS")
+	}
+	if after, err := os.ReadFile(filepath.Join(paths.root, "config.json")); err != nil || !bytes.Equal(data, after) {
+		t.Fatal("unsupported firewall configuration was saved")
 	}
 	lock, err := sites.AcquireWorkerDataLock(paths.data)
 	if err != nil {

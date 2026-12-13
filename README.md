@@ -147,13 +147,77 @@ aeris configure --ssh-bind-address 0.0.0.0 --ssh-public-host worker.example.com
 aeris run
 ```
 
-The defaults remain `127.0.0.1` and `localhost` for legacy local development;
+The defaults remain `127.0.0.1` and `localhost` for local development;
 they cannot enable native access. A private, non-loopback LAN address is
 permitted when clients can route to it. The operator must arrange routing,
-firewall access to each assigned SSH port and DNS; the worker changes no
-firewall rules. Portal-managed `ssh.` aliases must be DNS-only, not proxied.
+firewall access and DNS. Native ports come from the exclusive range
+49152–65535 by default, configurable with `--ssh-port-start` and `--ssh-port-end`.
+Portal-managed `ssh.` aliases must be DNS-only, not proxied.
 SSH is direct, not a Cloudflare Access connection or desktop tunnel. Check the
 reported host key before connecting as `www-data` to the reported port.
+
+Firewall mode defaults to `manual`, which leaves host rules unchanged and is
+appropriate for the local Mac worker or externally managed ingress. For a
+Linux Docker worker, operators can enable native managed ingress:
+
+```sh
+aeris stop
+aeris configure --ssh-firewall-mode managed --ssh-port-start 52000 --ssh-port-end 52999
+aeris run
+```
+
+Reserve that TCP range exclusively for this worker's native SSH listeners.
+Multiple workers on the same host need non-overlapping ranges or different
+literal bind addresses. Managed mode uses a dedicated worker-owned nftables
+table, before Docker destination NAT, to deny unassigned ports in the range.
+Only enabled native listeners are allowed. Disabling, idle expiry and startup
+recovery remove their allowance; the activity monitor reconciles policy drift.
+Firewall errors stop affected native listeners and report failure rather than
+silently falling back to manual mode. Switching explicitly to manual mode
+removes only this worker's table. Administrative SSH (normally port 22),
+other ports and the existing environment-isolation policy remain untouched.
+Provider security groups and NAT forwarding still require initial operator
+configuration; an allow-list here does not override their restrictions.
+
+Direct worker development uses `AERIS_SSH_FIREWALL_MODE`,
+`AERIS_SSH_PORT_START` and `AERIS_SSH_PORT_END`. Managed mode requires Linux,
+Docker and a working `nft` executable with host firewall privileges.
+
+### Checkout capacity holds
+
+The authenticated worker API can reserve the exact environment allocations
+of a customer plan before payment. `POST /v1/resource-holds` accepts a unique
+32-character lowercase hexadecimal `id`, the initial environment's `root_slug`,
+an `expires_in_seconds` duration (60–3600; default 1800), and an `environments`
+map of included development, staging and/or production entries. Each entry
+contains its exact worker `slug` and normal `resources` allocation. Retrying
+an identical active ID returns the original expiry without extending it.
+
+`GET /v1/resource-holds/{id}` inspects the active reservation and `DELETE`
+releases remaining unconsumed capacity idempotently. `GET /v1/worker` reports
+`resources.resource_holds_supported` and `resources.held_capacity`; all
+ordinary admission and resize paths count held capacity. Hold metadata is
+private, durable and survives worker restart. Expired holds are reclaimed.
+
+Provision held environments through the existing site API with
+`resource_hold_id`. The environment, slug and allocation must match the hold
+exactly; child environments must reference the held root as their
+`source_site_slug`. Installed reservations consume their portion without
+double counting, and deleting a hold never frees installed capacity. Release
+the hold after plan provisioning or cancellation; resize is blocked while
+its checkout hold remains active. Capacity holds are not payment approval:
+the portal must verify payment before requesting provisioning.
+
+The optional firewall regression uses only a disposable Docker network namespace,
+not the host's nftables tables. Build its local fixture and run it with:
+
+```sh
+docker build -t aeris-ssh-firewall-test:local - <<'DOCKERFILE'
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends nftables python3
+DOCKERFILE
+AERIS_TEST_SSH_FIREWALL_CONTAINER=1 go test ./internal/networkguard -run TestSSHIngressContainer -count=1
+```
 
 SSH containers retain `AUDIT_WRITE` so OpenSSH can record terminal logins on
 Linux hosts with auditing enabled; without it, authentication succeeds but

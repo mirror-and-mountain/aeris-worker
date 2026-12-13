@@ -3,11 +3,14 @@ package sites
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/mirror-and-mountain/aeris-worker/internal/networkguard"
 )
 
 func nativeFixture(t *testing.T) (*Manager, *idleEditorRunner, record) {
@@ -28,7 +31,58 @@ func nativeFixture(t *testing.T) (*Manager, *idleEditorRunner, record) {
 	rec := editorFixture(t, m)
 	return m, runner, rec
 }
+func TestDevelopmentSSHReconcilesFirewallAndFailsClosed(t *testing.T) {
+	m, runner, rec := nativeFixture(t)
+	m.sshFirewallActive = true
+	m.sshPolicy.Mode = "managed"
+	var lists [][]int
+	fail := false
+	m.applySSHIngress = func(_ context.Context, config networkguard.SSHIngress) error {
+		lists = append(lists, append([]int(nil), config.AllowedPorts...))
+		if fail {
+			return errors.New("firewall unavailable")
+		}
+		return nil
+	}
+	status, err := m.ConfigureDevelopmentSSH(rec.Slug, SSHRequest{PublicKeys: []string{testPublicKey(t)}})
+	if err != nil || len(lists) != 2 || len(lists[0]) != 0 || len(lists[1]) != 1 || lists[1][0] != status.Port {
+		t.Fatalf("firewall did not track enable: %v %v", lists, err)
+	}
+	fail = true
+	m.checkDevelopmentSSHIdle(context.Background(), time.Now)
+	status, err = m.DevelopmentSSHStatus(rec.Slug)
+	if err != nil || runner.running || status.Available {
+		t.Fatalf("listener remained available after firewall failure: %#v %v", status, err)
+	}
+	fail = false
+	status, err = m.DisableDevelopmentSSH(rec.Slug)
+	if err != nil || status.Enabled || len(lists[len(lists)-1]) != 0 {
+		t.Fatalf("firewall retained disabled access: %v %v", lists, err)
+	}
+}
 
+func TestNativeSSHPortRangeRejectsOutsidePortsAndFindsFreePort(t *testing.T) {
+	m, _, rec := nativeFixture(t)
+	m.sshPolicy.PortStart, m.sshPolicy.PortEnd = 52000, 52002
+	if _, err := m.ConfigureDevelopmentSSH(rec.Slug, SSHRequest{PublicKeys: []string{testPublicKey(t)}, Port: 51999}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("accepted port outside reserved range: %v", err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	port := listener.Addr().(*net.TCPAddr).Port
+	if _, err := chooseNativeSSHPort(nil, "127.0.0.1", port, port); err == nil {
+		t.Fatal("allocated an occupied port")
+	}
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if selected, err := chooseNativeSSHPort(nil, "127.0.0.1", port, port); err != nil || selected != port {
+		t.Fatalf("failed to allocate only free port: %d %v", selected, err)
+	}
+}
 func TestDevelopmentSSHIndependentLifecycleAndFence(t *testing.T) {
 	m, runner, rec := nativeFixture(t)
 	keys := []string{testPublicKey(t), testPublicKey(t)}
