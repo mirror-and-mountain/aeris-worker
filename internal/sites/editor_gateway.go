@@ -33,6 +33,7 @@ type editorGateway struct {
 	tickets   map[[32]byte]editorGrant
 	sessions  map[[32]byte]editorGrant
 	streams   map[*editorStream]string
+	port      int
 }
 
 // StartEditorGateway starts a separate browser-only listener. The management API
@@ -86,6 +87,7 @@ func (m *Manager) StartEditorGateway() (net.Addr, error) {
 		manager: m, publicURL: target,
 		tickets: make(map[[32]byte]editorGrant), sessions: make(map[[32]byte]editorGrant),
 		streams: make(map[*editorStream]string),
+		port:    listener.Addr().(*net.TCPAddr).Port,
 	}
 	g.server = &http.Server{Handler: g, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 16 << 10}
 	m.mu.Lock()
@@ -130,6 +132,10 @@ func (g *editorGateway) close() {
 }
 
 func (g *editorGateway) mint(rec record) (ThemeEditorBrowserSession, error) {
+	origin := g.origin(rec)
+	if origin.Host == "" {
+		return ThemeEditorBrowserSession{}, fmt.Errorf("%w: invalid configured browser origin", ErrConflict)
+	}
 	ticket, err := randomHex(32)
 	if err != nil {
 		return ThemeEditorBrowserSession{}, err
@@ -151,7 +157,17 @@ func (g *editorGateway) mint(rec record) (ThemeEditorBrowserSession, error) {
 		return ThemeEditorBrowserSession{}, fmt.Errorf("%w: too many editor sessions", ErrConflict)
 	}
 	g.tickets[sha256.Sum256([]byte(ticket))] = editorGrant{slug: rec.Slug, generation: rec.Editor.Generation, expires: now.Add(time.Minute)}
-	return ThemeEditorBrowserSession{URL: g.publicURL.String() + "/editor/" + rec.Slug + "/bootstrap", Ticket: ticket}, nil
+	return ThemeEditorBrowserSession{URL: origin.String() + "/editor/" + rec.Slug + "/bootstrap", Ticket: ticket}, nil
+}
+
+func (g *editorGateway) origin(rec record) *url.URL {
+	if rec.EditorOrigin != "" {
+		if u, err := parseBrowserOrigin(rec.EditorOrigin); err == nil {
+			return u
+		}
+		return &url.URL{}
+	}
+	return g.publicURL
 }
 
 func (g *editorGateway) revoke(slug string) {
@@ -179,10 +195,6 @@ func (g *editorGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "frame-ancestors 'self'")
-	if !strings.EqualFold(r.Host, g.publicURL.Host) {
-		http.Error(w, "Invalid editor host", http.StatusForbidden)
-		return
-	}
 	parts := strings.SplitN(strings.TrimPrefix(r.URL.Path, "/"), "/", 3)
 	if len(parts) != 3 || parts[0] != "editor" || !slugPattern.MatchString(parts[1]) ||
 		r.URL.RawPath != "" || strings.Contains(r.URL.Path, "\\") {
@@ -190,9 +202,17 @@ func (g *editorGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	slug, path := parts[1], parts[2]
+	g.manager.mu.Lock()
+	hostRec, _ := g.manager.lifecycleRecord(slug)
+	origin := g.origin(hostRec)
+	g.manager.mu.Unlock()
+	if !strings.EqualFold(r.Host, origin.Host) {
+		http.Error(w, "Invalid editor host", http.StatusForbidden)
+		return
+	}
 	prefix := "/editor/" + slug + "/"
 	if path == "bootstrap" {
-		g.bootstrap(w, r, slug, prefix)
+		g.bootstrap(w, r, slug, prefix, origin)
 		return
 	}
 	cookie, err := r.Cookie("aeris_editor")
@@ -211,7 +231,7 @@ func (g *editorGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// configured editor origin, never a sibling site or a forged proxy header.
 	upgrade := strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
 	if upgrade || (r.Method != http.MethodGet && r.Method != http.MethodHead) {
-		if r.Header.Get("Origin") != g.publicURL.String() {
+		if r.Header.Get("Origin") != origin.String() {
 			http.Error(w, "Invalid editor origin", http.StatusForbidden)
 			return
 		}
@@ -245,14 +265,14 @@ func (g *editorGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			pr.SetURL(backend.url)
 			pr.Out.URL.Path = "/" + path
 			pr.Out.URL.RawPath = ""
-			pr.Out.Host = g.publicURL.Host
+			pr.Out.Host = origin.Host
 			pr.Out.Header.Del("Authorization")
 			pr.Out.Header.Del("Cookie")
 			pr.Out.Header.Set("Cookie", backend.cookie)
 			pr.Out.Header.Del("Forwarded")
 			pr.Out.Header.Del("X-Forwarded-Host")
 			pr.Out.Header.Del("Accept-Encoding")
-			pr.Out.Header.Set("X-Forwarded-Proto", g.publicURL.Scheme)
+			pr.Out.Header.Set("X-Forwarded-Proto", origin.Scheme)
 		},
 		ModifyResponse: func(res *http.Response) error {
 			res.Header.Del("Set-Cookie")
@@ -388,7 +408,7 @@ const editorIdleClient = `(() => {
   setInterval(() => update(false), 15000);
 })();`
 
-func (g *editorGateway) bootstrap(w http.ResponseWriter, r *http.Request, slug, prefix string) {
+func (g *editorGateway) bootstrap(w http.ResponseWriter, r *http.Request, slug, prefix string, origin *url.URL) {
 	if r.Method != http.MethodPost || r.URL.RawQuery != "" {
 		http.Error(w, "POST a one-use ticket", http.StatusMethodNotAllowed)
 		return
@@ -409,7 +429,7 @@ func (g *editorGateway) bootstrap(w http.ResponseWriter, r *http.Request, slug, 
 	delete(g.tickets, key)
 	if err != nil || !ok || grant.slug != slug || !time.Now().Before(grant.expires) ||
 		rec.Editor.State != "ready" || rec.Editor.Generation != grant.generation || rec.Status != "ready" ||
-		rec.Environment != "development" || rec.Operation != "" || fenced {
+		rec.Environment != "development" || rec.Operation != "" || fenced || g.origin(rec).String() != origin.String() {
 		http.Error(w, "Ticket expired or editor stopped", http.StatusUnauthorized)
 		return
 	}
@@ -421,7 +441,7 @@ func (g *editorGateway) bootstrap(w http.ResponseWriter, r *http.Request, slug, 
 	grant.expires = time.Now().Add(time.Hour)
 	g.sessions[sha256.Sum256([]byte(session))] = grant
 	http.SetCookie(w, &http.Cookie{Name: "aeris_editor", Value: session, Path: prefix, HttpOnly: true,
-		Secure: g.publicURL.Scheme == "https", SameSite: http.SameSiteLaxMode, MaxAge: 3600, Expires: grant.expires})
+		Secure: origin.Scheme == "https", SameSite: http.SameSiteLaxMode, MaxAge: 3600, Expires: grant.expires})
 	http.Redirect(w, r, prefix+"?folder="+url.QueryEscape(themePath(rec)), http.StatusSeeOther)
 }
 

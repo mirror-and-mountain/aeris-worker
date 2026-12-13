@@ -16,6 +16,7 @@ services:
     cap_drop:
       - ALL
     cap_add:
+      - AUDIT_WRITE
       - CHOWN
       - DAC_OVERRIDE
       - FOWNER
@@ -39,8 +40,10 @@ services:
     volumes:
       - ${SITE_SSH_HOME_STORAGE:-editor_ssh_home}:/home/www-data
       - type: bind
-        source: ${SITE_FILES_PATH:?Set SITE_FILES_PATH}
-        target: /var/www/html
+        source: ${SITE_FILES_PATH:?Set SITE_FILES_PATH}/public
+        target: /var/www/html/public
+        bind:
+          create_host_path: false
       - type: bind
         source: ${SSH_HOST_KEY_PATH:?Set SSH_HOST_KEY_PATH}
         target: /etc/ssh/aeris_host_key

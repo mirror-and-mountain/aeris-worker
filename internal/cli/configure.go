@@ -18,6 +18,8 @@ func runConfigure(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	flags.SetOutput(stderr)
 	cpu := flags.Int64("cpu-millis", 0, "total site CPU budget in millicores")
 	memory := flags.Int64("memory-mb", 0, "total site RAM budget in MiB")
+	sshBind := flags.String("ssh-bind-address", "", "SSH listener bind IP (empty restores loopback)")
+	sshHost := flags.String("ssh-public-host", "", "public SSH hostname or IP (empty restores localhost)")
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
@@ -28,7 +30,7 @@ func runConfigure(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	provided := make(map[string]bool)
 	flags.Visit(func(f *flag.Flag) { provided[f.Name] = true })
 	if len(provided) == 0 {
-		fmt.Fprintln(stderr, "Error: specify at least one resource setting; see aeris configure --help.")
+		fmt.Fprintln(stderr, "Error: specify at least one setting; see aeris configure --help.")
 		return 2
 	}
 	if err := requireRoot("configure"); err != nil {
@@ -109,6 +111,16 @@ func runConfigure(ctx context.Context, args []string, stdout, stderr io.Writer) 
 			return 1
 		}
 		config.Resources = &resources
+	}
+	if provided["ssh-bind-address"] {
+		config.SSHBindAddress = *sshBind
+	}
+	if provided["ssh-public-host"] {
+		config.SSHPublicHost = *sshHost
+	}
+	if err := sites.ValidSSHConfiguration(config.SSHBindAddress, config.SSHPublicHost); err != nil {
+		fmt.Fprintf(stderr, "Error configuring SSH: %v\n", err)
+		return 1
 	}
 	if err := replaceInstallationConfig(paths.root, config); err != nil {
 		fmt.Fprintf(stderr, "Error saving worker configuration: %v\n", err)

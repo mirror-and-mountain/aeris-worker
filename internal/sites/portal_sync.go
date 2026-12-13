@@ -93,6 +93,10 @@ func groupRoot(rec record) string {
 }
 
 func (m *Manager) syncConflictLocked(rec record) error {
+	return m.syncConflictWithNativeLocked(rec, true)
+}
+
+func (m *Manager) syncConflictWithNativeLocked(rec record, checkNative bool) error {
 	if _, exists := m.syncRuns[groupRoot(rec)]; exists {
 		return fmt.Errorf("%w: environment synchronization or recovery is in progress", ErrConflict)
 	}
@@ -106,6 +110,9 @@ func (m *Manager) syncConflictLocked(rec record) error {
 			return err
 		}
 		if groupRoot(member) == groupRoot(rec) {
+			if checkNative && nativeSSHOpen(member) {
+				return fmt.Errorf("%w: disable development SSH before modifying this environment group", ErrConflict)
+			}
 			if member.RuntimeUpgradeID != "" {
 				return fmt.Errorf("%w: runtime upgrade or recovery is in progress", ErrConflict)
 			}

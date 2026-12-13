@@ -163,7 +163,7 @@ func (m *Manager) editorAccessLocked(rec record) error {
 		if groupRoot(member) != groupRoot(rec) {
 			continue
 		}
-		if member.Operation != "" || (member.Status != "ready" && member.Status != "stopped" && member.Status != "removed") {
+		if member.Operation != "" || member.RuntimeUpgradeID != "" || (member.Status != "ready" && member.Status != "stopped" && member.Status != "removed") {
 			return fmt.Errorf("%w: the environment group has an active operation or unresolved recovery", ErrConflict)
 		}
 	}
@@ -290,7 +290,7 @@ func (m *Manager) StartThemeEditor(slug string) (ThemeEditorStatus, error) {
 			return m.editorStatusLocked(rec), nil
 		}
 	} else {
-		if err := m.syncConflictLocked(rec); err != nil {
+		if err := m.syncConflictWithNativeLocked(rec, false); err != nil {
 			return ThemeEditorStatus{}, err
 		}
 	}
@@ -463,8 +463,10 @@ func (m *Manager) stopThemeEditor(slug, generation string, expiredAt time.Time) 
 			return ThemeEditorStatus{}, fmt.Errorf("stop theme editor: %w", err)
 		}
 	}
-	if _, err := m.disableSSHLocked(rec, ctx); err != nil {
-		return ThemeEditorStatus{}, err
+	if !nativeSSHOpen(rec) {
+		if _, err := m.disableSSHLocked(rec, ctx); err != nil {
+			return ThemeEditorStatus{}, err
+		}
 	}
 	rec, err = m.lifecycleRecord(slug)
 	if err != nil {
@@ -491,6 +493,9 @@ func (m *Manager) ThemeEditorDesktop(slug string, req ThemeEditorDesktopRequest)
 	}
 	if err := m.editorAccessLocked(rec); err != nil {
 		return ThemeEditorStatus{}, err
+	}
+	if nativeSSHOpen(rec) {
+		return ThemeEditorStatus{}, fmt.Errorf("%w: disable development SSH before using legacy desktop SSH", ErrConflict)
 	}
 	if err := m.assertReservationsWithinBudget(); err != nil {
 		return ThemeEditorStatus{}, err

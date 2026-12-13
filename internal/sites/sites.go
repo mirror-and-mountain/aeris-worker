@@ -72,6 +72,7 @@ type Site struct {
 	Error             string             `json:"error,omitempty"`
 	Resources         ResourceAllocation `json:"resources"`
 	ReservedResources *ReservationCredit `json:"reserved_resources,omitempty"`
+	ResourceOverhead  *ServiceLimit      `json:"resource_overhead,omitempty"`
 	Uptime            *UptimeStatus      `json:"uptime,omitempty"`
 	IsDemo            bool               `json:"is_demo,omitempty"`
 	DemoExpiresAt     *time.Time         `json:"demo_expires_at,omitempty"`
@@ -83,29 +84,31 @@ type Site struct {
 
 type record struct {
 	Site
-	Project                string          `json:"project"`
-	DBPassword             string          `json:"db_password"`
-	RootPassword           string          `json:"root_password"`
-	SSH                    sshRecord       `json:"ssh,omitempty"`
-	Editor                 editorRecord    `json:"theme_editor,omitempty"`
-	ManagedIngress         bool            `json:"managed_ingress,omitempty"`
-	ManagedIngressHostname string          `json:"managed_ingress_hostname,omitempty"`
-	SyncNetwork            string          `json:"sync_network,omitempty"`
-	SyncAlias              string          `json:"sync_alias,omitempty"`
-	SyncConfigured         bool            `json:"sync_configured,omitempty"`
-	PreviousURL            string          `json:"previous_url,omitempty"`
-	Operation              string          `json:"operation,omitempty"`
-	QuotaProjectID         uint32          `json:"quota_project_id,omitempty"`
-	QuotaState             string          `json:"quota_state,omitempty"`
-	ConfirmedStopped       bool            `json:"confirmed_stopped,omitempty"`
-	Demo                   *demoRecord     `json:"demo,omitempty"`
-	Runtime                *runtimeBinding `json:"runtime_release,omitempty"`
-	Identity               *siteIdentity   `json:"site_identity,omitempty"`
-	DatabaseDirectory      string          `json:"database_directory,omitempty"`
-	NetworkBridge          string          `json:"network_bridge,omitempty"`
-	DNSProxyEnabled        bool            `json:"dns_proxy_enabled,omitempty"`
-	RetainedDatabases      []string        `json:"retained_databases,omitempty"`
-	RuntimeUpgradeID       string          `json:"runtime_upgrade_id,omitempty"`
+	Project                string               `json:"project"`
+	DBPassword             string               `json:"db_password"`
+	RootPassword           string               `json:"root_password"`
+	SSH                    sshRecord            `json:"ssh,omitempty"`
+	DevelopmentSSH         developmentSSHRecord `json:"development_ssh,omitempty"`
+	EditorOrigin           string               `json:"editor_origin,omitempty"`
+	Editor                 editorRecord         `json:"theme_editor,omitempty"`
+	ManagedIngress         bool                 `json:"managed_ingress,omitempty"`
+	ManagedIngressHostname string               `json:"managed_ingress_hostname,omitempty"`
+	SyncNetwork            string               `json:"sync_network,omitempty"`
+	SyncAlias              string               `json:"sync_alias,omitempty"`
+	SyncConfigured         bool                 `json:"sync_configured,omitempty"`
+	PreviousURL            string               `json:"previous_url,omitempty"`
+	Operation              string               `json:"operation,omitempty"`
+	QuotaProjectID         uint32               `json:"quota_project_id,omitempty"`
+	QuotaState             string               `json:"quota_state,omitempty"`
+	ConfirmedStopped       bool                 `json:"confirmed_stopped,omitempty"`
+	Demo                   *demoRecord          `json:"demo,omitempty"`
+	Runtime                *runtimeBinding      `json:"runtime_release,omitempty"`
+	Identity               *siteIdentity        `json:"site_identity,omitempty"`
+	DatabaseDirectory      string               `json:"database_directory,omitempty"`
+	NetworkBridge          string               `json:"network_bridge,omitempty"`
+	DNSProxyEnabled        bool                 `json:"dns_proxy_enabled,omitempty"`
+	RetainedDatabases      []string             `json:"retained_databases,omitempty"`
+	RuntimeUpgradeID       string               `json:"runtime_upgrade_id,omitempty"`
 }
 
 type Runner interface {
@@ -230,49 +233,51 @@ func (commandRunner) RunSplit(ctx context.Context, engine string, args, env []st
 }
 
 type Manager struct {
-	root               string
-	templates          string
-	engine             string
-	siteUID            string
-	siteGID            string
-	ctx                context.Context
-	runner             Runner
-	lock               *os.File
-	mu                 sync.Mutex
-	emergency          *emergencyRegistry
-	jobs               sync.WaitGroup
-	checkReady         func(context.Context, record) error
-	probeUptime        func(context.Context, record) error
-	uptimeCancel       context.CancelFunc
-	uptimeDone         chan struct{}
-	demoCancel         context.CancelFunc
-	demoDone           chan struct{}
-	gitHosts           map[string]bool
-	publicURLs         bool
-	dnsEnabled         bool
-	sshBind            string
-	syncRuns           map[string]*portalSyncRun
-	restoreUploads     map[string]int
-	editor             *editorGateway
-	editorBackends     map[string]editorBackend
-	editorPreparations map[string]*editorPreparation
-	editorIdle         map[string]*editorIdleState
-	editorIdleCancel   context.CancelFunc
-	editorIdleDone     chan struct{}
-	sshPublicHost      string
-	checkEditorSSH     func(context.Context, record) error
-	hostID             string
-	hostname           string
-	hostBudget         ServiceLimit
-	hostCapacity       ServiceLimit
-	hostOverhead       ServiceLimit
-	quota              quotaBackend
-	diskBudgetMB       int64
-	runtimeDefault     *runtimerelease.Snapshot
-	runtimeDefaultErr  error
-	identityMu         sync.RWMutex
-	identities         *siteIdentityRegistry
-	identityErr        error
+	root                string
+	templates           string
+	engine              string
+	siteUID             string
+	siteGID             string
+	ctx                 context.Context
+	runner              Runner
+	lock                *os.File
+	mu                  sync.Mutex
+	emergency           *emergencyRegistry
+	jobs                sync.WaitGroup
+	checkReady          func(context.Context, record) error
+	probeUptime         func(context.Context, record) error
+	uptimeCancel        context.CancelFunc
+	uptimeDone          chan struct{}
+	demoCancel          context.CancelFunc
+	demoDone            chan struct{}
+	gitHosts            map[string]bool
+	publicURLs          bool
+	dnsEnabled          bool
+	sshBind             string
+	syncRuns            map[string]*portalSyncRun
+	restoreUploads      map[string]int
+	editor              *editorGateway
+	editorBackends      map[string]editorBackend
+	editorPreparations  map[string]*editorPreparation
+	editorIdle          map[string]*editorIdleState
+	nativeIdle          map[string]*editorIdleState
+	editorIdleCancel    context.CancelFunc
+	editorIdleDone      chan struct{}
+	nativeHeartbeatDone chan struct{}
+	sshPublicHost       string
+	checkEditorSSH      func(context.Context, record) error
+	hostID              string
+	hostname            string
+	hostBudget          ServiceLimit
+	hostCapacity        ServiceLimit
+	hostOverhead        ServiceLimit
+	quota               quotaBackend
+	diskBudgetMB        int64
+	runtimeDefault      *runtimerelease.Snapshot
+	runtimeDefaultErr   error
+	identityMu          sync.RWMutex
+	identities          *siteIdentityRegistry
+	identityErr         error
 }
 
 func NewManager(ctx context.Context, root, templates, engine string) (*Manager, error) {
@@ -416,6 +421,7 @@ func newManagerWithWorkerLock(ctx context.Context, root, templates, engine strin
 	m.editorBackends = make(map[string]editorBackend)
 	m.editorPreparations = make(map[string]*editorPreparation)
 	m.editorIdle = make(map[string]*editorIdleState)
+	m.nativeIdle = make(map[string]*editorIdleState)
 	m.checkEditorSSH = m.waitForEditorSSH
 	m.sshPublicHost = os.Getenv("AERIS_SSH_PUBLIC_HOST")
 	if m.sshPublicHost == "" {
@@ -463,6 +469,10 @@ func newManagerWithWorkerLock(ctx context.Context, root, templates, engine strin
 		m.Close()
 		return nil, err
 	}
+	if err := m.recoverDevelopmentSSH(); err != nil {
+		m.Close()
+		return nil, err
+	}
 	m.startEditorIdleMonitor()
 	m.startUptimeMonitor()
 	m.startDemoExpiryMonitor()
@@ -493,6 +503,7 @@ func (m *Manager) Close() error {
 	if m.editorIdleCancel != nil {
 		m.editorIdleCancel()
 		<-m.editorIdleDone
+		<-m.nativeHeartbeatDone
 	}
 	m.mu.Lock()
 	gateway := m.editor
@@ -509,6 +520,18 @@ func (m *Manager) Close() error {
 		gateway.close()
 	}
 	m.jobs.Wait()
+	var stopErr error
+	m.mu.Lock()
+	for slug := range m.nativeIdle {
+		rec, err := m.lifecycleRecord(slug)
+		if err == nil && nativeSSHOpen(rec) {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			_, err = m.disableDevelopmentSSHLocked(rec, ctx)
+			cancel()
+		}
+		stopErr = errors.Join(stopErr, err)
+	}
+	m.mu.Unlock()
 	if m.quota != nil {
 		if err := m.quota.close(); err != nil {
 			_ = m.lock.Close()
@@ -519,7 +542,7 @@ func (m *Manager) Close() error {
 		_ = m.lock.Close()
 		return fmt.Errorf("unlock data directory: %w", err)
 	}
-	return m.lock.Close()
+	return errors.Join(stopErr, m.lock.Close())
 }
 
 func allowedGitHosts(config string) (map[string]bool, error) {

@@ -350,6 +350,7 @@ func NewHandlerWithGate(token string, service SiteService, updater WorkerUpdateS
 		themeSeedGroup, hasThemeSeedGroup := service.(themeSeedGroupCapabilities)
 		_, hasRestore := service.(restoreService)
 		demoRestore, hasDemoRestore := service.(demoRestoreService)
+		_, hasDevelopmentSSH := service.(developmentSSHService)
 		response := map[string]any{
 			"service": "aeris-worker", "api_version": "1", "restores_supported": false, "external_restore_supported": false,
 			"demo_restore_supported":        hasRestore && hasDemoRestore && demoRestore.DemoRestoreSupported(),
@@ -360,6 +361,7 @@ func NewHandlerWithGate(token string, service SiteService, updater WorkerUpdateS
 			"theme_seed_supported":                 nativeSync && hasDistributedSync && hasThemeSeed && hasRestore,
 			"theme_seed_group_supported":           nativeSync && hasDistributedSync && hasThemeSeed && hasRestore && hasThemeSeedGroup && themeSeedGroup.ThemeSeedGroupSupported(),
 			"theme_editor_supported":               false,
+			"development_ssh_supported":            hasDevelopmentSSH,
 		}
 		usage, hasUsage := service.(usageService)
 		response["usage_supported"] = hasUsage && usage.UsageSupported()

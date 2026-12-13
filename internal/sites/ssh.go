@@ -57,8 +57,10 @@ func (m *Manager) userSSHKeys(rec record) ([]byte, []string, error) {
 
 func (m *Manager) authorizedSSHKeys(rec record, keys []byte, fingerprints []string) ([]byte, []string, error) {
 	var additional []string
-	if rec.Environment == "development" && (rec.Editor.State == "ready" || rec.Editor.State == "starting") {
-		additional = append(additional, rec.Editor.PublicKeys...)
+	if rec.DevelopmentSSH.State == "" || rec.DevelopmentSSH.State == "disabled" {
+		if rec.Environment == "development" && (rec.Editor.State == "ready" || rec.Editor.State == "starting") {
+			additional = append(additional, rec.Editor.PublicKeys...)
+		}
 	}
 	for _, line := range additional {
 		if line == "" {
@@ -194,6 +196,9 @@ func (m *Manager) ConfigureSSH(slug string, req SSHRequest) (SSHStatus, error) {
 	if err != nil {
 		return SSHStatus{}, err
 	}
+	if nativeSSHOpen(rec) {
+		return SSHStatus{}, fmt.Errorf("%w: disable development SSH before using legacy SSH", ErrConflict)
+	}
 	if err := m.syncConflictLocked(rec); err != nil {
 		return SSHStatus{}, err
 	}
@@ -292,6 +297,9 @@ func (m *Manager) DisableSSH(slug string) (SSHStatus, error) {
 	rec, err := m.lifecycleRecord(slug)
 	if err != nil {
 		return SSHStatus{}, err
+	}
+	if nativeSSHOpen(rec) {
+		return SSHStatus{}, fmt.Errorf("%w: disable development SSH using its own endpoint", ErrConflict)
 	}
 	if err := m.syncConflictLocked(rec); err != nil {
 		return SSHStatus{}, err
@@ -401,7 +409,13 @@ func (m *Manager) runSSH(rec record, operation []string, output io.Writer) error
 }
 
 func (m *Manager) runSSHContext(ctx context.Context, rec record, operation []string, output io.Writer) error {
-	args := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.yaml"), "-f", filepath.Join(m.runtimeTemplates(rec), "compose.ssh.yaml")}
+	sshTemplate := filepath.Join(m.runtimeTemplates(rec), "compose.ssh.yaml")
+	if nativeSSHOpen(rec) && m.nativeSSHTemplateAvailable() {
+		// Native SSH always uses the worker's restricted mount definition, even
+		// when this environment is pinned to an older runtime release.
+		sshTemplate = filepath.Join(m.templates, "compose.native-ssh.yaml")
+	}
+	args := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.yaml"), "-f", sshTemplate}
 	if rec.SyncNetwork != "" {
 		args = append(args, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.ssh.sync.yaml"))
 	}
@@ -414,9 +428,10 @@ func (m *Manager) runSSHContext(ctx context.Context, rec record, operation []str
 	env := append(m.environment(rec, Request{}),
 		"SSH_BIND_ADDRESS="+bind, "SSH_PORT="+strconv.Itoa(rec.SSH.Port),
 		"SSH_HOST_KEY_PATH="+filepath.Join(m.root, rec.Slug, "ssh", "host_ed25519_key"),
-		"SSH_AUTHORIZED_KEYS_PATH="+filepath.Join(m.root, rec.Slug, "ssh", "authorized_keys"))
+		"SSH_AUTHORIZED_KEYS_PATH="+filepath.Join(m.root, rec.Slug, "ssh", "authorized_keys"),
+		"SSH_HEARTBEAT_PATH="+filepath.Join(m.root, rec.Slug, "ssh", "worker-heartbeat"))
 	forwarding := "no"
-	if rec.Environment == "development" && editorOpen(rec) {
+	if rec.Environment == "development" && (editorOpen(rec) || nativeSSHOpen(rec)) {
 		forwarding = "yes"
 	}
 	env = append(env, "SSH_EDITOR_FORWARDING="+forwarding)

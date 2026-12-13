@@ -3,6 +3,7 @@ package sites
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -159,6 +160,7 @@ func TestStoppedResizeUsesOnlyRetainedCredit(t *testing.T) {
 			if err := m.writeRecord(rec); err != nil {
 				t.Fatal(err)
 			}
+
 			old, _ := rec.Resources.total(environment)
 			m.hostBudget = old
 			next := rec.Resources
@@ -179,6 +181,53 @@ func TestStoppedResizeUsesOnlyRetainedCredit(t *testing.T) {
 				t.Fatalf("credit: %#v", site.ReservedResources)
 			}
 		})
+	}
+}
+
+func TestManagedDNSResizeReportsOverheadAndUsesExactCapacity(t *testing.T) {
+	for _, environment := range []string{"development", "production"} {
+		for _, managedDNS := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/dns=%t", environment, managedDNS), func(t *testing.T) {
+				runner := &runtimeRunner{output: `[{"Service":"wordpress","State":"exited"},{"Service":"mariadb","State":"exited"},{"Service":"dns-proxy","State":"exited"}]`}
+				m := newTestManager(t, runner)
+				rec := environmentReservationFixture(t, m, "stopped")
+				rec.Environment = environment
+				rec.Resources = DefaultAllocation(environment)
+				rec.ConfirmedStopped = true
+				rec.DNSProxyEnabled = managedDNS
+				if err := m.writeRecord(rec); err != nil {
+					t.Fatal(err)
+				}
+				site, err := m.siteWithReservationLocked(rec)
+				overhead := ServiceLimit{}
+				if managedDNS {
+					overhead = dnsProxyResourceLimit
+				}
+				if err != nil || site.ResourceOverhead == nil || *site.ResourceOverhead != overhead {
+					t.Fatalf("reported overhead: %#v %v", site.ResourceOverhead, err)
+				}
+				wantCredit := ReservationCredit{}
+				if environment == "production" {
+					total, _ := rec.Resources.total(environment)
+					wantCredit = ReservationCredit{total.CPUMillis + overhead.CPUMillis, total.MemoryMB + overhead.MemoryMB, 0}
+				}
+				if site.ReservedResources == nil || *site.ReservedResources != wantCredit {
+					t.Fatalf("retained credit: %#v, want %#v", site.ReservedResources, wantCredit)
+				}
+				next := rec.Resources
+				next.SSH.MemoryMB = 1024
+				total, _ := next.total(environment)
+				m.hostBudget = ServiceLimit{total.CPUMillis + overhead.CPUMillis, total.MemoryMB + overhead.MemoryMB - 1}
+				if _, err := m.UpdateResources(rec.Slug, next); !errors.Is(err, ErrInsufficientResources) {
+					t.Fatalf("over-budget resize: %v", err)
+				}
+				m.hostBudget.MemoryMB++
+				resized, err := m.UpdateResources(rec.Slug, next)
+				if err != nil || resized.Resources != next || resized.ResourceOverhead == nil || *resized.ResourceOverhead != overhead {
+					t.Fatalf("exact-capacity resize: %#v %v", resized, err)
+				}
+			})
+		}
 	}
 }
 

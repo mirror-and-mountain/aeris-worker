@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -54,6 +56,27 @@ func (m *Manager) editorIdleStatusLocked(slug string, status *ThemeEditorStatus,
 func (m *Manager) startEditorIdleMonitor() {
 	ctx, cancel := context.WithCancel(m.ctx)
 	m.editorIdleCancel, m.editorIdleDone = cancel, make(chan struct{})
+	m.nativeHeartbeatDone = make(chan struct{})
+	go func() {
+		defer close(m.nativeHeartbeatDone)
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-ticker.C:
+				m.mu.Lock()
+				for slug := range m.nativeIdle {
+					path := filepath.Join(m.root, slug, "ssh", "worker-heartbeat")
+					if err := os.Chtimes(path, now, now); err != nil {
+						slog.Error("refresh development SSH watchdog", "site", slug, "error", err)
+					}
+				}
+				m.mu.Unlock()
+			}
+		}
+	}()
 	go func() {
 		defer close(m.editorIdleDone)
 		ticker := time.NewTicker(5 * time.Second)
@@ -64,6 +87,7 @@ func (m *Manager) startEditorIdleMonitor() {
 				return
 			case <-ticker.C:
 				m.checkEditorIdle(ctx, time.Now)
+				m.checkDevelopmentSSHIdle(ctx, time.Now)
 			}
 		}
 	}()
@@ -105,7 +129,7 @@ func (m *Manager) editorActivitySamples(ctx context.Context, rec record) (map[st
 	samples := make(map[string]string)
 	var errs []error
 	for _, service := range []string{"ssh", "editor"} {
-		if service == "ssh" && rec.SSH.State != "enabled" || service == "editor" && rec.Editor.Port == 0 {
+		if service == "ssh" && (rec.SSH.State != "enabled" || nativeSSHOpen(rec)) || service == "editor" && rec.Editor.Port == 0 {
 			continue
 		}
 		probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)

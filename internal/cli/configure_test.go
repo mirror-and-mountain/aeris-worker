@@ -59,6 +59,25 @@ func TestConfigureInstalledWorkerPreservesSettingsAndRequiresStoppedWorker(t *te
 	if saved.Resources == nil || saved.Resources.CPUMillis != 2500 || saved.Resources.MemoryMB != 4096 {
 		t.Fatalf("saved unexpected settings: %#v", saved)
 	}
+	errors.Reset()
+	if code := runConfigure(context.Background(), []string{"--ssh-bind-address", "0.0.0.0", "--ssh-public-host", "worker.example"}, &output, &errors); code != 0 {
+		t.Fatalf("configure SSH returned %d: %s", code, errors.String())
+	}
+	_, saved, err = loadInstallation()
+	if err != nil || saved.SSHBindAddress != "0.0.0.0" || saved.SSHPublicHost != "worker.example" {
+		t.Fatalf("SSH configuration not persisted: %#v %v", saved, err)
+	}
+	data, err = os.ReadFile(filepath.Join(paths.root, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	errors.Reset()
+	if code := runConfigure(context.Background(), []string{"--ssh-bind-address", "not-an-ip"}, &output, &errors); code == 0 {
+		t.Fatal("invalid bind address accepted")
+	}
+	if after, err := os.ReadFile(filepath.Join(paths.root, "config.json")); err != nil || !bytes.Equal(data, after) {
+		t.Fatal("invalid SSH configuration was saved")
+	}
 	lock, err := sites.AcquireWorkerDataLock(paths.data)
 	if err != nil {
 		t.Fatal(err)

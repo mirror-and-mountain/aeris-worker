@@ -142,6 +142,8 @@ type installationConfig struct {
 	NetworkGuard   *networkguard.Config   `json:"network_guard,omitempty"`
 	SiteIDStart    uint32                 `json:"site_id_start,omitempty"`
 	SiteIDEnd      uint32                 `json:"site_id_end,omitempty"`
+	SSHBindAddress string                 `json:"ssh_bind_address,omitempty"`
+	SSHPublicHost  string                 `json:"ssh_public_host,omitempty"`
 	ReuseData      bool                   `json:"-"`
 }
 
@@ -267,6 +269,14 @@ func serviceEnvironment(config installationConfig) []string {
 }
 
 func configureServiceEnvironment(config installationConfig) error {
+	if err := sites.ValidSSHConfiguration(config.SSHBindAddress, config.SSHPublicHost); err != nil {
+		return err
+	}
+	for name, value := range map[string]string{"AERIS_SSH_BIND_ADDRESS": config.SSHBindAddress, "AERIS_SSH_PUBLIC_HOST": config.SSHPublicHost} {
+		if err := os.Setenv(name, value); err != nil {
+			return fmt.Errorf("configure %s: %w", name, err)
+		}
+	}
 	if config.Resources != nil {
 		if err := config.Resources.validate(); err != nil {
 			return fmt.Errorf("invalid installed resource configuration: %w", err)
@@ -1185,6 +1195,9 @@ func loadInstallation() (installPaths, installationConfig, error) {
 		return installPaths{}, installationConfig{}, errors.New("worker service HOME is invalid or unsafe")
 	}
 	if err := validateListenAddress(config.Listen); err != nil {
+		return installPaths{}, installationConfig{}, fmt.Errorf("invalid installation config: %w", err)
+	}
+	if err := sites.ValidSSHConfiguration(config.SSHBindAddress, config.SSHPublicHost); err != nil {
 		return installPaths{}, installationConfig{}, fmt.Errorf("invalid installation config: %w", err)
 	}
 	if !releaseTagPattern.MatchString(config.Version) || (config.Engine != "docker" && config.Engine != "podman") {

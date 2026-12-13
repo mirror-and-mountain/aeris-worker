@@ -97,6 +97,10 @@ installed environment. A confirmed stopped development/staging environment
 has zero CPU/memory credit; production retains credit. Resize admission compares
 the requested total with worker remaining capacity plus this credit; disk uses
 the retained disk credit.
+Site responses also expose `resource_overhead` (`cpu_millis`, `memory_mb`),
+including the managed DNS proxy's 100m / 64 MiB when enabled, even while stopped.
+Resource previews must add this overhead to the service allocation and include
+it in the maximum retained credit for production. It is not host headroom.
 Start or resize rejected solely for capacity before any state change returns
 HTTP 409 JSON `{"error":"insufficient_resources"}`; other errors do not imply
 that an operation was safely rejected.
@@ -130,6 +134,53 @@ If disk quotas are enabled, run configuration with the same `AERIS_XFS_*` and
 `AERIS_HOST_DISK_MB` settings as the service so reservations can be checked.
 Configuration does not restart the worker automatically; a failed change
 leaves it stopped and does not replace the saved configuration.
+
+### Development SSH and browser editor
+
+Native SSH is opt-in and uses ordinary public-key SSH, independently of the
+browser editor. Configure the worker's literal bind IP and publicly reachable
+hostname or IP once, with the worker stopped:
+
+```sh
+aeris stop
+aeris configure --ssh-bind-address 0.0.0.0 --ssh-public-host worker.example.com
+aeris run
+```
+
+The defaults remain `127.0.0.1` and `localhost` for legacy local development;
+they cannot enable native access. A private, non-loopback LAN address is
+permitted when clients can route to it. The operator must arrange routing,
+firewall access to each assigned SSH port and DNS; the worker changes no
+firewall rules. Portal-managed `ssh.` aliases must be DNS-only, not proxied.
+SSH is direct, not a Cloudflare Access connection or desktop tunnel. Check the
+reported host key before connecting as `www-data` to the reported port.
+
+SSH containers retain `AUDIT_WRITE` so OpenSSH can record terminal logins on
+Linux hosts with auditing enabled; without it, authentication succeeds but
+terminal sessions immediately disconnect. Other capabilities remain restricted.
+
+The SSH workspace mounts only the environment's `files/public` at
+`/var/www/html/public`, including `wp-content`; its separate private home
+persists SSH editor binaries and settings. This is not a full host chroot.
+SSH has its configured CPU and memory limits. Native SSH and the legacy
+desktop SSH workspace cannot be enabled simultaneously; the browser editor
+is independent of both. Disable native access before sync, backup, restore,
+runtime upgrade or other operations affecting the environment group.
+
+Native access expires after 30 minutes without observed terminal or VS Code
+editing activity, with a five-minute warning. Noninteractive SSH/SFTP traffic
+alone is not an activity signal. Closing the browser does not disable native
+SSH, and disabling native SSH does not close the browser. A worker restart
+fences and stops interrupted native access; its container also stops if worker
+heartbeats cease. Re-enable it from the portal after recovery.
+
+Workers reporting `development_ssh_supported` expose authenticated
+`GET`, `PUT`, and `DELETE /v1/sites/{slug}/development-ssh`; PUT replaces
+the public key list. Browser-editor origins are configured independently via
+authenticated `PUT /v1/sites/{slug}/theme-editor/origin` with an exact HTTPS
+origin. The response includes the actual loopback gateway port for a managed
+tunnel; browser tickets and Host checks use the per-environment origin.
+Existing `AERIS_EDITOR_PUBLIC_URL` behavior remains the fallback.
 
 Worker resource status reports `environments_registered` as the number of
 environment records on that worker, including stopped and failed records.
