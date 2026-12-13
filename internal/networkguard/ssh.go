@@ -65,6 +65,9 @@ func SSHTransaction(config SSHIngress, replace bool) (string, error) {
 	}
 	// Local worker probes bypass ingress; forwarded traffic for other hosts does not match.
 	match := fmt.Sprintf("iifname != \"lo\" fib daddr type local %s meta l4proto tcp", destination)
+	// Outbound connections can use reserved ports as ephemeral source ports.
+	fmt.Fprintf(&script, "add rule inet %s ingress %s tcp dport %d-%d ct direction reply return\n",
+		config.Table, match, config.PortStart, config.PortEnd)
 	fmt.Fprintf(&script, "add rule inet %s ingress %s tcp dport %d-%d tcp dport != @allowed_ports drop comment \"aeris-ssh|%s|%d|%d\"\n",
 		config.Table, match, config.PortStart, config.PortEnd, config.BindAddress, config.PortStart, config.PortEnd)
 	return script.String(), nil

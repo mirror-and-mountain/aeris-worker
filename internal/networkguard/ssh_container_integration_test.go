@@ -78,8 +78,59 @@ time.sleep(120)
 	if !ready {
 		t.Fatal("fixture listeners did not become ready")
 	}
+	peer := name + "-peer"
+	peerProgram := `import socket
+server = socket.socket()
+server.bind(("0.0.0.0", 9000))
+server.listen()
+while True:
+    client, _ = server.accept()
+    client.sendall(b"SSH outbound reply fixture")
+    client.close()
+`
+	if output, err := exec.Command("docker", "run", "--detach", "--name", peer, "--memory=128m",
+		"aeris-ssh-firewall-test:local", "python3", "-u", "-c", peerProgram).CombinedOutput(); err != nil {
+		t.Fatalf("start outbound connection peer: %v %s", err, output)
+	}
+	t.Cleanup(func() {
+		if output, err := exec.Command("docker", "rm", "-f", peer).CombinedOutput(); err != nil {
+			t.Errorf("remove outbound connection peer: %v %s", err, output)
+		}
+	})
+	peerAddress, err := exec.Command("docker", "inspect", "--format",
+		"{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", peer).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := netip.ParseAddr(strings.TrimSpace(string(peerAddress))); err != nil {
+		t.Fatalf("invalid fixture peer address: %v", err)
+	}
+	outbound := func(port string) bool {
+		client := `import socket, sys
+connection = socket.socket()
+connection.settimeout(2)
+connection.bind(("0.0.0.0", int(sys.argv[2])))
+connection.connect((sys.argv[1], 9000))
+assert connection.recv(64) == b"SSH outbound reply fixture"
+connection.close()
+`
+		_, err := exec.Command("docker", "exec", name, "python3", "-c", client,
+			strings.TrimSpace(string(peerAddress)), port).CombinedOutput()
+		return err == nil
+	}
+	ready = false
+	for i := 0; i < 50; i++ {
+		if outbound("51999") {
+			ready = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !ready {
+		t.Fatal("outbound fixture peer did not become ready")
+	}
 	config := SSHIngress{Table: "aeris_ssh_0123456789ab", BindAddress: netip.MustParseAddr("0.0.0.0"),
-		PortStart: 52000, PortEnd: 52002, AllowedPorts: []int{52002}}
+		PortStart: 52000, PortEnd: 52004, AllowedPorts: []int{52002}}
 	bin := t.TempDir()
 	// Run the production nft backend only inside the disposable network namespace.
 	if err := os.WriteFile(filepath.Join(bin, "nft"), []byte("#!/bin/sh\nexec docker exec -i \"$AERIS_TEST_NFT_CONTAINER\" nft \"$@\"\n"), 0700); err != nil {
@@ -95,12 +146,15 @@ time.sleep(120)
 	if !connects(allowed) || connects(blocked) {
 		t.Fatal("Linux ingress did not distinguish assigned and unassigned ports")
 	}
+	if !outbound("52000") {
+		t.Fatal("SSH ingress blocked replies to a worker-initiated connection using a reserved source port")
+	}
 	other := config
 	other.Table = "aeris_ssh_1123456789ab"
 	if err := ApplySSHIngress(ctx, other); err == nil || !strings.Contains(err.Error(), "overlaps") {
 		t.Fatalf("overlapping worker ingress was accepted: %v", err)
 	}
-	other.PortStart, other.PortEnd, other.AllowedPorts = 52003, 52004, nil
+	other.PortStart, other.PortEnd, other.AllowedPorts = 52005, 52006, nil
 	if err := ApplySSHIngress(ctx, other); err != nil {
 		t.Fatalf("independent worker range was rejected: %v", err)
 	}
@@ -110,5 +164,8 @@ time.sleep(120)
 	}
 	if connects(allowed) {
 		t.Fatal("reconciliation retained revoked port access")
+	}
+	if !outbound("52004") {
+		t.Fatal("revocation blocked replies to an outbound connection")
 	}
 }

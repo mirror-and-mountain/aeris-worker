@@ -18,11 +18,15 @@ func TestSSHIngressBlocksUnassignedReservedPortsBeforeDockerNAT(t *testing.T) {
 		"hook prerouting priority -110",
 		"allowed_ports { 52001, 52002 }",
 		"fib daddr type local ip daddr 192.0.2.10",
+		"tcp dport 52000-52100 ct direction reply return",
 		"tcp dport 52000-52100 tcp dport != @allowed_ports drop",
 	} {
 		if !strings.Contains(script, required) {
 			t.Fatalf("missing %q in %s", required, script)
 		}
+	}
+	if strings.Index(script, "ct direction reply return") > strings.Index(script, "tcp dport != @allowed_ports drop") {
+		t.Fatal("outbound reply exemption follows the reserved-port denial")
 	}
 	if strings.Contains(script, "flush ruleset") || strings.Contains(script, "aeris_isolation") {
 		t.Fatal("SSH policy changed an unrelated firewall")

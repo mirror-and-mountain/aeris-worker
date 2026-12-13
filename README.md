@@ -176,6 +176,8 @@ Firewall errors stop affected native listeners and report failure rather than
 silently falling back to manual mode. Switching explicitly to manual mode
 removes only this worker's table. Administrative SSH (normally port 22),
 other ports and the existing environment-isolation policy remain untouched.
+Replies to worker-initiated TCP connections are preserved, even when their
+ephemeral source ports overlap the reserved SSH range.
 Provider security groups and NAT forwarding still require initial operator
 configuration; an allow-list here does not override their restrictions.
 
