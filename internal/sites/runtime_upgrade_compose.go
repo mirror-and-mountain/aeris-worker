@@ -23,9 +23,10 @@ func (m *Manager) verifyUpgradeCompose(ctx context.Context, rec record) error {
 		Services map[string]struct {
 			Image   string `json:"image"`
 			Volumes []struct {
-				Type   string `json:"type"`
-				Source string `json:"source"`
-				Target string `json:"target"`
+				Type     string `json:"type"`
+				Source   string `json:"source"`
+				Target   string `json:"target"`
+				ReadOnly bool   `json:"read_only"`
 			} `json:"volumes"`
 		} `json:"services"`
 	}
@@ -37,12 +38,20 @@ func (m *Manager) verifyUpgradeCompose(ctx context.Context, rec record) error {
 		return errors.New("runtime upgrade Compose configuration selects a different MariaDB image")
 	}
 	path := filepath.Join(m.root, rec.Slug, rec.DatabaseDirectory)
-	if len(database.Volumes) != 1 {
-		return errors.New("runtime upgrade Compose configuration has an ambiguous database mount")
+	var databaseMount, resolverMount bool
+	for _, mount := range database.Volumes {
+		switch {
+		case mount.Target == "/var/lib/mysql" && mount.Type == "bind" && mount.Source == path && !mount.ReadOnly && !databaseMount:
+			databaseMount = true
+		case rec.DNSProxyEnabled && mount.Target == "/etc/resolv.conf" && mount.Type == "bind" &&
+			mount.Source == filepath.Join(m.root, rec.Slug, "dns.resolv.conf") && mount.ReadOnly && !resolverMount:
+			resolverMount = true
+		default:
+			return errors.New("runtime upgrade Compose configuration has an ambiguous or unexpected database mount")
+		}
 	}
-	mount := database.Volumes[0]
-	if filepath.Clean(mount.Target) != "/var/lib/mysql" || mount.Type != "bind" || mount.Source != path {
-		return errors.New("runtime upgrade Compose configuration selects a different database directory")
+	if !databaseMount || (rec.DNSProxyEnabled && !resolverMount) {
+		return errors.New("runtime upgrade Compose configuration is missing a required database or DNS mount")
 	}
 	return nil
 }

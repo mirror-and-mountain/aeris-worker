@@ -18,6 +18,7 @@ type runtimeUpgradeRunner struct {
 	imported   string
 	badMount   bool
 	failImport bool
+	managedDNS bool
 }
 
 func (r *runtimeUpgradeRunner) Run(_ context.Context, _ string, args, _ []string, out io.Writer) error {
@@ -45,10 +46,12 @@ func (r *runtimeUpgradeRunner) RunSplit(_ context.Context, _ string, args, env [
 		if r.badMount {
 			directory = filepath.Join(filepath.Dir(directory), "database")
 		}
+		mounts := []map[string]any{{"type": "bind", "source": directory, "target": "/var/lib/mysql"}}
+		if r.managedDNS {
+			mounts = append(mounts, map[string]any{"type": "bind", "source": filepath.Join(filepath.Dir(values["SITE_FILES_PATH"]), "dns.resolv.conf"), "target": "/etc/resolv.conf", "read_only": true})
+		}
 		return json.NewEncoder(out).Encode(map[string]any{"services": map[string]any{
-			"mariadb": map[string]any{"image": values["AERIS_MARIADB_IMAGE"], "volumes": []map[string]string{
-				{"type": "bind", "source": directory, "target": "/var/lib/mysql"},
-			}},
+			"mariadb": map[string]any{"image": values["AERIS_MARIADB_IMAGE"], "volumes": mounts},
 		}})
 	}
 	_, err := io.WriteString(out, "CREATE TABLE custom_posts (id INT);")
@@ -105,15 +108,21 @@ func TestRuntimeUpgradeImportsIntoFreshDatabaseAndFencesFailures(t *testing.T) {
 		name       string
 		badMount   bool
 		failImport bool
+		managedDNS bool
 		success    bool
 	}{
 		{name: "success", success: true},
+		{name: "managed DNS", managedDNS: true, success: true},
 		{name: "wrong mount", badMount: true},
 		{name: "import failure", failImport: true},
 	} {
 		t.Run(spec.name, func(t *testing.T) {
-			runner := &runtimeUpgradeRunner{badMount: spec.badMount, failImport: spec.failImport}
+			runner := &runtimeUpgradeRunner{badMount: spec.badMount, failImport: spec.failImport, managedDNS: spec.managedDNS}
 			m, rec, journal := runtimeUpgradeFixture(t, runner)
+			rec.DNSProxyEnabled = spec.managedDNS
+			if err := m.writeRecord(rec); err != nil {
+				t.Fatal(err)
+			}
 			m.runRuntimeUpgrade(context.Background(), rec, journal)
 			status, err := m.RuntimeUpgrade(rec.Slug, journal.OperationID)
 			if err != nil {
@@ -145,6 +154,36 @@ func TestRuntimeUpgradeImportsIntoFreshDatabaseAndFencesFailures(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRuntimeUpgradeRecoveryWithManagedDNS(t *testing.T) {
+	runner := &runtimeUpgradeRunner{badMount: true, managedDNS: true}
+	m, rec, j := runtimeUpgradeFixture(t, runner)
+	rec.DNSProxyEnabled = true
+	if err := m.writeRecord(rec); err != nil {
+		t.Fatal(err)
+	}
+	m.runRuntimeUpgrade(context.Background(), rec, j)
+	status, err := m.RuntimeUpgrade(rec.Slug, j.OperationID)
+	if err != nil || status.State != "failed" {
+		t.Fatalf("unsafe mount was not fenced: %+v %v", status, err)
+	}
+	runner.badMount = false
+	recoveryID := "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
+	if _, err := m.RecoverRuntimeUpgrade(rec.Slug, j.OperationID, recoveryID, true); err != nil {
+		t.Fatalf("start managed DNS recovery: %v", err)
+	}
+	m.jobs.Wait()
+	status, err = m.RuntimeUpgrade(rec.Slug, j.OperationID)
+	current, readErr := m.readRecord(rec.Slug)
+	if err != nil || readErr != nil || status.State != "succeeded" || status.Outcome != "recovered" ||
+		current.RuntimeUpgradeID != "" || current.Runtime.Release.Reference != j.PreviousRuntime.Release.Reference {
+		t.Fatalf("managed DNS recovery failed: %+v %+v %v %v", status, current.Site, err, readErr)
+	}
+	original, err := os.ReadFile(filepath.Join(m.root, rec.Slug, "database", "original"))
+	if err != nil || string(original) != "untouched" {
+		t.Fatalf("original database was changed: %q %v", original, err)
 	}
 }
 
