@@ -48,7 +48,6 @@ func (r *addressRunner) RunSplit(_ context.Context, _ string, _, _ []string, std
 }
 
 func TestAddressUpdateBacksUpVerifiesAndSupportsRetry(t *testing.T) {
-	t.Setenv("AERIS_EXPERIMENTAL_PUBLIC_SITE_URLS", "true")
 	runner := &addressRunner{}
 	m := newTestManager(t, runner)
 	req := validRequest(t)

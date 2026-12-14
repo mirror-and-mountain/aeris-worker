@@ -198,17 +198,11 @@ func TestProvisionStopsWhenFileOwnershipPreparationFails(t *testing.T) {
 	}
 }
 
-func TestPublicSiteURLRequiresOptInAndIsPersistedForSetup(t *testing.T) {
-	t.Setenv("AERIS_EXPERIMENTAL_PUBLIC_SITE_URLS", "")
+func TestPublicSiteURLIsPersistedForSetup(t *testing.T) {
 	runner := &fakeRunner{}
 	m := newTestManager(t, runner)
 	req := validRequest(t)
 	req.PublicURL = "https://site.example.test"
-	if _, err := m.Create(req); !errors.Is(err, ErrInvalid) {
-		t.Fatalf("public URL accepted without opt-in: %v", err)
-	}
-	t.Setenv("AERIS_EXPERIMENTAL_PUBLIC_SITE_URLS", "true")
-	m = newTestManager(t, runner)
 	created, err := m.Create(req)
 	if err != nil || created.URL != req.PublicURL {
 		t.Fatalf("Create = %#v, %v", created, err)
@@ -239,10 +233,6 @@ func TestPublicSiteURLValidation(t *testing.T) {
 		if !validPublicURL(valid) {
 			t.Fatalf("valid public URL rejected: %q", valid)
 		}
-	}
-	t.Setenv("AERIS_EXPERIMENTAL_PUBLIC_SITE_URLS", "invalid")
-	if _, err := newManager(context.Background(), "/tmp/unused", "/tmp/unused", "podman", &fakeRunner{}); err == nil {
-		t.Fatal("invalid opt-in value accepted")
 	}
 }
 

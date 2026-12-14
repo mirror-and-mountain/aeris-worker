@@ -50,7 +50,6 @@ func TestSameWorkerThemeCopy(t *testing.T) {
 }
 
 func TestManagedIngressMustBeReleasedBeforePurge(t *testing.T) {
-	t.Setenv("AERIS_EXPERIMENTAL_PUBLIC_SITE_URLS", "true")
 	m := newTestManager(t, &fakeRunner{})
 	req := validRequest(t)
 	req.PublicURL, req.ManagedIngress = "https://managed.example.test", true

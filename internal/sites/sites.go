@@ -253,7 +253,6 @@ type Manager struct {
 	demoCancel          context.CancelFunc
 	demoDone            chan struct{}
 	gitHosts            map[string]bool
-	publicURLs          bool
 	dnsEnabled          bool
 	sshBind             string
 	sshPolicy           SSHPolicy
@@ -323,14 +322,6 @@ func newManagerWithWorkerLock(ctx context.Context, root, templates, engine strin
 	hostname, err := reportedHostname()
 	if err != nil {
 		return nil, err
-	}
-	publicURLs := false
-	if value := os.Getenv("AERIS_EXPERIMENTAL_PUBLIC_SITE_URLS"); value != "" {
-		var err error
-		publicURLs, err = strconv.ParseBool(value)
-		if err != nil {
-			return nil, errors.New("AERIS_EXPERIMENTAL_PUBLIC_SITE_URLS must be true or false")
-		}
 	}
 	dnsEnabled := false
 	if value := os.Getenv("AERIS_DNS_ENABLED"); value != "" {
@@ -402,7 +393,7 @@ func newManagerWithWorkerLock(ctx context.Context, root, templates, engine strin
 		lock.Close()
 		return nil, errors.New("AERIS_SSH_BIND_ADDRESS must be a literal IP address")
 	}
-	m := &Manager{root: root, templates: templates, engine: engine, siteUID: uid, siteGID: gid, ctx: ctx, runner: runner, lock: lock, gitHosts: gitHosts, publicURLs: publicURLs, dnsEnabled: dnsEnabled, sshBind: bind, hostname: hostname, syncRuns: make(map[string]*portalSyncRun)}
+	m := &Manager{root: root, templates: templates, engine: engine, siteUID: uid, siteGID: gid, ctx: ctx, runner: runner, lock: lock, gitHosts: gitHosts, dnsEnabled: dnsEnabled, sshBind: bind, hostname: hostname, syncRuns: make(map[string]*portalSyncRun)}
 	m.sshPolicy, err = configuredSSHPolicy()
 	if err != nil {
 		_ = lock.Close()
@@ -659,13 +650,8 @@ func (m *Manager) Create(req Request) (Site, error) {
 	if req.ManagedIngress && req.PublicURL == "" {
 		return Site{}, fmt.Errorf("%w: managed ingress requires a public URL", ErrInvalid)
 	}
-	if req.PublicURL != "" {
-		if !m.publicURLs {
-			return Site{}, fmt.Errorf("%w: public site URLs are not enabled on this worker", ErrInvalid)
-		}
-		if !validPublicURL(req.PublicURL) {
-			return Site{}, fmt.Errorf("%w: public URL must be an HTTPS origin with a lowercase ASCII DNS hostname and no port or path", ErrInvalid)
-		}
+	if req.PublicURL != "" && !validPublicURL(req.PublicURL) {
+		return Site{}, fmt.Errorf("%w: public URL must be an HTTPS origin with a lowercase ASCII DNS hostname and no port or path", ErrInvalid)
 	}
 	slugs := []string{req.Slug}
 	if req.SourceSiteSlug != "" {

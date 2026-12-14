@@ -139,11 +139,17 @@ func (m *Manager) recoverEditors() error {
 }
 
 func (m *Manager) editorAccessLocked(rec record) error {
-	if rec.ThemeSlug != "" && !slugPattern.MatchString(rec.ThemeSlug) {
-		return fmt.Errorf("%w: invalid theme identity", ErrConflict)
-	}
 	if rec.Environment != "development" {
 		return fmt.Errorf("%w: theme editing requires an explicit development environment", ErrConflict)
+	}
+	return m.environmentAccessLocked(rec)
+}
+
+// environmentAccessLocked requires a healthy environment whose group has no
+// active operation, recovery or synchronization, for any environment type.
+func (m *Manager) environmentAccessLocked(rec record) error {
+	if rec.ThemeSlug != "" && !slugPattern.MatchString(rec.ThemeSlug) {
+		return fmt.Errorf("%w: invalid theme identity", ErrConflict)
 	}
 	if _, exists := m.syncRuns[groupRoot(rec)]; exists {
 		return fmt.Errorf("%w: synchronization or recovery is active", ErrConflict)
@@ -172,7 +178,7 @@ func (m *Manager) editorAccessLocked(rec record) error {
 		return err
 	}
 	if site.Status != "ready" {
-		return fmt.Errorf("%w: development containers are not running and healthy", ErrConflict)
+		return fmt.Errorf("%w: environment containers are not running and healthy", ErrConflict)
 	}
 	return nil
 }

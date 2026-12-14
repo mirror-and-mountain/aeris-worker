@@ -86,6 +86,8 @@ func DefaultAllocation(environment string) ResourceAllocation {
 		Setup: ServiceLimit{500, 512}, SSH: ServiceLimit{250, 256},
 	}
 	if environment == "" || environment == "development" {
+		// VS Code Remote runs in the development SSH sidecar.
+		a.SSH = ServiceLimit{250, 512}
 		a.DevTools = ServiceLimit{500, 512}
 		a.Editor = ServiceLimit{500, 512}
 		a.TestDB = ServiceLimit{250, 256}

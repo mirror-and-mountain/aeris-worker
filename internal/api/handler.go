@@ -362,6 +362,7 @@ func NewHandlerWithGate(token string, service SiteService, updater WorkerUpdateS
 			"theme_seed_group_supported":           nativeSync && hasDistributedSync && hasThemeSeed && hasRestore && hasThemeSeedGroup && themeSeedGroup.ThemeSeedGroupSupported(),
 			"theme_editor_supported":               false,
 			"development_ssh_supported":            hasDevelopmentSSH,
+			"environment_ssh_supported":            hasDevelopmentSSH,
 		}
 		usage, hasUsage := service.(usageService)
 		response["usage_supported"] = hasUsage && usage.UsageSupported()

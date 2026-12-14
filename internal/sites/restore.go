@@ -37,7 +37,7 @@ func (m *Manager) ExternalRestoreSupported() bool {
 }
 
 func (m *Manager) DemoRestoreSupported() bool {
-	if m == nil || !m.publicURLs || !m.ExternalRestoreSupported() {
+	if m == nil || !m.ExternalRestoreSupported() {
 		return false
 	}
 	_, ok := m.runner.(privateInputRunner)
@@ -500,7 +500,7 @@ func (m *Manager) reserveRestoreSite(slug string, c RestoreCreate, demo *demoRec
 	if err != nil {
 		return record{}, err
 	}
-	if c.ManagedIngress && c.PublicURL == "" || c.PublicURL != "" && (!m.publicURLs || !validPublicURL(c.PublicURL)) {
+	if c.ManagedIngress && c.PublicURL == "" || c.PublicURL != "" && !validPublicURL(c.PublicURL) {
 		return record{}, ErrInvalid
 	}
 	if c.ManagedIngressHostname != "" && (!c.ManagedIngress || !validPublicURL("https://"+c.ManagedIngressHostname)) {

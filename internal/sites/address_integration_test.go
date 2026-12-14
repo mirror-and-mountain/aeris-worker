@@ -22,7 +22,6 @@ func TestDockerAddressSmoke(t *testing.T) {
 	}
 	t.Setenv("AERIS_SITE_UID", "35431")
 	t.Setenv("AERIS_SITE_GID", "35431")
-	t.Setenv("AERIS_EXPERIMENTAL_PUBLIC_SITE_URLS", "true")
 	templates, err := filepath.Abs("../../deploy/wordpress")
 	if err != nil {
 		t.Fatal(err)

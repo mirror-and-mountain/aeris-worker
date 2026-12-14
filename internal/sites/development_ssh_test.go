@@ -121,6 +121,30 @@ func TestDevelopmentSSHIndependentLifecycleAndFence(t *testing.T) {
 	}
 }
 
+func TestNativeSSHWorksOutsideDevelopmentWhileEditorStaysDevelopmentOnly(t *testing.T) {
+	m, runner, rec := nativeFixture(t)
+	rec.Environment = "staging"
+	rec.Resources = DefaultAllocation(rec.Environment)
+	if err := m.writeRecord(rec); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.StartThemeEditor(rec.Slug); !errors.Is(err, ErrConflict) {
+		t.Fatalf("theme editor opened outside development: %v", err)
+	}
+	status, err := m.DevelopmentSSHStatus(rec.Slug)
+	if err != nil || status.UnavailableReason != nil {
+		t.Fatalf("staging SSH status: %#v %v", status, err)
+	}
+	status, err = m.ConfigureDevelopmentSSH(rec.Slug, SSHRequest{PublicKeys: []string{testPublicKey(t)}})
+	if err != nil || !status.Enabled || !status.Available || !runner.running {
+		t.Fatalf("staging SSH enable: %#v %v", status, err)
+	}
+	status, err = m.DisableDevelopmentSSH(rec.Slug)
+	if err != nil || status.Enabled || runner.running {
+		t.Fatalf("staging SSH disable: %#v %v", status, err)
+	}
+}
+
 func TestDevelopmentSSHIdleAndRecovery(t *testing.T) {
 	m, runner, rec := nativeFixture(t)
 	status, err := m.ConfigureDevelopmentSSH(rec.Slug, SSHRequest{PublicKeys: []string{testPublicKey(t)}})

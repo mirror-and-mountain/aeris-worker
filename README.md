@@ -135,10 +135,12 @@ If disk quotas are enabled, run configuration with the same `AERIS_XFS_*` and
 Configuration does not restart the worker automatically; a failed change
 leaves it stopped and does not replace the saved configuration.
 
-### Development SSH and browser editor
+### SSH access and browser editor
 
-Native SSH is opt-in and uses ordinary public-key SSH, independently of the
-browser editor. Configure the worker's literal bind IP and publicly reachable
+Native SSH is opt-in per environment (development, staging or production) and
+uses ordinary public-key SSH, independently of the browser editor, which
+remains development-only. The worker advertises `environment_ssh_supported`
+from `/v1/worker`. Configure the worker's literal bind IP and publicly reachable
 hostname or IP once, with the worker stopped:
 
 ```sh

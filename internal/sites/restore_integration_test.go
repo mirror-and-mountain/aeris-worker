@@ -90,7 +90,6 @@ func TestDockerRestoreSmoke(t *testing.T) {
 	m.demoCancel()
 	<-m.demoDone
 	m.checkReady = m.waitForContainerSite
-	m.publicURLs = true
 	t.Cleanup(func() {
 		m.jobs.Wait()
 		for _, slug := range []string{"smoke-source", "smoke-dest", "smoke-demo", "smoke-demo-bad"} {

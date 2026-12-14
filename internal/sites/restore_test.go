@@ -611,7 +611,6 @@ func TestRestoreStoppedChildUnderStoppedRoot(t *testing.T) {
 }
 
 func TestRestorePreservesSeparateManagedIngressHostname(t *testing.T) {
-	t.Setenv("AERIS_EXPERIMENTAL_PUBLIC_SITE_URLS", "true")
 	m, _, req := restoreFixture(t, &restoreRunner{})
 	root, _ := m.readRecord("example")
 	root.Environment = "production"

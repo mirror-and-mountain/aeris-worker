@@ -105,7 +105,7 @@ func runSite(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		flags.StringVar(&request.Title, "title", "", "site title")
 		flags.IntVar(&request.Port, "port", 0, "local HTTP port")
 		flags.BoolVar(&request.AutoPort, "auto-port", false, "let the worker select a local HTTP port instead of --port")
-		flags.StringVar(&request.PublicURL, "public-url", "", "experimental HTTPS origin (requires worker opt-in and separate trusted ingress)")
+		flags.StringVar(&request.PublicURL, "public-url", "", "HTTPS origin served through separate trusted ingress")
 		flags.StringVar(&request.AdminUser, "admin-user", "", "WordPress administrator username")
 		flags.StringVar(&request.AdminEmail, "admin-email", "", "WordPress administrator email")
 		flags.StringVar(&request.ThemeSource, "theme-source", "", "theme source: composer (default), git or site")

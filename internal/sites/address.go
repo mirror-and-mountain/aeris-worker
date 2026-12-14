@@ -15,7 +15,7 @@ type splitRunner interface {
 }
 
 func (m *Manager) UpdateWordPressAddress(slug, expectedCurrentURL, newURL string) (Site, error) {
-	if !m.publicURLs || !validPublicURL(newURL) || expectedCurrentURL == "" {
+	if !validPublicURL(newURL) || expectedCurrentURL == "" {
 		return Site{}, fmt.Errorf("%w: a public HTTPS origin and worker public URL opt-in are required", ErrInvalid)
 	}
 	m.mu.Lock()

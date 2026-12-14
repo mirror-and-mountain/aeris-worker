@@ -6,7 +6,6 @@ import (
 )
 
 func TestManagedIngressRemainsBoundAcrossAddressChange(t *testing.T) {
-	t.Setenv("AERIS_EXPERIMENTAL_PUBLIC_SITE_URLS", "true")
 	for _, legacy := range []bool{false, true} {
 		name := "new-record"
 		if legacy {
@@ -69,7 +68,6 @@ func TestManagedIngressRequiresPublicURLAndLegacyReleaseFallsBack(t *testing.T) 
 		t.Fatalf("managed ingress without public URL accepted: %v", err)
 	}
 
-	t.Setenv("AERIS_EXPERIMENTAL_PUBLIC_SITE_URLS", "true")
 	m = newTestManager(t, &fakeRunner{})
 	req.PublicURL = "https://legacy.example.test"
 	if _, err := m.Create(req); err != nil {

@@ -94,7 +94,7 @@ func (m *Manager) validateNativeDocroot(rec record) error {
 	actual, err := filepath.EvalSymlinks(path)
 	info, statErr := os.Stat(path)
 	if err != nil || actual != path || statErr != nil || !info.IsDir() {
-		return fmt.Errorf("%w: a real development document root is required", ErrConflict)
+		return fmt.Errorf("%w: a real document root is required", ErrConflict)
 	}
 	return nil
 }
@@ -105,9 +105,6 @@ func (m *Manager) DevelopmentSSHStatus(slug string) (DevelopmentSSHStatus, error
 	rec, err := m.lifecycleRecord(slug)
 	if err != nil {
 		return DevelopmentSSHStatus{}, err
-	}
-	if rec.Environment != "development" && !nativeSSHOpen(rec) {
-		return DevelopmentSSHStatus{}, fmt.Errorf("%w: development environment required", ErrConflict)
 	}
 	return m.developmentSSHStatusLocked(rec), nil
 }
@@ -139,18 +136,18 @@ func (m *Manager) developmentSSHStatusLocked(rec record) DevelopmentSSHStatus {
 		reason = "Configure an externally reachable SSH bind address and public host."
 	case !m.nativeSSHTemplateAvailable():
 		reason = "The worker's native SSH runtime configuration is unavailable."
-	case m.editorAccessLocked(rec) != nil:
-		reason = "A healthy development environment with no active operation or recovery is required."
+	case m.environmentAccessLocked(rec) != nil:
+		reason = "A healthy environment with no active operation or recovery is required."
 	case m.validateNativeDocroot(rec) != nil:
-		reason = "The development document root is unavailable or unsafe."
+		reason = "The environment document root is unavailable or unsafe."
 	case rec.DevelopmentSSH.State != "" && rec.DevelopmentSSH.State != "disabled" && rec.DevelopmentSSH.State != "enabled":
-		reason = "Development SSH was interrupted or failed; disable it before retrying."
+		reason = "SSH was interrupted or failed; disable it before retrying."
 	case rec.DevelopmentSSH.State == "enabled":
 		ctx, cancel := context.WithTimeout(m.ctx, 5*time.Second)
 		running, err := m.sshRunningContext(ctx, rec)
 		cancel()
 		if err != nil || !running || status.IdleExpiresAt == nil {
-			reason = "Development SSH is unavailable or unmonitored; disable it before retrying."
+			reason = "SSH is unavailable or unmonitored; disable it before retrying."
 		}
 	case rec.SSH.State != "" && rec.SSH.State != "disabled" || len(rec.Editor.PublicKeys) != 0:
 		reason = "Disable legacy SSH before enabling development SSH."
@@ -183,14 +180,14 @@ func (m *Manager) ConfigureDevelopmentSSH(slug string, req SSHRequest) (Developm
 	if !m.nativeSSHTemplateAvailable() {
 		return DevelopmentSSHStatus{}, fmt.Errorf("%w: native SSH runtime configuration is unavailable", ErrConflict)
 	}
-	if err := m.editorAccessLocked(rec); err != nil {
+	if err := m.environmentAccessLocked(rec); err != nil {
 		return DevelopmentSSHStatus{}, err
 	}
 	if err := m.validateNativeDocroot(rec); err != nil {
 		return DevelopmentSSHStatus{}, err
 	}
 	if rec.DevelopmentSSH.State != "" && rec.DevelopmentSSH.State != "disabled" && rec.DevelopmentSSH.State != "enabled" {
-		return DevelopmentSSHStatus{}, fmt.Errorf("%w: disable interrupted development SSH before retrying", ErrConflict)
+		return DevelopmentSSHStatus{}, fmt.Errorf("%w: disable interrupted SSH before retrying", ErrConflict)
 	}
 	if !nativeSSHOpen(rec) && (rec.SSH.State != "" && rec.SSH.State != "disabled" || len(rec.Editor.PublicKeys) != 0) {
 		return DevelopmentSSHStatus{}, fmt.Errorf("%w: disable legacy SSH and close its editor session first", ErrConflict)
@@ -274,9 +271,6 @@ func (m *Manager) DisableDevelopmentSSH(slug string) (DevelopmentSSHStatus, erro
 	rec, err := m.lifecycleRecord(slug)
 	if err != nil {
 		return DevelopmentSSHStatus{}, err
-	}
-	if rec.Environment != "development" && !nativeSSHOpen(rec) {
-		return DevelopmentSSHStatus{}, fmt.Errorf("%w: development environment required", ErrConflict)
 	}
 	return m.disableDevelopmentSSHLocked(rec, m.ctx)
 }
@@ -398,7 +392,7 @@ func (m *Manager) checkDevelopmentSSHIdle(ctx context.Context, now func() time.T
 		statusRec.Editor.State, statusRec.Editor.Generation = rec.DevelopmentSSH.State, rec.DevelopmentSSH.Generation
 		script := editorIdleStatusScript(statusRec, idle, at)
 		if warn {
-			script += strings.ReplaceAll(editorTerminalWarning, "Theme editor", "Development SSH") + "\n" + editorTerminalSample
+			script += strings.ReplaceAll(editorTerminalWarning, "Theme editor", "SSH access") + "\n" + editorTerminalSample
 		}
 		m.mu.Unlock()
 		if err == nil {

@@ -49,7 +49,6 @@ func TestDemoRestoreUsesRuntimeRecordedInBackup(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			runner := &restoreRunner{}
 			m, _, req := restoreFixture(t, runner)
-			m.publicURLs = true
 			source := demoTestRuntime(t, m, "a")
 			selected := demoTestRuntime(t, m, "c")
 			m.runtimeDefault = &selected
@@ -121,7 +120,6 @@ func TestDemoRestoreResetsBeforeStartingAndDoesNotPersistPassword(t *testing.T) 
 				}
 				return nil
 			}
-			m.publicURLs = true
 			uploadFixture(t, m, bundle, req)
 			allocation := DefaultAllocation("development")
 			req.Create = &RestoreCreate{ThemeSlug: "theme", Environment: "development", Title: "Demo",
@@ -221,7 +219,6 @@ func TestDemoRestoreResetsBeforeStartingAndDoesNotPersistPassword(t *testing.T) 
 
 func TestCanceledDemoUploadFencesLateCredentialSubmission(t *testing.T) {
 	m, bundle, req := restoreFixture(t, &restoreRunner{})
-	m.publicURLs = true
 	uploadFixture(t, m, bundle, req)
 	receipt := RestoreReceipt{OperationID: req.OperationID, Size: req.Size, SHA256: req.SHA256}
 	if active, err := m.CancelThemeSeedUpload(receipt); err != nil || active {
@@ -301,7 +298,6 @@ func TestDemoRestoreRejectsDropInBeforeRunningWordPress(t *testing.T) {
 	digest := sha256.Sum256(updated.Bytes())
 	req.Size, req.SHA256 = int64(updated.Len()), hex.EncodeToString(digest[:])
 	uploadFixture(t, m, updated.Bytes(), req)
-	m.publicURLs = true
 	allocation := DefaultAllocation("development")
 	req.Create = &RestoreCreate{ThemeSlug: "theme", Environment: "development", Title: "Demo",
 		PublicURL: "https://demo.example.test", ManagedIngress: true, Resources: &allocation}
