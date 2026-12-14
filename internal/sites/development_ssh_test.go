@@ -257,3 +257,13 @@ func TestEditingStateRecoveredOnManagerRestart(t *testing.T) {
 		t.Fatalf("failed recovery cannot be disabled: %v", err)
 	}
 }
+
+func TestDevelopmentSSHStateReportsInterruptedAccess(t *testing.T) {
+	for state, want := range map[string]string{"": "disabled", "disabled": "disabled", "enabled": "enabled",
+		"updating": "interrupted", "failed": "interrupted", "disabling": "interrupted"} {
+		rec := record{DevelopmentSSH: developmentSSHRecord{State: state}}
+		if got := developmentSSHState(rec); got != want {
+			t.Fatalf("state %q reported %q, want %q", state, got, want)
+		}
+	}
+}

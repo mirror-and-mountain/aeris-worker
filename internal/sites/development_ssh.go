@@ -21,6 +21,9 @@ type developmentSSHRecord struct {
 
 type DevelopmentSSHStatus struct {
 	SSHStatus
+	// State is "enabled", "disabled" or "interrupted". Interrupted access may
+	// still be reachable and must be disabled before it is enabled again.
+	State              string     `json:"state"`
 	Hostname           string     `json:"hostname"`
 	Available          bool       `json:"available"`
 	UnavailableReason  *string    `json:"unavailable_reason"`
@@ -35,6 +38,19 @@ type DevelopmentSSHStatus struct {
 
 func nativeSSHOpen(rec record) bool {
 	return rec.DevelopmentSSH.State != "" && rec.DevelopmentSSH.State != "disabled"
+}
+
+// developmentSSHState summarizes native SSH for callers that must not treat
+// interrupted access as either usable or closed.
+func developmentSSHState(rec record) string {
+	switch {
+	case !nativeSSHOpen(rec):
+		return "disabled"
+	case rec.DevelopmentSSH.State == "enabled":
+		return "enabled"
+	default:
+		return "interrupted"
+	}
 }
 
 // ValidSSHConfiguration validates optional operator settings. Empty values
@@ -103,6 +119,7 @@ func (m *Manager) developmentSSHStatusLocked(rec record) DevelopmentSSHStatus {
 		Hostname: m.sshPublicHost, IdleTimeoutSeconds: int(editorIdleTimeout / time.Second),
 		IdleWarningSeconds: int(editorIdleWarning / time.Second),
 		FirewallMode:       m.sshPolicy.Mode, PortStart: m.sshPolicy.PortStart, PortEnd: m.sshPolicy.PortEnd,
+		State: developmentSSHState(rec),
 	}
 	if nativeSSHOpen(rec) {
 		status.Fingerprints = append(status.Fingerprints, rec.SSH.Fingerprints...)
