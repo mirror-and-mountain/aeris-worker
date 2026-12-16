@@ -4,6 +4,24 @@ A standalone Go worker and `aeris` CLI for WordPress environment operations;
 the portal connects through its authenticated API. The worker does not access
 the portal database or application key.
 
+## Portal worker bundles and cloudflared
+
+Portal-generated bundles include `install-cloudflared.sh`; the bundle's
+`install.sh` runs it before installing the worker. The script downloads the
+official Cloudflare release for Linux or macOS on amd64 or arm64, verifies the
+asset against its SHA-256 digest published by GitHub, and installs it at
+`/usr/local/bin/cloudflared`. It requires `curl`, Python 3, `tar`, a SHA-256
+utility, and `sudo` when not run as root. Unsupported systems, missing tools,
+download failures, checksum mismatches, and installation failures stop the
+installation. `bundle.json` marks these bundles as requiring a working
+cloudflared executable, so invoking `aeris install --bundle` directly without
+the helper also fails clearly.
+
+The worker's authenticated `/v1/cloudflare/connector` status checks that
+cloudflared can actually run, rather than only checking whether a file with
+that name is on `PATH`. Standalone workers and bundles without the
+`cloudflared_required` marker do not require Cloudflare software.
+
 ## Worker usage inspection
 
 `GET /v1/worker` reports `usage_supported`, which is true for Docker workers.

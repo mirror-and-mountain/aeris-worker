@@ -19,11 +19,42 @@ func testToken(id string) string {
 func fakeCloudflared(t *testing.T, script string) string {
 	t.Helper()
 	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "cloudflared"), []byte("#!/bin/sh\n"+script), 0700); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "cloudflared"), []byte("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'cloudflared version test'; exit 0; fi\n"+script), 0700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", root+string(os.PathListSeparator)+os.Getenv("PATH"))
 	return root
+}
+
+func TestAvailableRequiresAWorkingExecutable(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PATH", root)
+	manager, err := New(context.Background(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	if Available() {
+		t.Fatal("missing cloudflared was reported as available")
+	}
+	if manager.Status().Available {
+		t.Fatal("connector status reported missing cloudflared as available")
+	}
+	if _, err := manager.Configure(testTunnel, testToken(testTunnel)); err == nil || !strings.Contains(err.Error(), "install a working cloudflared executable") {
+		t.Fatalf("configuration without cloudflared error = %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "cloudflared"), []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if manager.Status().Available {
+		t.Fatal("connector status reported a nonworking cloudflared command as available")
+	}
+	if err := os.WriteFile(filepath.Join(root, "cloudflared"), []byte("#!/bin/sh\n[ \"$1\" = \"--version\" ]\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if !manager.Status().Available {
+		t.Fatal("connector status reported a working cloudflared executable as unavailable")
+	}
 }
 
 func TestConnectorOwnsOnlyItsChildAndRestoresDesiredState(t *testing.T) {

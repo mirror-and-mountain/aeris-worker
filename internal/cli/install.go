@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/mirror-and-mountain/aeris-worker/internal/api"
+	"github.com/mirror-and-mountain/aeris-worker/internal/connectors"
 	"github.com/mirror-and-mountain/aeris-worker/internal/networkguard"
 	"github.com/mirror-and-mountain/aeris-worker/internal/sites"
 )
@@ -43,9 +44,10 @@ var releaseTagPattern = regexp.MustCompile(`^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.
 var errWorkerTLSIdentityMismatch = errors.New("listener does not present the installed worker TLS identity")
 
 type bundleConfig struct {
-	Listen    string                 `json:"listen"`
-	Version   string                 `json:"version"`
-	Resources *installationResources `json:"resources,omitempty"`
+	Listen              string                 `json:"listen"`
+	Version             string                 `json:"version"`
+	CloudflaredRequired bool                   `json:"cloudflared_required,omitempty"`
+	Resources           *installationResources `json:"resources,omitempty"`
 }
 
 func applicationDirectory(path string) error {
@@ -745,6 +747,9 @@ func validateBundle(bundleDir string) (installationConfig, error) {
 	}
 	if !releaseTagPattern.MatchString(bundle.Version) {
 		return installationConfig{}, errors.New("bundle version must be an immutable-looking vMAJOR.MINOR.PATCH tag")
+	}
+	if bundle.CloudflaredRequired && !connectors.Available() {
+		return installationConfig{}, errors.New("this Aeris bundle requires a working cloudflared executable; run ./install-cloudflared.sh before installing")
 	}
 	if bundle.Resources != nil {
 		if err := bundle.Resources.validate(); err != nil {

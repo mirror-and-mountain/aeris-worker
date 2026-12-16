@@ -154,12 +154,13 @@ func TestBundleInstallerForwardsResourceArgumentsAcrossPrivilegeModes(t *testing
 			writeTestFile(t, filepath.Join(bin, "id"), "#!/bin/sh\nprintf '%s\\n' \"$FAKE_UID\"\n", 0700)
 			writeTestFile(t, filepath.Join(bin, "sudo"), "#!/bin/sh\nexec \"$@\"\n", 0700)
 			writeTestFile(t, filepath.Join(root, "aeris"), "#!/bin/sh\nprintf '%s\\n' \"$AERIS_HOST_CPU_MILLIS\" \"$AERIS_HOST_MEMORY_MB\" \"$@\"\n", 0700)
+			writeTestFile(t, filepath.Join(root, "install-cloudflared.sh"), "#!/bin/sh\nprintf '%s\\n' cloudflared-helper\n", 0700)
 			command := exec.Command("sh", script, "--cpu-millis", "1200", "--memory-mb", "1600")
 			command.Dir = root
 			command.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "FAKE_SYSTEM="+mode.system, "FAKE_UID="+mode.uid,
 				"AERIS_HOST_CPU_MILLIS=1000", "AERIS_HOST_MEMORY_MB=1536")
 			output, err := command.CombinedOutput()
-			want := "1000\n1536\ninstall\n--bundle\n.\n--cpu-millis\n1200\n--memory-mb\n1600\n"
+			want := "cloudflared-helper\n1000\n1536\ninstall\n--bundle\n.\n--cpu-millis\n1200\n--memory-mb\n1600\n"
 			if err != nil || string(output) != want {
 				t.Fatalf("installer did not forward choices: %q, %v", output, err)
 			}
@@ -265,16 +266,36 @@ func TestBundleResourceMetadataWithoutSizeAdvertising(t *testing.T) {
 	} {
 		writeTestFile(t, filepath.Join(root, "credentials", name), contents, 0600)
 	}
+	cloudflaredPath := filepath.Join(root, "fake-bin")
+	if err := os.Mkdir(cloudflaredPath, 0700); err != nil {
+		t.Fatal(err)
+	}
 	for _, test := range []struct {
-		name, metadata string
-		resources      bool
+		name, metadata   string
+		resources        bool
+		cloudflared      bool
+		cloudflaredWorks bool
 	}{
-		{"no defaults", `{"listen":"0.0.0.0:18084","version":"v1.2.3"}`, false},
-		{"resource defaults", `{"listen":"0.0.0.0:18084","version":"v1.2.3","resources":{"cpu_millis":1800,"memory_mb":3687}}`, true},
+		{name: "no defaults", metadata: `{"listen":"0.0.0.0:18084","version":"v1.2.3"}`},
+		{name: "resource defaults", metadata: `{"listen":"0.0.0.0:18084","version":"v1.2.3","resources":{"cpu_millis":1800,"memory_mb":3687}}`, resources: true},
+		{name: "required executable missing", metadata: `{"listen":"0.0.0.0:18084","version":"v1.2.3","cloudflared_required":true}`, cloudflared: true},
+		{name: "required executable available", metadata: `{"listen":"0.0.0.0:18084","version":"v1.2.3","cloudflared_required":true}`, cloudflared: true, cloudflaredWorks: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("PATH", cloudflaredPath)
+			if test.cloudflaredWorks {
+				writeTestFile(t, filepath.Join(cloudflaredPath, "cloudflared"), "#!/bin/sh\n[ \"$1\" = \"--version\" ]\n", 0700)
+			} else if err := os.Remove(filepath.Join(cloudflaredPath, "cloudflared")); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
 			writeTestFile(t, filepath.Join(root, "bundle.json"), test.metadata, 0644)
 			config, err := validateBundle(root)
+			if test.cloudflared && !test.cloudflaredWorks {
+				if err == nil || !strings.Contains(err.Error(), "requires a working cloudflared executable") {
+					t.Fatalf("required cloudflared check error = %v", err)
+				}
+				return
+			}
 			if err != nil || (config.Resources != nil) != test.resources {
 				t.Fatalf("bundle resources = %#v, error %v", config.Resources, err)
 			}

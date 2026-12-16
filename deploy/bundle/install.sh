@@ -1,6 +1,10 @@
 #!/bin/sh
 set -eu
 
+./install-cloudflared.sh
+PATH="/usr/local/bin:$PATH"
+export PATH
+
 if [ "$(uname -s)" = Darwin ]; then
   exec env "AERIS_INSTALL_PATH=$PATH" ./aeris install --bundle . "$@"
 fi

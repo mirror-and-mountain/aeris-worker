@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -69,10 +70,23 @@ func New(ctx context.Context, root string) (*Manager, error) {
 	return m, nil
 }
 
+// Available reports whether cloudflared can be executed by the worker service.
+func Available() bool {
+	path, err := exec.LookPath("cloudflared")
+	if err != nil {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, "--version")
+	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
+	return cmd.Run() == nil
+}
+
 func (m *Manager) Status() Status {
+	available := Available()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	_, err := exec.LookPath("cloudflared")
 	running := m.cmd != nil
 	if running {
 		select {
@@ -81,21 +95,20 @@ func (m *Manager) Status() Status {
 		default:
 		}
 	}
-	return Status{Available: err == nil, Running: running, Enabled: m.config.Enabled, TunnelID: m.config.TunnelID, Error: m.err}
+	return Status{Available: available, Running: running, Enabled: m.config.Enabled, TunnelID: m.config.TunnelID, Error: m.err}
 }
 
 func (m *Manager) Configure(id, token string) (Status, error) {
 	if !validToken(id, token) {
 		return Status{}, ErrInvalid
 	}
+	if !Available() {
+		return Status{}, errors.New("install a working cloudflared executable on the native worker before deploying a connector")
+	}
 	m.mu.Lock()
 	if m.config.Enabled && m.config.TunnelID != id {
 		m.mu.Unlock()
 		return Status{}, ErrConflict
-	}
-	if _, err := exec.LookPath("cloudflared"); err != nil {
-		m.mu.Unlock()
-		return Status{}, errors.New("install cloudflared on the native worker before deploying a connector")
 	}
 	if m.config.Enabled && m.config.TunnelID == id && m.cmd != nil {
 		select {
