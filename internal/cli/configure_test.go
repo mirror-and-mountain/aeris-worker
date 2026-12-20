@@ -60,6 +60,44 @@ func TestConfigureInstalledWorkerPreservesSettingsAndRequiresStoppedWorker(t *te
 		t.Fatalf("saved unexpected settings: %#v", saved)
 	}
 	errors.Reset()
+	if code := runConfigure(context.Background(), []string{"--max-environments", "2"}, &output, &errors); code != 0 {
+		t.Fatalf("configure environment limit returned %d: %s", code, errors.String())
+	}
+	_, saved, err = loadInstallation()
+	if err != nil || saved.Resources == nil || saved.Resources.MaxEnvironments != 2 {
+		t.Fatalf("environment limit not persisted: %#v %v", saved.Resources, err)
+	}
+	errors.Reset()
+	if code := runConfigure(context.Background(), []string{"--max-development-environments", "1", "--max-production-environments", "2"}, &output, &errors); code != 0 {
+		t.Fatalf("configure type limits returned %d: %s", code, errors.String())
+	}
+	_, saved, err = loadInstallation()
+	if err != nil || saved.Resources == nil || saved.Resources.EnvironmentTypeLimits["development"] != 1 ||
+		saved.Resources.EnvironmentTypeLimits["production"] != 2 || saved.Resources.MaxEnvironments != 2 {
+		t.Fatalf("environment type limits not persisted: %#v %v", saved.Resources, err)
+	}
+	policy := sites.HostingSizePolicy{"development": {"basic": {MaxEnvironments: 1, Resources: sites.DefaultAllocation("development")}}}
+	encoded, err := json.Marshal(policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	errors.Reset()
+	if code := runConfigure(context.Background(), []string{"--hosting-size-policy", string(encoded)}, &output, &errors); code != 0 {
+		t.Fatalf("configure hosting size policy returned %d: %s", code, errors.String())
+	}
+	_, saved, err = loadInstallation()
+	if err != nil || saved.Resources.HostingSizePolicy["development"]["basic"] != policy["development"]["basic"] {
+		t.Fatalf("hosting size policy not persisted: %#v %v", saved.Resources, err)
+	}
+	errors.Reset()
+	if code := runConfigure(context.Background(), []string{"--hosting-size-policy", "{}"}, &output, &errors); code != 0 {
+		t.Fatalf("disable hosting size policy returned %d: %s", code, errors.String())
+	}
+	errors.Reset()
+	if code := runConfigure(context.Background(), []string{"--max-environments", "-1"}, &output, &errors); code == 0 {
+		t.Fatal("negative environment limit was accepted")
+	}
+	errors.Reset()
 	if code := runConfigure(context.Background(), []string{"--ssh-bind-address", "0.0.0.0", "--ssh-public-host", "worker.example",
 		"--ssh-firewall-mode", "manual", "--ssh-port-start", "52000", "--ssh-port-end", "52100"}, &output, &errors); code != 0 {
 		t.Fatalf("configure SSH returned %d: %s", code, errors.String())

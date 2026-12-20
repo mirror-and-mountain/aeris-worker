@@ -30,6 +30,24 @@ func TestSizeAdvertisingEnvironmentDoesNotAffectStartup(t *testing.T) {
 	}
 }
 
+func TestResourceStatusReportsNewEnvironmentOverhead(t *testing.T) {
+	m := newTestManager(t, &fakeRunner{})
+	for _, enabled := range []bool{false, true} {
+		m.dnsEnabled = enabled
+		status, err := m.ResourceStatus()
+		if err != nil {
+			t.Fatal(err)
+		}
+		expected := ServiceLimit{}
+		if enabled {
+			expected = dnsProxyResourceLimit
+		}
+		if status.NewEnvironmentOverhead != expected {
+			t.Fatalf("managed DNS %t: got %#v, want %#v", enabled, status.NewEnvironmentOverhead, expected)
+		}
+	}
+}
+
 func TestReportedHostnameUsesRuntimeOrConfiguredServer(t *testing.T) {
 	t.Setenv("AERIS_WORKER_HOSTNAME", "")
 	expected, err := os.Hostname()
@@ -77,10 +95,10 @@ func TestConfiguredBudgetRespectsExistingReservations(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lock.Close()
-	if err := ValidateConfiguredBudgetLocked(lock, limits, 0, 0); err != nil {
+	if err := ValidateConfiguredBudgetLocked(lock, limits, 0, nil, 0, 0, nil); err != nil {
 		t.Fatalf("valid budget rejected: %v", err)
 	}
-	if err := ValidateConfiguredBudgetLocked(lock, ServiceLimit{limits.CPUMillis - 1, limits.MemoryMB}, 0, 0); err == nil {
+	if err := ValidateConfiguredBudgetLocked(lock, ServiceLimit{limits.CPUMillis - 1, limits.MemoryMB}, 0, nil, 0, 0, nil); err == nil {
 		t.Fatal("accepted a budget below existing reservations")
 	}
 	if err := os.Mkdir(filepath.Join(root, "second"), 0700); err != nil {
@@ -90,14 +108,113 @@ func TestConfiguredBudgetRespectsExistingReservations(t *testing.T) {
 	if err := manager.writeRecord(rec); err != nil {
 		t.Fatal(err)
 	}
-	if err := ValidateConfiguredBudgetLocked(lock, ServiceLimit{limits.CPUMillis * 2, limits.MemoryMB * 2}, 0, 0); err != nil {
+	if err := ValidateConfiguredBudgetLocked(lock, ServiceLimit{limits.CPUMillis * 2, limits.MemoryMB * 2}, 0, nil, 0, 0, nil); err != nil {
 		t.Fatalf("valid budget for two environments rejected: %v", err)
+	}
+	if err := ValidateConfiguredBudgetLocked(lock, ServiceLimit{limits.CPUMillis * 2, limits.MemoryMB * 2}, 1, nil, 0, 0, nil); err == nil {
+		t.Fatal("accepted a count limit below installed environments")
+	}
+	if err := ValidateConfiguredBudgetLocked(lock, ServiceLimit{limits.CPUMillis * 2, limits.MemoryMB * 2}, 2, nil, 0, 0, nil); err != nil {
+		t.Fatalf("exact environment count limit rejected: %v", err)
+	}
+	if err := ValidateConfiguredBudgetLocked(lock, ServiceLimit{limits.CPUMillis * 2, limits.MemoryMB * 2}, 0, EnvironmentTypeLimits{"development": 1}, 0, 0, nil); err == nil {
+		t.Fatal("accepted a type limit below installed environments")
 	}
 	if err := lock.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := ValidateConfiguredBudgetLocked(lock, limits, 0, 0); err == nil {
+	if err := ValidateConfiguredBudgetLocked(lock, limits, 0, nil, 0, 0, nil); err == nil {
 		t.Fatal("accepted a released worker data lock")
+	}
+}
+
+func TestConfiguredEnvironmentLimitRejectsInvalidValues(t *testing.T) {
+	for _, invalid := range []string{"-1", "1000001", "invalid"} {
+		t.Setenv("AERIS_MAX_ENVIRONMENTS", invalid)
+		if _, err := configuredEnvironmentLimit(); err == nil {
+			t.Fatalf("accepted invalid environment limit %q", invalid)
+		}
+
+	}
+	t.Setenv("AERIS_MAX_ENVIRONMENTS", "3")
+	if limit, err := configuredEnvironmentLimit(); err != nil || limit != 3 {
+		t.Fatalf("valid environment limit rejected: %d %v", limit, err)
+	}
+}
+
+func TestConfiguredHostingSizePolicyValidatesCommitments(t *testing.T) {
+	t.Setenv("AERIS_XFS_QUOTAS", "")
+	root := t.TempDir()
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	allocation := DefaultAllocation("development")
+	total, err := allocation.total("development")
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := &Manager{root: root}
+	for _, slug := range []string{"first", "second"} {
+		if err := os.Mkdir(filepath.Join(root, slug), 0700); err != nil {
+			t.Fatal(err)
+		}
+		rec := record{Site: Site{Slug: slug, Environment: "development", SizeID: "basic", Resources: allocation}, Project: slug}
+		if err := manager.writeRecord(rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lock, err := AcquireWorkerDataLock(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	budget := ServiceLimit{total.CPUMillis * 2, total.MemoryMB * 2}
+	policy := HostingSizePolicy{"development": {"basic": {MaxEnvironments: 1, Resources: allocation}}}
+	if err := ValidateConfiguredBudgetLocked(lock, budget, 0, nil, 0, 0, policy); err == nil {
+		t.Fatal("accepted a hosting size limit below existing commitments")
+	}
+	policy["development"]["basic"] = HostingSizeRule{MaxEnvironments: 2, Resources: allocation}
+	if err := ValidateConfiguredBudgetLocked(lock, budget, 0, nil, 0, 0, policy); err != nil {
+		t.Fatalf("rejected exact hosting size limit: %v", err)
+	}
+	delete(policy["development"], "basic")
+	policy["development"]["other"] = HostingSizeRule{Resources: allocation}
+	if err := ValidateConfiguredBudgetLocked(lock, budget, 0, nil, 0, 0, policy); err == nil {
+		t.Fatal("accepted an unclassified existing environment")
+	}
+}
+
+func TestParseHostingSizePolicy(t *testing.T) {
+	policy := HostingSizePolicy{"development": {"basic": {MaxEnvironments: 2, Resources: DefaultAllocation("development")}}}
+	data, err := json.Marshal(policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := ParseHostingSizePolicy(string(data))
+	if err != nil || got["development"]["basic"] != policy["development"]["basic"] {
+		t.Fatalf("valid policy rejected: %#v %v", got, err)
+	}
+	for _, value := range []string{"null", "[]", `{"unknown":{}}`, `{"development":{"bad size":{"max_environments":1}}}`, `{} {}`} {
+		if _, err := ParseHostingSizePolicy(value); err == nil {
+			t.Fatalf("accepted invalid policy: %s", value)
+		}
+	}
+}
+
+func TestConfiguredEnvironmentTypeLimits(t *testing.T) {
+	t.Setenv("AERIS_MAX_DEVELOPMENT_ENVIRONMENTS", "2")
+	limits, err := configuredEnvironmentTypeLimits()
+	if err != nil || limits["development"] != 2 {
+		t.Fatalf("valid type limit rejected: %#v %v", limits, err)
+	}
+	for _, invalid := range []string{"-1", "1000001", "invalid"} {
+		t.Setenv("AERIS_MAX_STAGING_ENVIRONMENTS", invalid)
+		if _, err := configuredEnvironmentTypeLimits(); err == nil {
+			t.Fatalf("accepted invalid type limit %q", invalid)
+		}
+	}
+	if err := (EnvironmentTypeLimits{"other": 1}).Validate(); err == nil {
+		t.Fatal("accepted unknown environment type")
 	}
 }
 
@@ -177,12 +294,12 @@ func TestConfiguredBudgetValidatesSiteIdentities(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer lock.Close()
-			err = ValidateConfiguredBudgetLocked(lock, limits, tc.start, tc.end)
+			err = ValidateConfiguredBudgetLocked(lock, limits, 0, nil, tc.start, tc.end, nil)
 			if (err == nil) != tc.valid {
 				t.Fatalf("budget validation returned %v, valid=%v", err, tc.valid)
 			}
 			if tc.valid {
-				if err := ValidateConfiguredBudgetLocked(lock, ServiceLimit{limits.CPUMillis, limits.MemoryMB - 1}, tc.start, tc.end); err == nil {
+				if err := ValidateConfiguredBudgetLocked(lock, ServiceLimit{limits.CPUMillis, limits.MemoryMB - 1}, 0, nil, tc.start, tc.end, nil); err == nil {
 					t.Fatal("accepted a budget below the isolated site's reservation")
 				}
 			}
@@ -201,7 +318,7 @@ func TestConfiguredBudgetDoesNotInitializeSiteIdentities(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lock.Close()
-	if err := ValidateConfiguredBudgetLocked(lock, ServiceLimit{1000, 1024}, 540000, 540002); err != nil {
+	if err := ValidateConfiguredBudgetLocked(lock, ServiceLimit{1000, 1024}, 0, nil, 540000, 540002, nil); err != nil {
 		t.Fatalf("valid budget on an uninitialized worker rejected: %v", err)
 	}
 	for _, name := range []string{siteIdentityMarker, siteIdentityFile, siteIdentityJournal} {
@@ -212,7 +329,7 @@ func TestConfiguredBudgetDoesNotInitializeSiteIdentities(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(root, "example"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := ValidateConfiguredBudgetLocked(lock, ServiceLimit{1000, 1024}, 540000, 540002); err == nil {
+	if err := ValidateConfiguredBudgetLocked(lock, ServiceLimit{1000, 1024}, 0, nil, 540000, 540002, nil); err == nil {
 		t.Fatal("accepted a populated worker without identity state")
 	}
 }

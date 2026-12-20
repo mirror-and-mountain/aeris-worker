@@ -119,6 +119,8 @@ Site responses also expose `resource_overhead` (`cpu_millis`, `memory_mb`),
 including the managed DNS proxy's 100m / 64 MiB when enabled, even while stopped.
 Resource previews must add this overhead to the service allocation and include
 it in the maximum retained credit for production. It is not host headroom.
+The worker's `resources.new_environment_overhead` reports the overhead for each
+new environment, including zero when managed DNS is disabled.
 Start or resize rejected solely for capacity before any state change returns
 HTTP 409 JSON `{"error":"insufficient_resources"}`; other errors do not imply
 that an operation was safely rejected.
@@ -148,6 +150,21 @@ on macOS, run it as the signed-in user without sudo. The command refuses to
 race an active worker or update,
 checks host capacity and existing reservations, verifies configured environment
 identity state, and retains unrelated settings.
+An optional `--max-environments` limit counts installed environments and
+active checkout reservations, including stopped environments. Consuming a
+reservation does not count it twice. Set it on `aeris install` or on a stopped
+worker with `aeris configure --max-environments 3`; `0` removes the count
+limit. Configuration refuses a positive limit below existing commitments.
+The worker reports `environment_limit_supported`, `max_environments`, and
+`environment_slots_used` in its resource status. CPU, memory, and disk limits
+continue to apply independently.
+Optional per-type limits are configured with `--max-development-environments`,
+`--max-staging-environments`, and `--max-production-environments` on install or
+configure. Zero removes that type's limit. These limits count installed and held
+environments together and apply alongside the total limit. Resource status
+reports `environment_type_limits_supported`, `environment_type_limits`, and
+`environment_type_slots_used`. Configuration rejects limits below existing
+commitments.
 If disk quotas are enabled, run configuration with the same `AERIS_XFS_*` and
 `AERIS_HOST_DISK_MB` settings as the service so reservations can be checked.
 Configuration does not restart the worker automatically; a failed change
@@ -229,6 +246,17 @@ double counting, and deleting a hold never frees installed capacity. Release
 the hold after plan provisioning or cancellation; resize is blocked while
 its checkout hold remains active. Capacity holds are not payment approval:
 the portal must verify payment before requesting provisioning.
+
+Workers reporting `restore_resource_holds_supported` also accept
+`resource_hold_id` in a restore's `create` object, with the same identity and
+capacity checks. A restore without a hold cannot claim a held slug.
+
+Workers reporting `resource_hold_renewal_supported` accept
+`POST /v1/resource-holds/{id}/renew` with `expected_expires_at` and `expires_at`
+as RFC 3339 timestamps. The new deadline must extend the current expiry, be at
+least one minute ahead and no more than one hour ahead. Retrying the same request
+is idempotent; stale or expired holds cannot be extended. Callers must renew
+before expiry and reconcile any uncertain outcome.
 
 The optional firewall regression uses only a disposable Docker network namespace,
 not the host's nftables tables. Build its local fixture and run it with:

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -19,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -142,7 +144,7 @@ func TestPortalBundleInstallAndMutualTLSWorker(t *testing.T) {
 	if err != nil {
 		t.Fatalf("validate exact portal bundle: %v", err)
 	}
-	if installConfig.Resources == nil || *installConfig.Resources != *defaults {
+	if installConfig.Resources == nil || !reflect.DeepEqual(*installConfig.Resources, *defaults) {
 		t.Fatalf("bundle resources were not read: %#v", installConfig)
 	}
 	if runtime.GOOS == "darwin" && os.Getenv("AERIS_TEST_MACOS_AGENT") == "1" {
@@ -169,7 +171,7 @@ func TestPortalBundleInstallAndMutualTLSWorker(t *testing.T) {
 		t.Fatal(err)
 	}
 	var persisted installationConfig
-	if err := json.Unmarshal(data, &persisted); err != nil || persisted.Resources == nil || *persisted.Resources != *defaults {
+	if err := json.Unmarshal(data, &persisted); err != nil || persisted.Resources == nil || !reflect.DeepEqual(*persisted.Resources, *defaults) {
 		t.Fatalf("bundle resources were not persisted: %#v %v", persisted, err)
 	}
 
@@ -178,7 +180,22 @@ func TestPortalBundleInstallAndMutualTLSWorker(t *testing.T) {
 		t.Fatal(err)
 	}
 	engineMarker := filepath.Join(root, "engine-was-invoked")
-	writeTestFile(t, filepath.Join(fakeEngineDir, "docker"), "#!/bin/sh\nprintf invoked > "+engineMarker+"\n", 0755)
+	writeTestFile(t, filepath.Join(fakeEngineDir, "docker"), "#!/bin/sh\nif [ \"$1\" = info ]; then printf '%s\\n' '{\"NCPU\":16,\"MemTotal\":34359738368,\"MemoryLimit\":true,\"CpuCfsQuota\":true}'; else printf invoked > "+engineMarker+"; fi\n", 0755)
+	unit := sites.ServiceLimit{CPUMillis: 10, MemoryMB: 16}
+	production := sites.ResourceAllocation{WordPress: unit, Database: unit, Setup: unit, SSH: unit}
+	development := sites.ResourceAllocation{WordPress: unit, Database: unit, Setup: unit, SSH: unit,
+		DevTools: unit, Editor: unit, TestDB: unit}
+	policy, err := json.Marshal(sites.HostingSizePolicy{
+		"production": {
+			"basic": {MaxEnvironments: 1, Resources: production},
+			"equal": {MaxEnvironments: 0, Resources: production},
+		},
+		"development": {"basic": {MaxEnvironments: 1, Resources: development}},
+		"staging":     {"basic": {MaxEnvironments: 0, Resources: production}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	env := []string{
 		"PATH=" + fakeEngineDir + ":/usr/bin:/bin",
 		"HOME=" + root,
@@ -190,6 +207,12 @@ func TestPortalBundleInstallAndMutualTLSWorker(t *testing.T) {
 		"AERIS_TLS_CERT=" + filepath.Join(paths.credentials, "worker.crt"),
 		"AERIS_TLS_KEY=" + filepath.Join(paths.credentials, "worker.key"),
 		"AERIS_TLS_CLIENT_CA=" + filepath.Join(paths.credentials, "ca.crt"),
+		"AERIS_HOST_CPU_MILLIS=200",
+		"AERIS_HOST_MEMORY_MB=320",
+		"AERIS_MAX_ENVIRONMENTS=3",
+		"AERIS_MAX_PRODUCTION_ENVIRONMENTS=2",
+		"AERIS_MAX_DEVELOPMENT_ENVIRONMENTS=1",
+		"AERIS_HOSTING_SIZE_POLICY=" + string(policy),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -236,7 +259,7 @@ func TestPortalBundleInstallAndMutualTLSWorker(t *testing.T) {
 	if err := waitForWorkerWith(ctx, paths, installConfig, 10*time.Second, func(context.Context, installPaths) (bool, error) {
 		return true, nil
 	}); err != nil {
-		t.Fatalf("readiness probe did not identify this worker's TLS certificate: %v", err)
+		t.Fatalf("readiness probe did not identify this worker's TLS certificate: %v; stdout=%s stderr=%s", err, stdout.String(), stderr.String())
 	}
 	endpoint := "https://127.0.0.1:" + fmt.Sprint(port)
 	var response *http.Response
@@ -270,6 +293,37 @@ func TestPortalBundleInstallAndMutualTLSWorker(t *testing.T) {
 		identity["version"] != "v1.2.3" || identity["updates_supported"] != false {
 		t.Fatalf("authenticated worker response = %d %s, %v", response.StatusCode, body, readErr)
 	}
+	sendHold := func(id, slug, environment, sizeID string, allocation sites.ResourceAllocation, expected int, reason string) {
+		t.Helper()
+		data, err := json.Marshal(sites.ResourceHoldRequest{ID: id, RootSlug: slug,
+			Environments: map[string]sites.HeldEnvironment{
+				environment: {Slug: slug, SizeID: sizeID, Resources: allocation},
+			}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		request, err := http.NewRequest(http.MethodPost, endpoint+"/v1/resource-holds", bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Header.Set("Authorization", "Bearer "+token)
+		request.Header.Set("Content-Type", "application/json")
+		result, err := client.Do(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		content, err := io.ReadAll(result.Body)
+		result.Body.Close()
+		if err != nil || result.StatusCode != expected || (reason != "" && !strings.Contains(string(content), reason)) {
+			t.Fatalf("hold %s: got %d %s, read error %v; want %d", id, result.StatusCode, content, err, expected)
+		}
+	}
+	sendHold("11111111111111111111111111111111", "first", "production", "basic", production, http.StatusCreated, "")
+	sendHold("22222222222222222222222222222222", "second", "production", "basic", production, http.StatusConflict, "production/basic hosting size limit reached")
+	sendHold("22222222222222222222222222222222", "second", "production", "equal", production, http.StatusCreated, "")
+	sendHold("33333333333333333333333333333333", "third", "production", "equal", production, http.StatusConflict, "production environment limit reached")
+	sendHold("33333333333333333333333333333333", "third", "development", "basic", development, http.StatusCreated, "")
+	sendHold("44444444444444444444444444444444", "fourth", "staging", "basic", production, http.StatusConflict, "maximum number of environments reached")
 	noClientCertificate := &http.Client{
 		Timeout: 2 * time.Second,
 		Transport: &http.Transport{TLSClientConfig: &tls.Config{

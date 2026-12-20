@@ -34,6 +34,7 @@ var (
 	ErrNotFound              = errors.New("site not found")
 	ErrConflict              = errors.New("site operation conflicts with its current state")
 	ErrInsufficientResources = fmt.Errorf("%w: insufficient resources", ErrConflict)
+	ErrEnvironmentLimit      = fmt.Errorf("%w: maximum number of environments reached", ErrConflict)
 	ErrAddressPartial        = errors.New("address update may be partially applied; a private database backup was retained")
 	slugPattern              = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,40}$`)
 	gitHostPattern           = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$`)
@@ -44,6 +45,7 @@ type Request struct {
 	Slug            string              `json:"slug"`
 	ThemeSlug       string              `json:"theme_slug,omitempty"`
 	Environment     string              `json:"environment,omitempty"`
+	SizeID          string              `json:"size_id,omitempty"`
 	SourceSiteSlug  string              `json:"source_site_slug,omitempty"`
 	ManagedIngress  bool                `json:"managed_ingress,omitempty"`
 	Title           string              `json:"title"`
@@ -65,6 +67,7 @@ type Site struct {
 	Slug              string             `json:"slug"`
 	ThemeSlug         string             `json:"theme_slug,omitempty"`
 	Environment       string             `json:"environment,omitempty"`
+	SizeID            string             `json:"size_id,omitempty"`
 	SourceSiteSlug    string             `json:"source_site_slug,omitempty"`
 	Title             string             `json:"title"`
 	Port              int                `json:"port"`
@@ -235,53 +238,56 @@ func (commandRunner) RunSplit(ctx context.Context, engine string, args, env []st
 }
 
 type Manager struct {
-	root                string
-	templates           string
-	engine              string
-	siteUID             string
-	siteGID             string
-	ctx                 context.Context
-	runner              Runner
-	lock                *os.File
-	mu                  sync.Mutex
-	emergency           *emergencyRegistry
-	jobs                sync.WaitGroup
-	checkReady          func(context.Context, record) error
-	probeUptime         func(context.Context, record) error
-	uptimeCancel        context.CancelFunc
-	uptimeDone          chan struct{}
-	demoCancel          context.CancelFunc
-	demoDone            chan struct{}
-	gitHosts            map[string]bool
-	dnsEnabled          bool
-	sshBind             string
-	sshPolicy           SSHPolicy
-	sshFirewallActive   bool
-	applySSHIngress     func(context.Context, networkguard.SSHIngress) error
-	syncRuns            map[string]*portalSyncRun
-	restoreUploads      map[string]int
-	editor              *editorGateway
-	editorBackends      map[string]editorBackend
-	editorPreparations  map[string]*editorPreparation
-	editorIdle          map[string]*editorIdleState
-	nativeIdle          map[string]*editorIdleState
-	editorIdleCancel    context.CancelFunc
-	editorIdleDone      chan struct{}
-	nativeHeartbeatDone chan struct{}
-	sshPublicHost       string
-	checkEditorSSH      func(context.Context, record) error
-	hostID              string
-	hostname            string
-	hostBudget          ServiceLimit
-	hostCapacity        ServiceLimit
-	hostOverhead        ServiceLimit
-	quota               quotaBackend
-	diskBudgetMB        int64
-	runtimeDefault      *runtimerelease.Snapshot
-	runtimeDefaultErr   error
-	identityMu          sync.RWMutex
-	identities          *siteIdentityRegistry
-	identityErr         error
+	root                  string
+	templates             string
+	engine                string
+	siteUID               string
+	siteGID               string
+	ctx                   context.Context
+	runner                Runner
+	lock                  *os.File
+	mu                    sync.Mutex
+	emergency             *emergencyRegistry
+	jobs                  sync.WaitGroup
+	checkReady            func(context.Context, record) error
+	probeUptime           func(context.Context, record) error
+	uptimeCancel          context.CancelFunc
+	uptimeDone            chan struct{}
+	demoCancel            context.CancelFunc
+	demoDone              chan struct{}
+	gitHosts              map[string]bool
+	dnsEnabled            bool
+	sshBind               string
+	sshPolicy             SSHPolicy
+	sshFirewallActive     bool
+	applySSHIngress       func(context.Context, networkguard.SSHIngress) error
+	syncRuns              map[string]*portalSyncRun
+	restoreUploads        map[string]int
+	editor                *editorGateway
+	editorBackends        map[string]editorBackend
+	editorPreparations    map[string]*editorPreparation
+	editorIdle            map[string]*editorIdleState
+	nativeIdle            map[string]*editorIdleState
+	editorIdleCancel      context.CancelFunc
+	editorIdleDone        chan struct{}
+	nativeHeartbeatDone   chan struct{}
+	sshPublicHost         string
+	checkEditorSSH        func(context.Context, record) error
+	hostID                string
+	hostname              string
+	hostBudget            ServiceLimit
+	maxEnvironments       int64
+	environmentTypeLimits EnvironmentTypeLimits
+	hostingSizePolicy     HostingSizePolicy
+	hostCapacity          ServiceLimit
+	hostOverhead          ServiceLimit
+	quota                 quotaBackend
+	diskBudgetMB          int64
+	runtimeDefault        *runtimerelease.Snapshot
+	runtimeDefaultErr     error
+	identityMu            sync.RWMutex
+	identities            *siteIdentityRegistry
+	identityErr           error
 }
 
 func NewManager(ctx context.Context, root, templates, engine string) (*Manager, error) {
@@ -320,6 +326,18 @@ func newManagerWithWorkerLock(ctx context.Context, root, templates, engine strin
 		return nil, errors.New("set AERIS_DATA_DIR, AERIS_COMPOSE_DIR and a supported AERIS_CONTAINER_ENGINE (podman or docker)")
 	}
 	hostname, err := reportedHostname()
+	if err != nil {
+		return nil, err
+	}
+	maxEnvironments, err := configuredEnvironmentLimit()
+	if err != nil {
+		return nil, err
+	}
+	environmentTypeLimits, err := configuredEnvironmentTypeLimits()
+	if err != nil {
+		return nil, err
+	}
+	hostingSizePolicy, err := configuredHostingSizePolicy()
 	if err != nil {
 		return nil, err
 	}
@@ -393,7 +411,7 @@ func newManagerWithWorkerLock(ctx context.Context, root, templates, engine strin
 		lock.Close()
 		return nil, errors.New("AERIS_SSH_BIND_ADDRESS must be a literal IP address")
 	}
-	m := &Manager{root: root, templates: templates, engine: engine, siteUID: uid, siteGID: gid, ctx: ctx, runner: runner, lock: lock, gitHosts: gitHosts, dnsEnabled: dnsEnabled, sshBind: bind, hostname: hostname, syncRuns: make(map[string]*portalSyncRun)}
+	m := &Manager{root: root, templates: templates, engine: engine, siteUID: uid, siteGID: gid, ctx: ctx, runner: runner, lock: lock, gitHosts: gitHosts, dnsEnabled: dnsEnabled, sshBind: bind, hostname: hostname, maxEnvironments: maxEnvironments, environmentTypeLimits: environmentTypeLimits, hostingSizePolicy: hostingSizePolicy, syncRuns: make(map[string]*portalSyncRun)}
 	m.sshPolicy, err = configuredSSHPolicy()
 	if err != nil {
 		_ = lock.Close()
@@ -574,6 +592,9 @@ func validate(req Request, gitHosts map[string]bool) error {
 	}
 	if req.Environment != "" && req.Environment != "development" && req.Environment != "staging" && req.Environment != "production" {
 		return fmt.Errorf("%w: environment must be development, staging or production", ErrInvalid)
+	}
+	if req.SizeID != "" && !hostingSizeIDPattern.MatchString(req.SizeID) {
+		return fmt.Errorf("%w: invalid hosting size ID", ErrInvalid)
 	}
 	if strings.TrimSpace(req.Title) == "" || len(req.Title) > 160 || strings.ContainsAny(req.Title, "\r\n") {
 		return fmt.Errorf("%w: title is required and must be at most 160 characters on one line", ErrInvalid)
@@ -786,7 +807,7 @@ func (m *Manager) Create(req Request) (Site, error) {
 	}
 	rec := record{
 		ResourceHoldID:  req.ResourceHoldID,
-		Site:            Site{Slug: req.Slug, ThemeSlug: req.ThemeSlug, Environment: req.Environment, SourceSiteSlug: req.SourceSiteSlug, Title: req.Title, Port: req.Port, URL: siteURL, Status: "provisioning", Resources: *req.Resources},
+		Site:            Site{Slug: req.Slug, ThemeSlug: req.ThemeSlug, Environment: req.Environment, SizeID: req.SizeID, SourceSiteSlug: req.SourceSiteSlug, Title: req.Title, Port: req.Port, URL: siteURL, Status: "provisioning", Resources: *req.Resources},
 		Project:         "aeris-" + req.Slug + "-" + suffix,
 		DBPassword:      dbPassword,
 		RootPassword:    rootPassword,

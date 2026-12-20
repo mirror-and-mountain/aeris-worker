@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -128,7 +129,7 @@ func TestBundleResourceDefaultsAreEditableAndCheckedAgainstRealHost(t *testing.T
 	host := sites.HostCapacity{Capacity: sites.ServiceLimit{CPUMillis: 4000, MemoryMB: 8192}, Overhead: sites.ServiceLimit{CPUMillis: 400, MemoryMB: 819}}
 	defaults := installationResources{ServiceLimit: sites.ServiceLimit{CPUMillis: 3000, MemoryMB: 6000}}
 	selected, err := selectInstallationResources(strings.NewReader("\n\n"), io.Discard, host, defaults, nil)
-	if err != nil || *selected != defaults {
+	if err != nil || !reflect.DeepEqual(*selected, defaults) {
 		t.Fatalf("bundle defaults not applied: %#v %v", selected, err)
 	}
 	selected, err = selectInstallationResources(strings.NewReader("2000\n4096\n"), io.Discard, host, defaults, nil)
@@ -193,7 +194,7 @@ func TestInstallationResourceOverridesValidateBeforeInstallation(t *testing.T) {
 	provided := map[string]bool{"cpu-millis": true, "memory-mb": true}
 	custom := installationResources{ServiceLimit: sites.ServiceLimit{CPUMillis: 3000, MemoryMB: 5120}}
 	selected, err := selectInstallationResources(strings.NewReader(""), io.Discard, host, custom, provided)
-	if err != nil || *selected != custom {
+	if err != nil || !reflect.DeepEqual(*selected, custom) {
 		t.Fatalf("explicit overrides = %#v, %v", selected, err)
 	}
 	for _, invalid := range []installationResources{
@@ -216,23 +217,37 @@ func TestInstallationResourceOverridesValidateBeforeInstallation(t *testing.T) {
 func TestInstalledResourcesSurviveServiceStartupWithoutBreakingLegacyEnvironment(t *testing.T) {
 	for _, name := range []string{
 		"PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH",
-		"CONTAINER_HOST", "CONTAINER_CONNECTION", "AERIS_HOST_CPU_MILLIS", "AERIS_HOST_MEMORY_MB",
+		"CONTAINER_HOST", "CONTAINER_CONNECTION", "AERIS_HOST_CPU_MILLIS", "AERIS_HOST_MEMORY_MB", "AERIS_MAX_ENVIRONMENTS",
+		"AERIS_MAX_DEVELOPMENT_ENVIRONMENTS", "AERIS_MAX_STAGING_ENVIRONMENTS", "AERIS_MAX_PRODUCTION_ENVIRONMENTS",
+		"AERIS_HOSTING_SIZE_POLICY",
 	} {
 		t.Setenv(name, os.Getenv(name))
 	}
 	config := installationConfig{Path: "/usr/bin:/bin", Home: t.TempDir(),
-		Resources: &installationResources{ServiceLimit: sites.ServiceLimit{CPUMillis: 3000, MemoryMB: 5120}},
+		Resources: &installationResources{ServiceLimit: sites.ServiceLimit{CPUMillis: 3000, MemoryMB: 5120}, MaxEnvironments: 3,
+			EnvironmentTypeLimits: sites.EnvironmentTypeLimits{"development": 1},
+			HostingSizePolicy: sites.HostingSizePolicy{"development": {"basic": {
+				MaxEnvironments: 1, Resources: sites.DefaultAllocation("development"),
+			}}}},
 	}
 	if err := configureServiceEnvironment(config); err != nil {
 		t.Fatal(err)
 	}
-	if os.Getenv("AERIS_HOST_CPU_MILLIS") != "3000" || os.Getenv("AERIS_HOST_MEMORY_MB") != "5120" {
+	if os.Getenv("AERIS_HOST_CPU_MILLIS") != "3000" || os.Getenv("AERIS_HOST_MEMORY_MB") != "5120" || os.Getenv("AERIS_MAX_ENVIRONMENTS") != "3" {
 		t.Fatal("saved resources lost at service startup")
+	}
+	if os.Getenv("AERIS_MAX_DEVELOPMENT_ENVIRONMENTS") != "1" || os.Getenv("AERIS_MAX_STAGING_ENVIRONMENTS") != "0" {
+		t.Fatal("saved type limits lost at service startup")
+	}
+	policy, err := sites.ParseHostingSizePolicy(os.Getenv("AERIS_HOSTING_SIZE_POLICY"))
+	if err != nil || policy["development"]["basic"] != config.Resources.HostingSizePolicy["development"]["basic"] {
+		t.Fatalf("saved hosting size policy lost at service startup: %#v %v", policy, err)
 	}
 	config.Resources = nil
 	t.Setenv("AERIS_HOST_CPU_MILLIS", "1000")
 	t.Setenv("AERIS_HOST_MEMORY_MB", "1536")
-	if err := configureServiceEnvironment(config); err != nil || os.Getenv("AERIS_HOST_CPU_MILLIS") != "1000" || os.Getenv("AERIS_HOST_MEMORY_MB") != "1536" {
+	t.Setenv("AERIS_MAX_ENVIRONMENTS", "7")
+	if err := configureServiceEnvironment(config); err != nil || os.Getenv("AERIS_HOST_CPU_MILLIS") != "1000" || os.Getenv("AERIS_HOST_MEMORY_MB") != "1536" || os.Getenv("AERIS_MAX_ENVIRONMENTS") != "7" {
 		t.Fatalf("legacy installation environment changed: %v", err)
 	}
 }
@@ -303,6 +318,30 @@ func TestBundleResourceMetadataWithoutSizeAdvertising(t *testing.T) {
 				t.Fatalf("unexpected defaults: %#v", config.Resources)
 			}
 		})
+	}
+	expected := &installationResources{
+		ServiceLimit:          sites.ServiceLimit{CPUMillis: 1800, MemoryMB: 3687},
+		MaxEnvironments:       4,
+		EnvironmentTypeLimits: sites.EnvironmentTypeLimits{"development": 2, "staging": 0, "production": 0},
+		HostingSizePolicy: sites.HostingSizePolicy{"development": {"0": {
+			MaxEnvironments: 1, Resources: sites.DefaultAllocation("development"),
+		}}},
+	}
+	metadata, err := json.Marshal(bundleConfig{Listen: "0.0.0.0:18084", Version: "v1.2.3", Resources: expected})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(root, "bundle.json"), string(metadata), 0644)
+	config, err := validateBundle(root)
+	if err != nil || !reflect.DeepEqual(config.Resources, expected) {
+		t.Fatalf("capacity policy bundle = %#v, error %v", config.Resources, err)
+	}
+	host := sites.HostCapacity{Capacity: sites.ServiceLimit{CPUMillis: 2000, MemoryMB: 4096},
+		Overhead: sites.ServiceLimit{CPUMillis: 200, MemoryMB: 409}}
+	selected, err := selectInstallationResources(strings.NewReader(""), io.Discard, host, *config.Resources,
+		map[string]bool{"cpu-millis": true, "memory-mb": true})
+	if err != nil || !reflect.DeepEqual(selected, expected) {
+		t.Fatalf("selected capacity policy = %#v, error %v", selected, err)
 	}
 	writeTestFile(t, filepath.Join(root, "bundle.json"), `{"listen":"0.0.0.0:18084","version":"v1.2.3","resources":{"cpu_millis":1800,"memory_mb":3687,"max_sites":1}}`, 0644)
 	if _, err := validateBundle(root); err == nil {
@@ -663,7 +702,7 @@ func TestInstallBundleCopiesPrivateFilesWithoutHostCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	var saved installationConfig
-	if err := json.Unmarshal(data, &saved); err != nil || saved.Resources == nil || *saved.Resources != *config.Resources {
+	if err := json.Unmarshal(data, &saved); err != nil || saved.Resources == nil || !reflect.DeepEqual(*saved.Resources, *config.Resources) {
 		t.Fatalf("installation did not persist resource choices: %#v, %v", saved.Resources, err)
 	}
 	for _, path := range []string{

@@ -42,7 +42,7 @@ func TestObsoleteSiteAndEnvironmentLimitsDoNotBlockStartupOrAdmission(t *testing
 	m.hostBudget = ServiceLimit{CPUMillis: 1000000, MemoryMB: 1000000}
 	rec := environmentReservationFixture(t, m, "ready")
 	m.mu.Lock()
-	err = m.admitEnvironmentResources("staging", DefaultAllocation("staging"))
+	err = m.admitEnvironmentResources("staging", "", DefaultAllocation("staging"))
 	m.mu.Unlock()
 	if err != nil {
 		t.Fatalf("child blocked despite capacity for %s: %v", rec.Slug, err)
@@ -57,7 +57,7 @@ func TestEnvironmentAdmissionChargesOnlyInstalledAllocations(t *testing.T) {
 	childTotal, _ := child.total("staging")
 	m.hostBudget = rootTotal
 	m.mu.Lock()
-	err := m.admitEnvironmentResources("staging", child)
+	err := m.admitEnvironmentResources("staging", "", child)
 	m.mu.Unlock()
 	if !errors.Is(err, ErrInsufficientResources) {
 		t.Fatalf("child admitted without capacity: %v", err)
@@ -66,7 +66,7 @@ func TestEnvironmentAdmissionChargesOnlyInstalledAllocations(t *testing.T) {
 	m.hostBudget.CPUMillis += childTotal.CPUMillis
 	m.hostBudget.MemoryMB += childTotal.MemoryMB
 	m.mu.Lock()
-	err = m.admitEnvironmentResources("staging", child)
+	err = m.admitEnvironmentResources("staging", "", child)
 	m.mu.Unlock()
 	if err != nil {
 		t.Fatalf("child rejected despite capacity: %v", err)

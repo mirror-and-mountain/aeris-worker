@@ -12,10 +12,12 @@ import (
 )
 
 var resourceHoldIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
+var hostingSizeIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 // HeldEnvironment binds checkout capacity to one exact environment request.
 type HeldEnvironment struct {
 	Slug      string             `json:"slug"`
+	SizeID    string             `json:"size_id,omitempty"`
 	Resources ResourceAllocation `json:"resources"`
 }
 
@@ -34,6 +36,12 @@ type ResourceHold struct {
 	ManagedDNS   bool                       `json:"managed_dns"`
 }
 
+// ResourceHoldRenewal identifies both the observed and requested expiry.
+type ResourceHoldRenewal struct {
+	ExpectedExpiresAt time.Time `json:"expected_expires_at"`
+	ExpiresAt         time.Time `json:"expires_at"`
+}
+
 func validateResourceHold(hold ResourceHold) error {
 	if !resourceHoldIDPattern.MatchString(hold.ID) || !slugPattern.MatchString(hold.RootSlug) ||
 		hold.ExpiresAt.IsZero() || len(hold.Environments) == 0 || len(hold.Environments) > 3 {
@@ -42,7 +50,8 @@ func validateResourceHold(hold ResourceHold) error {
 	seen := make(map[string]bool)
 	root := false
 	for name, environment := range hold.Environments {
-		if !validEnvironment(name) || !slugPattern.MatchString(environment.Slug) || seen[environment.Slug] {
+		if !validEnvironment(name) || !slugPattern.MatchString(environment.Slug) || seen[environment.Slug] ||
+			(environment.SizeID != "" && !hostingSizeIDPattern.MatchString(environment.SizeID)) {
 			return fmt.Errorf("%w: invalid or duplicate held environment", ErrInvalid)
 		}
 		if _, err := environment.Resources.total(name); err != nil {
@@ -196,6 +205,18 @@ func (m *Manager) CreateResourceHold(req ResourceHoldRequest) (ResourceHold, err
 		total.MemoryMB += credit.MemoryMB
 		disk += credit.DiskMB
 	}
+	if m.maxEnvironments > 0 && status.EnvironmentSlotsUsed+int64(len(hold.Environments)) > m.maxEnvironments {
+		return ResourceHold{}, ErrEnvironmentLimit
+	}
+	for name := range hold.Environments {
+		if limit := m.environmentTypeLimits[name]; limit > 0 && status.EnvironmentTypeSlotsUsed[name]+1 > limit {
+			return ResourceHold{}, fmt.Errorf("%w: %s environment limit reached", ErrEnvironmentLimit, name)
+		}
+		environment := hold.Environments[name]
+		if err := m.admitHostingSize(status, name, environment.SizeID, environment.Resources, 1); err != nil {
+			return ResourceHold{}, err
+		}
+	}
 	if err := m.checkCapacity(status, total, disk); err != nil {
 		return ResourceHold{}, err
 	}
@@ -218,6 +239,41 @@ func (m *Manager) ResourceHold(id string) (ResourceHold, error) {
 		return ResourceHold{}, fmt.Errorf("%w: capacity hold expired", ErrConflict)
 	}
 	return hold, err
+}
+
+// RenewResourceHold extends an active reservation without changing its identity or allocation.
+func (m *Manager) RenewResourceHold(id string, renewal ResourceHoldRenewal) (ResourceHold, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	hold, err := m.readResourceHold(id)
+	if err != nil {
+		return ResourceHold{}, err
+	}
+	now := time.Now().UTC()
+	if !now.Before(hold.ExpiresAt) {
+		return ResourceHold{}, fmt.Errorf("%w: capacity hold expired", ErrConflict)
+	}
+	if renewal.ExpectedExpiresAt.IsZero() || renewal.ExpiresAt.IsZero() || !renewal.ExpiresAt.After(renewal.ExpectedExpiresAt) {
+		return ResourceHold{}, fmt.Errorf("%w: capacity hold renewal requires a later expiry", ErrInvalid)
+	}
+	if hold.ExpiresAt.Equal(renewal.ExpiresAt) {
+		return hold, nil
+	}
+	if !hold.ExpiresAt.Equal(renewal.ExpectedExpiresAt) {
+		return ResourceHold{}, fmt.Errorf("%w: capacity hold expiry changed", ErrConflict)
+	}
+	if renewal.ExpiresAt.Before(now.Add(time.Minute)) || renewal.ExpiresAt.After(now.Add(time.Hour)) {
+		return ResourceHold{}, fmt.Errorf("%w: capacity hold expiry must extend the current reservation and be within one hour", ErrInvalid)
+	}
+	hold.ExpiresAt = renewal.ExpiresAt.UTC()
+	data, err := json.Marshal(hold)
+	if err != nil {
+		return ResourceHold{}, err
+	}
+	if err := writePrivateFile(m.resourceHoldPath(hold.ID), data); err != nil {
+		return ResourceHold{}, err
+	}
+	return hold, nil
 }
 
 // ReleaseResourceHold frees only capacity not consumed by installed sites.
@@ -247,7 +303,7 @@ func (m *Manager) admitHeldEnvironment(req Request) error {
 				}
 			}
 		}
-		return m.admitEnvironmentResources(req.Environment, *req.Resources)
+		return m.admitEnvironmentResources(req.Environment, req.SizeID, *req.Resources)
 	}
 	hold, err := m.readResourceHold(req.ResourceHoldID)
 	if err != nil {
@@ -259,13 +315,22 @@ func (m *Manager) admitHeldEnvironment(req Request) error {
 	}
 	environment, found := hold.Environments[name]
 	if !time.Now().Before(hold.ExpiresAt) || !found || environment.Slug != req.Slug ||
-		environment.Resources != *req.Resources || hold.ManagedDNS != m.dnsEnabled ||
+		environment.Resources != *req.Resources || environment.SizeID != req.SizeID || hold.ManagedDNS != m.dnsEnabled ||
 		(req.Slug == hold.RootSlug && req.SourceSiteSlug != "") ||
 		(req.Slug != hold.RootSlug && req.SourceSiteSlug != hold.RootSlug) {
 		return fmt.Errorf("%w: request does not match an active capacity hold", ErrConflict)
 	}
 	status, err := m.resourceStatusLocked()
 	if err != nil {
+		return err
+	}
+	if m.maxEnvironments > 0 && status.EnvironmentSlotsUsed > m.maxEnvironments {
+		return ErrEnvironmentLimit
+	}
+	if limit := m.environmentTypeLimits[name]; limit > 0 && status.EnvironmentTypeSlotsUsed[name] > limit {
+		return fmt.Errorf("%w: %s environment limit reached", ErrEnvironmentLimit, name)
+	}
+	if err := m.admitHostingSize(status, name, environment.SizeID, environment.Resources, 0); err != nil {
 		return err
 	}
 	credit, err := heldCredit(name, environment, hold.ManagedDNS)

@@ -16,13 +16,22 @@ import (
 
 type installationResources struct {
 	sites.ServiceLimit
+	MaxEnvironments       int64                       `json:"max_environments,omitempty"`
+	EnvironmentTypeLimits sites.EnvironmentTypeLimits `json:"environment_type_limits,omitempty"`
+	HostingSizePolicy     sites.HostingSizePolicy     `json:"hosting_size_policy,omitempty"`
 }
 
 func (r installationResources) validate() error {
 	if r.CPUMillis <= 0 || r.MemoryMB <= 0 {
 		return errors.New("CPU and memory budgets must be positive integers")
 	}
-	return nil
+	if r.MaxEnvironments < 0 || r.MaxEnvironments > 1000000 {
+		return errors.New("maximum environments must be between 0 and 1000000")
+	}
+	if err := r.EnvironmentTypeLimits.Validate(); err != nil {
+		return err
+	}
+	return r.HostingSizePolicy.Validate()
 }
 
 func inspectInstallationCapacity(ctx context.Context, config installationConfig) (sites.HostCapacity, error) {
@@ -82,6 +91,14 @@ func selectInstallationResources(input io.Reader, output io.Writer, host sites.H
 		return nil, err
 	}
 	fmt.Fprintf(output, "Selected site budget: %dm CPU / %d MiB RAM.\n", requested.CPUMillis, requested.MemoryMB)
+	if requested.MaxEnvironments > 0 {
+		fmt.Fprintf(output, "Maximum installed or reserved environments: %d.\n", requested.MaxEnvironments)
+	}
+	for _, name := range []string{"development", "staging", "production"} {
+		if limit := requested.EnvironmentTypeLimits[name]; limit > 0 {
+			fmt.Fprintf(output, "Maximum installed or reserved %s environments: %d.\n", name, limit)
+		}
+	}
 	fmt.Fprintln(output, "Each environment must fit the remaining CPU, RAM and disk capacity. These settings will be saved in the installation config.")
 	return &requested, nil
 }

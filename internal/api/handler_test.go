@@ -44,7 +44,8 @@ type resourceStatusSites struct {
 }
 
 func (s *resourceStatusSites) ResourceStatus() (sites.ResourceStatus, error) {
-	return sites.ResourceStatus{Configured: true, EnvironmentReservations: true, Budget: sites.ServiceLimit{CPUMillis: 2000, MemoryMB: 4096}}, nil
+	return sites.ResourceStatus{Configured: true, EnvironmentReservations: true, EnvironmentLimitSupported: true,
+		MaxEnvironments: 3, EnvironmentSlotsUsed: 2, Budget: sites.ServiceLimit{CPUMillis: 2000, MemoryMB: 4096}}, nil
 }
 
 func (s *resourceStatusSites) UpdateResources(string, sites.ResourceAllocation) (sites.Site, error) {
@@ -70,10 +71,12 @@ func TestWorkerReportsCapacityWithoutSizeAdvertising(t *testing.T) {
 			Resources sites.ResourceStatus `json:"resources"`
 		}
 		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &body) != nil ||
-			!body.Resources.Configured || !body.Resources.EnvironmentReservations || body.Resources.Budget.CPUMillis != 2000 || body.Resources.Budget.MemoryMB != 4096 {
+			!body.Resources.Configured || !body.Resources.EnvironmentReservations || !body.Resources.EnvironmentLimitSupported ||
+			body.Resources.MaxEnvironments != 3 || body.Resources.EnvironmentSlotsUsed != 2 ||
+			body.Resources.Budget.CPUMillis != 2000 || body.Resources.Budget.MemoryMB != 4096 {
 			t.Fatalf("response: %d %s", response.Code, response.Body)
 		}
-		for _, field := range []string{`"size_profiles"`, `"size_presets"`, `"environment_limit"`, `"environments_remaining"`, `"environment_limit_supported"`, `"full_site_reservations"`, `"hybrid_reservations"`, `"site_limit"`, `"sites_reserved"`, `"sites_remaining"`, `"legacy_sites"`} {
+		for _, field := range []string{`"size_profiles"`, `"size_presets"`, `"environment_limit"`, `"environments_remaining"`, `"full_site_reservations"`, `"hybrid_reservations"`, `"site_limit"`, `"sites_reserved"`, `"sites_remaining"`, `"legacy_sites"`} {
 			if strings.Contains(response.Body.String(), field) {
 				t.Fatalf("worker advertised %s: %s", field, response.Body)
 			}

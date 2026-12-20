@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -38,6 +39,110 @@ func reportedHostname() (string, error) {
 		return "", nil
 	}
 	return hostname, nil
+}
+
+func configuredEnvironmentLimit() (int64, error) {
+	value := os.Getenv("AERIS_MAX_ENVIRONMENTS")
+	if value == "" {
+		return 0, nil
+	}
+	limit, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || limit < 0 || limit > 1000000 {
+		return 0, errors.New("AERIS_MAX_ENVIRONMENTS must be an integer between 0 and 1000000")
+	}
+	return limit, nil
+}
+
+// EnvironmentTypeLimits maps environment types to their optional count limits.
+type EnvironmentTypeLimits map[string]int64
+
+// Validate rejects unknown environment types and out-of-range limits.
+func (limits EnvironmentTypeLimits) Validate() error {
+	for name, limit := range limits {
+		if !validEnvironment(name) || limit < 0 || limit > 1000000 {
+			return fmt.Errorf("invalid environment type limit for %q", name)
+		}
+	}
+	return nil
+}
+
+func configuredEnvironmentTypeLimits() (EnvironmentTypeLimits, error) {
+	limits := EnvironmentTypeLimits{}
+	for _, name := range []string{"development", "staging", "production"} {
+		key := "AERIS_MAX_" + strings.ToUpper(name) + "_ENVIRONMENTS"
+		value := os.Getenv(key)
+		if value == "" {
+			continue
+		}
+		limit, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || limit < 0 || limit > 1000000 {
+			return nil, fmt.Errorf("%s must be an integer between 0 and 1000000", key)
+		}
+		limits[name] = limit
+	}
+	return limits, nil
+}
+
+// HostingSizeRule binds a count limit to an exact catalog allocation.
+type HostingSizeRule struct {
+	MaxEnvironments int64              `json:"max_environments"`
+	Resources       ResourceAllocation `json:"resources"`
+}
+
+// HostingSizePolicy maps environment types and size IDs to permitted allocations.
+type HostingSizePolicy map[string]map[string]HostingSizeRule
+
+// Validate rejects invalid size identities, allocations and count limits.
+func (policy HostingSizePolicy) Validate() error {
+	for environment, sizes := range policy {
+		if !validEnvironment(environment) || len(sizes) == 0 || len(sizes) > 50 {
+			return fmt.Errorf("invalid hosting size policy for %q", environment)
+		}
+		for id, rule := range sizes {
+			if !hostingSizeIDPattern.MatchString(id) || rule.MaxEnvironments < 0 || rule.MaxEnvironments > 1000000 {
+				return fmt.Errorf("invalid hosting size rule for %s/%s", environment, id)
+			}
+			if _, err := rule.Resources.total(environment); err != nil {
+				return fmt.Errorf("invalid hosting size allocation for %s/%s: %w", environment, id, err)
+			}
+		}
+	}
+	return nil
+}
+
+// ParseHostingSizePolicy decodes a complete policy; an empty object disables it.
+func ParseHostingSizePolicy(value string) (HostingSizePolicy, error) {
+	if len(value) > 262144 {
+		return nil, errors.New("hosting size policy is too large")
+	}
+	var policy HostingSizePolicy
+	decoder := json.NewDecoder(strings.NewReader(value))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&policy); err != nil {
+		return nil, fmt.Errorf("decode hosting size policy: %w", err)
+	}
+	if err := decoder.Decode(&struct{}{}); err != io.EOF {
+		return nil, errors.New("hosting size policy must contain one JSON object")
+	}
+	if policy == nil {
+		return nil, errors.New("hosting size policy must be a JSON object")
+	}
+	if err := policy.Validate(); err != nil {
+		return nil, err
+	}
+	return policy, nil
+}
+
+func configuredHostingSizePolicy() (HostingSizePolicy, error) {
+	value := os.Getenv("AERIS_HOSTING_SIZE_POLICY")
+	if value == "" {
+		return nil, nil
+	}
+	policy, err := ParseHostingSizePolicy(value)
+	if err != nil {
+		return nil, fmt.Errorf("invalid AERIS_HOSTING_SIZE_POLICY: %w", err)
+	}
+	return policy, nil
 }
 
 // ServiceLimit is a hard Compose CPU and memory limit.
@@ -117,23 +222,33 @@ func (a ResourceAllocation) total(environment string) (ServiceLimit, error) {
 }
 
 type ResourceStatus struct {
-	HostID                  string            `json:"host_id"`
-	Hostname                string            `json:"hostname,omitempty"`
-	Configured              bool              `json:"configured"`
-	Budget                  ServiceLimit      `json:"budget"`
-	Reserved                ServiceLimit      `json:"reserved"`
-	Remaining               ServiceLimit      `json:"remaining"`
-	DiskQuota               bool              `json:"disk_quota_supported"`
-	DiskBudgetMB            int64             `json:"disk_budget_mb"`
-	DiskReservedMB          int64             `json:"disk_reserved_mb"`
-	DiskRemainingMB         int64             `json:"disk_remaining_mb"`
-	Error                   string            `json:"error,omitempty"`
-	Capacity                *ServiceLimit     `json:"capacity,omitempty"`
-	Overhead                *ServiceLimit     `json:"overhead,omitempty"`
-	EnvironmentReservations bool              `json:"environment_reservations"`
-	EnvironmentsRegistered  int64             `json:"environments_registered"`
-	ResourceHoldsSupported  bool              `json:"resource_holds_supported"`
-	HeldCapacity            ReservationCredit `json:"held_capacity"`
+	HostID                         string                      `json:"host_id"`
+	Hostname                       string                      `json:"hostname,omitempty"`
+	Configured                     bool                        `json:"configured"`
+	Budget                         ServiceLimit                `json:"budget"`
+	Reserved                       ServiceLimit                `json:"reserved"`
+	Remaining                      ServiceLimit                `json:"remaining"`
+	DiskQuota                      bool                        `json:"disk_quota_supported"`
+	DiskBudgetMB                   int64                       `json:"disk_budget_mb"`
+	DiskReservedMB                 int64                       `json:"disk_reserved_mb"`
+	DiskRemainingMB                int64                       `json:"disk_remaining_mb"`
+	Error                          string                      `json:"error,omitempty"`
+	Capacity                       *ServiceLimit               `json:"capacity,omitempty"`
+	Overhead                       *ServiceLimit               `json:"overhead,omitempty"`
+	NewEnvironmentOverhead         ServiceLimit                `json:"new_environment_overhead"`
+	EnvironmentReservations        bool                        `json:"environment_reservations"`
+	EnvironmentsRegistered         int64                       `json:"environments_registered"`
+	EnvironmentLimitSupported      bool                        `json:"environment_limit_supported"`
+	MaxEnvironments                int64                       `json:"max_environments"`
+	EnvironmentSlotsUsed           int64                       `json:"environment_slots_used"`
+	EnvironmentTypeLimitsSupported bool                        `json:"environment_type_limits_supported"`
+	EnvironmentTypeLimits          EnvironmentTypeLimits       `json:"environment_type_limits"`
+	EnvironmentTypeSlotsUsed       map[string]int64            `json:"environment_type_slots_used"`
+	HostingSizePolicySupported     bool                        `json:"hosting_size_policy_supported"`
+	HostingSizePolicy              HostingSizePolicy           `json:"hosting_size_policy,omitempty"`
+	HostingSizeSlotsUsed           map[string]map[string]int64 `json:"hosting_size_slots_used,omitempty"`
+	ResourceHoldsSupported         bool                        `json:"resource_holds_supported"`
+	HeldCapacity                   ReservationCredit           `json:"held_capacity"`
 }
 
 // ReservationCredit is the capacity already charged for an installed environment.
@@ -198,7 +313,7 @@ type quotaBackend interface {
 }
 
 // ValidateConfiguredBudgetLocked checks existing reservations while the worker is stopped.
-func ValidateConfiguredBudgetLocked(lock *WorkerDataLock, budget ServiceLimit, siteIDStart, siteIDEnd uint32) (err error) {
+func ValidateConfiguredBudgetLocked(lock *WorkerDataLock, budget ServiceLimit, maxEnvironments int64, typeLimits EnvironmentTypeLimits, siteIDStart, siteIDEnd uint32, sizePolicy HostingSizePolicy) (err error) {
 	if lock == nil || lock.file == nil {
 		return errors.New("a live worker data lock is required")
 	}
@@ -213,13 +328,37 @@ func ValidateConfiguredBudgetLocked(lock *WorkerDataLock, budget ServiceLimit, s
 	if quota != nil {
 		defer func() { err = errors.Join(err, quota.close()) }()
 	}
-	manager := &Manager{root: lock.root, hostBudget: budget, quota: quota, diskBudgetMB: diskBudget, identities: identities}
+	if maxEnvironments < 0 || maxEnvironments > 1000000 {
+		return errors.New("maximum environments must be between 0 and 1000000")
+	}
+	if err := typeLimits.Validate(); err != nil {
+		return err
+	}
+	if err := sizePolicy.Validate(); err != nil {
+		return err
+	}
+	manager := &Manager{root: lock.root, hostBudget: budget, maxEnvironments: maxEnvironments, environmentTypeLimits: typeLimits, hostingSizePolicy: sizePolicy, quota: quota, diskBudgetMB: diskBudget, identities: identities}
 	status, err := manager.resourceStatusLocked()
 	if err != nil {
 		return fmt.Errorf("inspect existing reservations: %w", err)
 	}
 	if status.Remaining.CPUMillis < 0 || status.Remaining.MemoryMB < 0 {
 		return errors.New("site budget cannot be reduced below existing reservations")
+	}
+	if maxEnvironments > 0 && status.EnvironmentSlotsUsed > maxEnvironments {
+		return errors.New("maximum environments cannot be reduced below installed and held environments")
+	}
+	for name, limit := range typeLimits {
+		if limit > 0 && status.EnvironmentTypeSlotsUsed[name] > limit {
+			return fmt.Errorf("maximum %s environments cannot be reduced below installed and held environments", name)
+		}
+	}
+	for environment, sizes := range sizePolicy {
+		for id, rule := range sizes {
+			if rule.MaxEnvironments > 0 && status.HostingSizeSlotsUsed[environment][id] > rule.MaxEnvironments {
+				return fmt.Errorf("maximum %s/%s environments cannot be reduced below installed and held environments", environment, id)
+			}
+		}
 	}
 	return nil
 }
@@ -232,7 +371,22 @@ func (m *Manager) ResourceStatus() (ResourceStatus, error) {
 
 func (m *Manager) resourceStatusLocked() (ResourceStatus, error) {
 	s := ResourceStatus{HostID: m.hostID, Hostname: m.hostname, Configured: m.hostBudget != (ServiceLimit{}), Budget: m.hostBudget, DiskQuota: m.quota != nil, DiskBudgetMB: m.diskBudgetMB,
-		EnvironmentReservations: true, ResourceHoldsSupported: true}
+		EnvironmentReservations: true, ResourceHoldsSupported: true, EnvironmentLimitSupported: true, MaxEnvironments: m.maxEnvironments,
+		EnvironmentTypeLimitsSupported: true, EnvironmentTypeLimits: EnvironmentTypeLimits{"development": m.environmentTypeLimits["development"], "staging": m.environmentTypeLimits["staging"], "production": m.environmentTypeLimits["production"]},
+		EnvironmentTypeSlotsUsed: map[string]int64{"development": 0, "staging": 0, "production": 0}, HostingSizePolicySupported: true}
+	if m.dnsEnabled {
+		s.NewEnvironmentOverhead = dnsProxyResourceLimit
+	}
+	if len(m.hostingSizePolicy) > 0 {
+		s.HostingSizePolicy = m.hostingSizePolicy
+		s.HostingSizeSlotsUsed = make(map[string]map[string]int64, len(m.hostingSizePolicy))
+		for environment, sizes := range m.hostingSizePolicy {
+			s.HostingSizeSlotsUsed[environment] = make(map[string]int64, len(sizes))
+			for id := range sizes {
+				s.HostingSizeSlotsUsed[environment][id] = 0
+			}
+		}
+	}
 	if m.hostCapacity != (ServiceLimit{}) {
 		capacity, overhead := m.hostCapacity, m.hostOverhead
 		s.Capacity, s.Overhead = &capacity, &overhead
@@ -242,10 +396,19 @@ func (m *Manager) resourceStatusLocked() (ResourceStatus, error) {
 		return s, err
 	}
 	s.EnvironmentsRegistered = int64(len(sites))
+	s.EnvironmentSlotsUsed = s.EnvironmentsRegistered
 	for _, site := range sites {
 		rec, err := m.readRecord(site.Slug)
 		if err != nil {
 			return s, err
+		}
+		name := environmentName(rec)
+		if !validEnvironment(name) {
+			return s, fmt.Errorf("site %s has an invalid environment type", site.Slug)
+		}
+		s.EnvironmentTypeSlotsUsed[name]++
+		if err := m.countHostingSize(&s, name, rec.SizeID); err != nil {
+			return s, fmt.Errorf("site %s: %w", site.Slug, err)
 		}
 		if rec.Resources.DiskMB > 0 {
 			if m.quota == nil || rec.QuotaProjectID == 0 || rec.QuotaState != "active" {
@@ -273,13 +436,15 @@ func (m *Manager) resourceStatusLocked() (ResourceStatus, error) {
 			if err != nil {
 				return s, err
 			}
+			installedEnvironment := false
 			for _, site := range sites {
 				if site.Slug == environment.Slug {
+					installedEnvironment = true
 					rec, err := m.readRecord(site.Slug)
 					if err != nil {
 						return s, err
 					}
-					if rec.ResourceHoldID != hold.ID || environmentName(rec) != name || rec.Resources != environment.Resources {
+					if rec.ResourceHoldID != hold.ID || environmentName(rec) != name || rec.SizeID != environment.SizeID || rec.Resources != environment.Resources {
 						return s, fmt.Errorf("capacity hold %s conflicts with an installed environment", hold.ID)
 					}
 					installed, err := reservationCredit(rec)
@@ -289,6 +454,13 @@ func (m *Manager) resourceStatusLocked() (ResourceStatus, error) {
 					credit.CPUMillis = max(0, credit.CPUMillis-installed.CPUMillis)
 					credit.MemoryMB = max(0, credit.MemoryMB-installed.MemoryMB)
 					credit.DiskMB = max(0, credit.DiskMB-installed.DiskMB)
+				}
+			}
+			if !installedEnvironment {
+				s.EnvironmentSlotsUsed++
+				s.EnvironmentTypeSlotsUsed[name]++
+				if err := m.countHostingSize(&s, name, environment.SizeID); err != nil {
+					return s, fmt.Errorf("capacity hold %s: %w", hold.ID, err)
 				}
 			}
 			s.HeldCapacity.CPUMillis += credit.CPUMillis
@@ -303,6 +475,17 @@ func (m *Manager) resourceStatusLocked() (ResourceStatus, error) {
 	s.Remaining.MemoryMB = s.Budget.MemoryMB - s.Reserved.MemoryMB
 	s.DiskRemainingMB = s.DiskBudgetMB - s.DiskReservedMB
 	return s, nil
+}
+
+func (m *Manager) countHostingSize(status *ResourceStatus, environment, id string) error {
+	if len(m.hostingSizePolicy) == 0 {
+		return nil
+	}
+	if _, ok := m.hostingSizePolicy[environment][id]; !ok {
+		return fmt.Errorf("%w: environment has no recognized hosting size identity", ErrConflict)
+	}
+	status.HostingSizeSlotsUsed[environment][id]++
+	return nil
 }
 
 func (m *Manager) reserveQuotaProject(allocation ResourceAllocation) (uint32, error) {
@@ -415,7 +598,7 @@ func (m *Manager) admitStartLocked(rec record) error {
 		}
 		if err == nil && time.Now().Before(hold.ExpiresAt) {
 			environment, found := hold.Environments[environmentName(rec)]
-			if !found || environment.Slug != rec.Slug || environment.Resources != rec.Resources {
+			if !found || environment.Slug != rec.Slug || environment.SizeID != rec.SizeID || environment.Resources != rec.Resources {
 				return fmt.Errorf("%w: environment differs from its active checkout hold", ErrConflict)
 			}
 			held, err := heldCredit(environmentName(rec), environment, hold.ManagedDNS)
@@ -431,11 +614,26 @@ func (m *Manager) admitStartLocked(rec record) error {
 
 // UpdateResources changes a stopped environment's reservation before the next start.
 func (m *Manager) UpdateResources(slug string, allocation ResourceAllocation) (Site, error) {
+	return m.updateResources(slug, allocation, "", false)
+}
+
+// UpdateHostingSize atomically changes a stopped environment's size and allocation.
+func (m *Manager) UpdateHostingSize(slug, sizeID string, allocation ResourceAllocation) (Site, error) {
+	if !hostingSizeIDPattern.MatchString(sizeID) {
+		return Site{}, fmt.Errorf("%w: invalid hosting size ID", ErrInvalid)
+	}
+	return m.updateResources(slug, allocation, sizeID, true)
+}
+
+func (m *Manager) updateResources(slug string, allocation ResourceAllocation, sizeID string, explicitSize bool) (Site, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	rec, err := m.lifecycleRecord(slug)
 	if err != nil {
 		return Site{}, err
+	}
+	if len(m.hostingSizePolicy) > 0 && !explicitSize && rec.Resources != allocation {
+		return Site{}, fmt.Errorf("%w: changing resources requires a verified hosting size", ErrConflict)
 	}
 	if rec.ResourceHoldID != "" {
 		hold, err := m.readResourceHold(rec.ResourceHoldID)
@@ -475,6 +673,15 @@ func (m *Manager) UpdateResources(slug string, allocation ResourceAllocation) (S
 	if err != nil {
 		return Site{}, err
 	}
+	if explicitSize {
+		additional := int64(0)
+		if sizeID != rec.SizeID {
+			additional = 1
+		}
+		if err := m.admitHostingSize(status, environmentName(rec), sizeID, allocation, additional); err != nil {
+			return Site{}, err
+		}
+	}
 	if !status.Configured {
 		return Site{}, fmt.Errorf("%w: host resource budget is not configured", ErrConflict)
 	}
@@ -501,6 +708,11 @@ func (m *Manager) UpdateResources(slug string, allocation ResourceAllocation) (S
 	}
 	rec.Status = observed.Status
 	rec.ConfirmedStopped = true
+	if explicitSize {
+		rec.SizeID = sizeID
+	} else if rec.Resources != allocation {
+		rec.SizeID = ""
+	}
 	rec.Resources = allocation
 	if err := m.writeRecord(rec); err != nil {
 		return Site{}, err

@@ -126,7 +126,10 @@ func TestDockerRestoreSmoke(t *testing.T) {
 	allocation.DevTools = ServiceLimit{250, 128}
 	allocation.Editor = ServiceLimit{100, 64}
 	allocation.TestDB = ServiceLimit{100, 128}
-	source, err := m.reserveRestoreSite("smoke-source", RestoreCreate{ThemeSlug: "theme", Environment: "development", Title: "Source", Resources: &allocation}, nil)
+	m.hostingSizePolicy = HostingSizePolicy{"development": {
+		"source": {MaxEnvironments: 1, Resources: allocation}, "smoke": {MaxEnvironments: 1, Resources: allocation},
+	}}
+	source, err := m.reserveRestoreSite("smoke-source", RestoreCreate{ThemeSlug: "theme", Environment: "development", Title: "Source", SizeID: "source", Resources: &allocation}, nil)
 	m.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)
@@ -208,7 +211,12 @@ func TestDockerRestoreSmoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	digest := sha256.Sum256(bundle.Bytes())
-	req := RestoreRequest{OperationID: "12345678-2222-4333-8444-555555555555", Size: int64(bundle.Len()), SHA256: hex.EncodeToString(digest[:]), Create: &RestoreCreate{ThemeSlug: "theme", Environment: "development", Title: "Destination", Resources: &allocation}, ExternalSource: &RestoreExternalSource{SiteSlug: "smoke-source", Environment: "development"}}
+	holdID := "0123456789abcdef0123456789abcdef"
+	if _, err := m.CreateResourceHold(ResourceHoldRequest{ID: holdID, RootSlug: "smoke-dest",
+		Environments: map[string]HeldEnvironment{"development": {Slug: "smoke-dest", SizeID: "smoke", Resources: allocation}}}); err != nil {
+		t.Fatal(err)
+	}
+	req := RestoreRequest{OperationID: "12345678-2222-4333-8444-555555555555", Size: int64(bundle.Len()), SHA256: hex.EncodeToString(digest[:]), Create: &RestoreCreate{ThemeSlug: "theme", Environment: "development", Title: "Destination", SizeID: "smoke", ResourceHoldID: holdID, Resources: &allocation}, ExternalSource: &RestoreExternalSource{SiteSlug: "smoke-source", Environment: "development"}}
 	if _, err := m.UploadRestore(req.OperationID, req.Size, req.SHA256, bytes.NewReader(bundle.Bytes())); err != nil {
 		t.Fatal(err)
 	}
@@ -227,10 +235,20 @@ func TestDockerRestoreSmoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	if dest.ThemeSlug != "theme" || dest.Environment != "development" || dest.SourceSiteSlug != "" ||
+		dest.SizeID != "smoke" || dest.ResourceHoldID != holdID ||
 		dest.DBPassword == source.DBPassword || dest.RootPassword == source.RootPassword ||
 		dest.Port == source.Port || dest.URL != fmt.Sprintf("http://localhost:%d", dest.Port) {
 		t.Fatal("new destination identity, credentials or automatic port were not isolated")
 	}
+	if err := m.ReleaseResourceHold(holdID); err != nil {
+		t.Fatal(err)
+	}
+	_, err = m.CreateResourceHold(ResourceHoldRequest{ID: "abcdef0123456789abcdef0123456789", RootSlug: "smoke-other",
+		Environments: map[string]HeldEnvironment{"development": {Slug: "smoke-other", SizeID: "smoke", Resources: allocation}}})
+	if !errors.Is(err, ErrEnvironmentLimit) {
+		t.Fatalf("installed size must retain its capacity slot after hold release: %v", err)
+	}
+	m.hostingSizePolicy = nil
 	destFiles := filepath.Join(m.root, dest.Slug, "files")
 	assertIdentity(dest)
 	if identityMode && dest.Identity.ID == source.Identity.ID {

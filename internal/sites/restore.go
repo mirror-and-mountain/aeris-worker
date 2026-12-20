@@ -36,6 +36,11 @@ func (m *Manager) ExternalRestoreSupported() bool {
 	return m.RestoreSupported()
 }
 
+// RestoreResourceHoldsSupported reports whether restores can consume capacity holds.
+func (m *Manager) RestoreResourceHoldsSupported() bool {
+	return m.RestoreSupported()
+}
+
 func (m *Manager) DemoRestoreSupported() bool {
 	if m == nil || !m.ExternalRestoreSupported() {
 		return false
@@ -61,6 +66,8 @@ type RestoreReceipt struct {
 type RestoreCreate struct {
 	ThemeSlug              string              `json:"theme_slug"`
 	Environment            string              `json:"environment"`
+	SizeID                 string              `json:"size_id,omitempty"`
+	ResourceHoldID         string              `json:"resource_hold_id,omitempty"`
 	SourceSiteSlug         string              `json:"source_site_slug,omitempty"`
 	Title                  string              `json:"title"`
 	PublicURL              string              `json:"public_url,omitempty"`
@@ -490,10 +497,14 @@ func (m *Manager) reserveRestoreSite(slug string, c RestoreCreate, demo *demoRec
 	if !slugPattern.MatchString(c.ThemeSlug) || !validEnvironment(c.Environment) || strings.TrimSpace(c.Title) == "" || len(c.Title) > 160 || strings.ContainsAny(c.Title, "\x00\r\n") {
 		return record{}, ErrInvalid
 	}
+	if c.SizeID != "" && !hostingSizeIDPattern.MatchString(c.SizeID) {
+		return record{}, fmt.Errorf("%w: invalid hosting size ID", ErrInvalid)
+	}
 	if c.Resources == nil {
 		return record{}, fmt.Errorf("%w: explicit service resource limits are required", ErrInvalid)
 	}
-	if err := m.admitEnvironmentResources(c.Environment, *c.Resources); err != nil {
+	if err := m.admitHeldEnvironment(Request{Slug: slug, Environment: c.Environment, SizeID: c.SizeID,
+		SourceSiteSlug: c.SourceSiteSlug, ResourceHoldID: c.ResourceHoldID, Resources: c.Resources}); err != nil {
 		return record{}, err
 	}
 	quotaProjectID, err := m.reserveQuotaProject(*c.Resources)
@@ -564,7 +575,8 @@ func (m *Manager) reserveRestoreSite(slug string, c RestoreCreate, demo *demoRec
 		url = c.PublicURL
 	}
 	rec := record{
-		Site:            Site{Slug: slug, ThemeSlug: c.ThemeSlug, Environment: c.Environment, SourceSiteSlug: c.SourceSiteSlug, Title: c.Title, Port: port, URL: url, Status: "provisioning", Resources: *c.Resources},
+		ResourceHoldID:  c.ResourceHoldID,
+		Site:            Site{Slug: slug, ThemeSlug: c.ThemeSlug, Environment: c.Environment, SizeID: c.SizeID, SourceSiteSlug: c.SourceSiteSlug, Title: c.Title, Port: port, URL: url, Status: "provisioning", Resources: *c.Resources},
 		Project:         "aeris-" + slug + "-" + suffix,
 		DBPassword:      db,
 		RootPassword:    rootPassword,

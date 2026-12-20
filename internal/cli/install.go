@@ -40,6 +40,9 @@ const (
 	sourceRepository        = "https://github.com/mirror-and-mountain/aeris-worker.git"
 )
 
+const bundleResourceSizingVersion = 1
+const bundleCapacityPolicyVersion = 1
+
 var releaseTagPattern = regexp.MustCompile(`^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-((?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$`)
 var errWorkerTLSIdentityMismatch = errors.New("listener does not present the installed worker TLS identity")
 
@@ -298,12 +301,27 @@ func configureServiceEnvironment(config installationConfig) error {
 			return fmt.Errorf("invalid installed resource configuration: %w", err)
 		}
 		for name, value := range map[string]int64{
-			"AERIS_HOST_CPU_MILLIS": config.Resources.CPUMillis,
-			"AERIS_HOST_MEMORY_MB":  config.Resources.MemoryMB,
+			"AERIS_HOST_CPU_MILLIS":              config.Resources.CPUMillis,
+			"AERIS_HOST_MEMORY_MB":               config.Resources.MemoryMB,
+			"AERIS_MAX_ENVIRONMENTS":             config.Resources.MaxEnvironments,
+			"AERIS_MAX_DEVELOPMENT_ENVIRONMENTS": config.Resources.EnvironmentTypeLimits["development"],
+			"AERIS_MAX_STAGING_ENVIRONMENTS":     config.Resources.EnvironmentTypeLimits["staging"],
+			"AERIS_MAX_PRODUCTION_ENVIRONMENTS":  config.Resources.EnvironmentTypeLimits["production"],
 		} {
 			if err := os.Setenv(name, strconv.FormatInt(value, 10)); err != nil {
 				return fmt.Errorf("configure %s: %w", name, err)
 			}
+		}
+		policy := config.Resources.HostingSizePolicy
+		if policy == nil {
+			policy = sites.HostingSizePolicy{}
+		}
+		encoded, err := json.Marshal(policy)
+		if err != nil {
+			return fmt.Errorf("encode hosting size policy: %w", err)
+		}
+		if err := os.Setenv("AERIS_HOSTING_SIZE_POLICY", string(encoded)); err != nil {
+			return fmt.Errorf("configure hosting size policy: %w", err)
 		}
 	}
 	if config.Home == "" {
@@ -539,6 +557,11 @@ func runInstall(ctx context.Context, args []string, input io.Reader, stdout, std
 	reuseData := flags.Bool("reuse-data", false, "reattach the existing private Aeris data directory")
 	cpu := flags.Int64("cpu-millis", 0, "usable site CPU budget; omitted: prompt with detected recommendation")
 	memory := flags.Int64("memory-mb", 0, "usable site memory budget in MiB; omitted: prompt with detected recommendation")
+	maxEnvironments := flags.Int64("max-environments", 0, "maximum installed and reserved environments; 0 means no count limit")
+	maxDevelopment := flags.Int64("max-development-environments", 0, "maximum development environments; 0 means no type limit")
+	maxStaging := flags.Int64("max-staging-environments", 0, "maximum staging environments; 0 means no type limit")
+	maxProduction := flags.Int64("max-production-environments", 0, "maximum production environments; 0 means no type limit")
+	sizePolicy := flags.String("hosting-size-policy", "", "complete hosting size policy as JSON; {} disables")
 	uplinks := flags.String("network-uplinks", "", "comma-separated Docker host uplink interfaces (required on Linux)")
 	protectedSubnets := flags.String("network-protected-subnets", "", "comma-separated non-public routed subnets that environments must not reach")
 	siteIDStart := flags.Uint64("site-id-start", 0, "first host-reserved UID/GID for environment ownership (required on Linux)")
@@ -649,6 +672,31 @@ func runInstall(ctx context.Context, args []string, input io.Reader, stdout, std
 	}
 	if provided["memory-mb"] {
 		requested.MemoryMB = *memory
+	}
+	if provided["max-environments"] {
+		requested.MaxEnvironments = *maxEnvironments
+	}
+	if provided["hosting-size-policy"] {
+		requested.HostingSizePolicy, err = sites.ParseHostingSizePolicy(*sizePolicy)
+		if err != nil {
+			fmt.Fprintf(stderr, "Error configuring hosting size policy: %v\n", err)
+			return 1
+		}
+	}
+	for name, setting := range map[string]struct {
+		value *int64
+		flag  string
+	}{
+		"development": {maxDevelopment, "max-development-environments"},
+		"staging":     {maxStaging, "max-staging-environments"},
+		"production":  {maxProduction, "max-production-environments"},
+	} {
+		if provided[setting.flag] {
+			if requested.EnvironmentTypeLimits == nil {
+				requested.EnvironmentTypeLimits = sites.EnvironmentTypeLimits{}
+			}
+			requested.EnvironmentTypeLimits[name] = *setting.value
+		}
 	}
 	config.Resources, err = selectInstallationResources(input, stdout, host,
 		requested, provided)

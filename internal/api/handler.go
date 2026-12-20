@@ -70,6 +70,10 @@ type externalRestoreCapabilities interface {
 	ExternalRestoreSupported() bool
 }
 
+type restoreResourceHoldCapabilities interface {
+	RestoreResourceHoldsSupported() bool
+}
+
 type environmentTableService interface {
 	EnvironmentTables(string, string) ([]string, error)
 	SiteTables(string) ([]string, error)
@@ -86,6 +90,10 @@ type retainedSyncCancellationCapabilities interface {
 type resourceService interface {
 	ResourceStatus() (sites.ResourceStatus, error)
 	UpdateResources(string, sites.ResourceAllocation) (sites.Site, error)
+}
+
+type hostingSizeService interface {
+	UpdateHostingSize(string, string, sites.ResourceAllocation) (sites.Site, error)
 }
 
 type usageService interface {
@@ -353,8 +361,10 @@ func NewHandlerWithGate(token string, service SiteService, updater WorkerUpdateS
 		_, hasDevelopmentSSH := service.(developmentSSHService)
 		response := map[string]any{
 			"service": "aeris-worker", "api_version": "1", "restores_supported": false, "external_restore_supported": false,
-			"demo_restore_supported":        hasRestore && hasDemoRestore && demoRestore.DemoRestoreSupported(),
-			"backup_keep_stopped_supported": false, "environment_sync_supported": nativeSync,
+			"restore_resource_holds_supported": false,
+			"resource_hold_renewal_supported":  false,
+			"demo_restore_supported":           hasRestore && hasDemoRestore && demoRestore.DemoRestoreSupported(),
+			"backup_keep_stopped_supported":    false, "environment_sync_supported": nativeSync,
 			"selective_sync_supported":             nativeSync,
 			"retained_sync_cancellation_supported": nativeSync && hasRetainedCancellation && retainedCancellation.RetainedSyncCancellationSupported(),
 			"distributed_sync_supported":           nativeSync && hasDistributedSync,
@@ -448,6 +458,14 @@ func NewHandlerWithGate(token string, service SiteService, updater WorkerUpdateS
 			_, hasRestores := service.(restoreService)
 			response["external_restore_supported"] = hasRestores && capabilities.ExternalRestoreSupported()
 		}
+		if capabilities, ok := service.(restoreResourceHoldCapabilities); ok {
+			_, hasRestores := service.(restoreService)
+			_, hasHolds := service.(resourceHoldService)
+			response["restore_resource_holds_supported"] = hasRestores && hasHolds && capabilities.RestoreResourceHoldsSupported()
+		}
+		_, hasHolds := service.(resourceHoldService)
+		_, hasHoldRenewal := service.(resourceHoldRenewalService)
+		response["resource_hold_renewal_supported"] = hasHolds && hasHoldRenewal
 		if updater != nil {
 			supported, reason := updater.UpdateSupport()
 			response["version"] = updater.WorkerVersion()
@@ -733,6 +751,29 @@ func NewHandlerWithGate(token string, service SiteService, updater WorkerUpdateS
 			return
 		}
 		site, err := resources.UpdateResources(r.PathValue("slug"), allocation)
+		if err != nil {
+			resourceAdmissionError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, site)
+	}))
+	mux.HandleFunc("PUT /v1/sites/{slug}/hosting-size", authorized(func(w http.ResponseWriter, r *http.Request) {
+		resources, ok := service.(hostingSizeService)
+		if !ok {
+			http.Error(w, "Hosting size service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		var request struct {
+			SizeID    string                   `json:"size_id"`
+			Resources sites.ResourceAllocation `json:"resources"`
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&request) != nil || decoder.Decode(&struct{}{}) != io.EOF {
+			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+			return
+		}
+		site, err := resources.UpdateHostingSize(r.PathValue("slug"), request.SizeID, request.Resources)
 		if err != nil {
 			resourceAdmissionError(w, err)
 			return

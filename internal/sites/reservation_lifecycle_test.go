@@ -148,6 +148,40 @@ func TestConcurrentRestartsCannotDoubleAdmit(t *testing.T) {
 	}
 }
 
+func TestStoppedResizeEnforcesHostingSizeIdentity(t *testing.T) {
+	runner := &runtimeRunner{output: `[{"Service":"wordpress","State":"exited"},{"Service":"mariadb","State":"exited"}]`}
+	m := newTestManager(t, runner)
+	rec := environmentReservationFixture(t, m, "stopped")
+	rec.Environment = "production"
+	rec.Resources = DefaultAllocation("production")
+	rec.SizeID = "basic"
+	rec.ConfirmedStopped = true
+	if err := m.writeRecord(rec); err != nil {
+		t.Fatal(err)
+	}
+	m.hostBudget, _ = rec.Resources.total("production")
+	m.hostingSizePolicy = HostingSizePolicy{"production": {
+		"basic":    {MaxEnvironments: 1, Resources: rec.Resources},
+		"standard": {MaxEnvironments: 1, Resources: rec.Resources},
+	}}
+	if _, err := m.UpdateHostingSize(rec.Slug, "missing", rec.Resources); !errors.Is(err, ErrConflict) {
+		t.Fatalf("unknown size accepted: %v", err)
+	}
+	site, err := m.UpdateHostingSize(rec.Slug, "standard", rec.Resources)
+	if err != nil || site.SizeID != "standard" {
+		t.Fatalf("same-allocation size change failed: %#v %v", site, err)
+	}
+	persisted, err := m.readRecord(rec.Slug)
+	if err != nil || persisted.SizeID != "standard" {
+		t.Fatalf("changed size identity was not persisted: %#v %v", persisted, err)
+	}
+	changed := rec.Resources
+	changed.WordPress.MemoryMB++
+	if _, err := m.UpdateResources(rec.Slug, changed); !errors.Is(err, ErrConflict) {
+		t.Fatalf("unclassified resize bypassed policy: %v", err)
+	}
+}
+
 func TestStoppedResizeUsesOnlyRetainedCredit(t *testing.T) {
 	for _, environment := range []string{"development", "production"} {
 		t.Run(environment, func(t *testing.T) {
@@ -156,6 +190,7 @@ func TestStoppedResizeUsesOnlyRetainedCredit(t *testing.T) {
 			rec := environmentReservationFixture(t, m, "stopped")
 			rec.Environment = environment
 			rec.Resources = DefaultAllocation(environment)
+			rec.SizeID = "basic"
 			rec.ConfirmedStopped = true
 			if err := m.writeRecord(rec); err != nil {
 				t.Fatal(err)
@@ -172,6 +207,9 @@ func TestStoppedResizeUsesOnlyRetainedCredit(t *testing.T) {
 			site, err := m.UpdateResources(rec.Slug, next)
 			if err != nil || site.Resources != next {
 				t.Fatalf("resize: %#v %v", site, err)
+			}
+			if site.SizeID != "" {
+				t.Fatalf("resize retained an unverified hosting size: %q", site.SizeID)
 			}
 			want := int64(0)
 			if environment == "production" {

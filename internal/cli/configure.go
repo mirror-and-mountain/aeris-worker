@@ -19,6 +19,11 @@ func runConfigure(ctx context.Context, args []string, stdout, stderr io.Writer) 
 	flags.SetOutput(stderr)
 	cpu := flags.Int64("cpu-millis", 0, "total site CPU budget in millicores")
 	memory := flags.Int64("memory-mb", 0, "total site RAM budget in MiB")
+	maxEnvironments := flags.Int64("max-environments", 0, "maximum installed and reserved environments; 0 means no count limit")
+	maxDevelopment := flags.Int64("max-development-environments", 0, "maximum development environments; 0 means no type limit")
+	maxStaging := flags.Int64("max-staging-environments", 0, "maximum staging environments; 0 means no type limit")
+	maxProduction := flags.Int64("max-production-environments", 0, "maximum production environments; 0 means no type limit")
+	sizePolicy := flags.String("hosting-size-policy", "", "complete hosting size policy as JSON; {} disables")
 	sshBind := flags.String("ssh-bind-address", "", "SSH listener bind IP (empty restores loopback)")
 	sshHost := flags.String("ssh-public-host", "", "public SSH hostname or IP (empty restores localhost)")
 	sshMode := flags.String("ssh-firewall-mode", "", "SSH firewall ownership: manual or managed (Linux Docker/nftables)")
@@ -79,7 +84,8 @@ func runConfigure(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		fmt.Fprintf(stderr, "Error: worker configuration contains unsupported fields or values: %v\n", err)
 		return 1
 	}
-	if provided["cpu-millis"] || provided["memory-mb"] {
+	if provided["cpu-millis"] || provided["memory-mb"] || provided["max-environments"] ||
+		provided["max-development-environments"] || provided["max-staging-environments"] || provided["max-production-environments"] || provided["hosting-size-policy"] {
 		resources := installationResources{}
 		if config.Resources != nil {
 			resources = *config.Resources
@@ -89,6 +95,31 @@ func runConfigure(ctx context.Context, args []string, stdout, stderr io.Writer) 
 		}
 		if provided["memory-mb"] {
 			resources.MemoryMB = *memory
+		}
+		if provided["max-environments"] {
+			resources.MaxEnvironments = *maxEnvironments
+		}
+		if provided["hosting-size-policy"] {
+			resources.HostingSizePolicy, err = sites.ParseHostingSizePolicy(*sizePolicy)
+			if err != nil {
+				fmt.Fprintf(stderr, "Error configuring hosting size policy: %v\n", err)
+				return 1
+			}
+		}
+		for name, setting := range map[string]struct {
+			value *int64
+			flag  string
+		}{
+			"development": {maxDevelopment, "max-development-environments"},
+			"staging":     {maxStaging, "max-staging-environments"},
+			"production":  {maxProduction, "max-production-environments"},
+		} {
+			if provided[setting.flag] {
+				if resources.EnvironmentTypeLimits == nil {
+					resources.EnvironmentTypeLimits = sites.EnvironmentTypeLimits{}
+				}
+				resources.EnvironmentTypeLimits[name] = *setting.value
+			}
 		}
 		if err := resources.validate(); err != nil {
 			fmt.Fprintf(stderr, "Error configuring site resources: %v\n", err)
@@ -110,7 +141,7 @@ func runConfigure(ctx context.Context, args []string, stdout, stderr io.Writer) 
 			fmt.Fprintf(stderr, "Error configuring site resources: %v\n", err)
 			return 1
 		}
-		if err := sites.ValidateConfiguredBudgetLocked(lock, resources.ServiceLimit, config.SiteIDStart, config.SiteIDEnd); err != nil {
+		if err := sites.ValidateConfiguredBudgetLocked(lock, resources.ServiceLimit, resources.MaxEnvironments, resources.EnvironmentTypeLimits, config.SiteIDStart, config.SiteIDEnd, resources.HostingSizePolicy); err != nil {
 			fmt.Fprintf(stderr, "Error checking existing reservations: %v\n", err)
 			return 1
 		}

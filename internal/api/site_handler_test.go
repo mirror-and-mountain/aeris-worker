@@ -19,6 +19,47 @@ type capacityErrorSites struct {
 	err error
 }
 
+type hostingSizeSites struct {
+	*fakeSites
+	slug, sizeID string
+	allocation   sites.ResourceAllocation
+}
+
+func (s *hostingSizeSites) UpdateHostingSize(slug, sizeID string, allocation sites.ResourceAllocation) (sites.Site, error) {
+	s.slug, s.sizeID, s.allocation = slug, sizeID, allocation
+	return sites.Site{Slug: slug, SizeID: sizeID, Resources: allocation}, nil
+}
+
+func TestHostingSizeEndpointRequiresValidRequestAndAuthorization(t *testing.T) {
+	service := &hostingSizeSites{fakeSites: &fakeSites{}}
+	handler := NewHandler("test-token", service)
+	allocation := sites.DefaultAllocation("production")
+	body, err := json.Marshal(map[string]any{"size_id": "basic", "resources": allocation})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("PUT", "/v1/sites/example/hosting-size", bytes.NewReader(body))
+	res := httptest.NewRecorder()
+	handler.ServeHTTP(res, req)
+	if res.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthorized request returned %d", res.Code)
+	}
+	req = httptest.NewRequest("PUT", "/v1/sites/example/hosting-size", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer test-token")
+	res = httptest.NewRecorder()
+	handler.ServeHTTP(res, req)
+	if res.Code != http.StatusOK || service.slug != "example" || service.sizeID != "basic" || service.allocation != allocation {
+		t.Fatalf("size request was not forwarded: %d %#v", res.Code, service)
+	}
+	req = httptest.NewRequest("PUT", "/v1/sites/example/hosting-size", strings.NewReader(`{"size_id":"basic","unknown":true}`))
+	req.Header.Set("Authorization", "Bearer test-token")
+	res = httptest.NewRecorder()
+	handler.ServeHTTP(res, req)
+	if res.Code != http.StatusBadRequest {
+		t.Fatalf("invalid request returned %d", res.Code)
+	}
+}
+
 func (s *capacityErrorSites) ResourceStatus() (sites.ResourceStatus, error) {
 	return sites.ResourceStatus{}, nil
 }
