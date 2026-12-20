@@ -416,10 +416,8 @@ proof that its original processes exited. Do not use this as a normal stop.
 
 ## Documentation
 
-Start at [Aeris documentation](https://github.com/mirror-and-mountain/aeris-docs),
-[worker installation](https://github.com/mirror-and-mountain/aeris-docs/blob/main/worker/install.md),
-[capacity](https://github.com/mirror-and-mountain/aeris-docs/blob/main/worker/capacity.md) and
-[worker API](https://github.com/mirror-and-mountain/aeris-docs/blob/main/api/README.md). The prospective repository
+Start at [Aeris documentation](https://github.com/mirror-and-mountain/aeris-docs) and
+[Deploy a worker](https://github.com/mirror-and-mountain/aeris-docs/blob/main/deployment/workers.md). The prospective repository
 `https://github.com/mirror-and-mountain/aeris-docs` is not yet published.
 
 ## Development
@@ -432,9 +430,7 @@ go test -race ./...
 go vet ./...
 ```
 
-Keep the `deploy/wordpress/` templates available alongside the worker. See
-the [testing guide](https://github.com/mirror-and-mountain/aeris-docs/blob/main/development/worker-testing.md) for optional
-integration tests and their prerequisites.
+Keep the `deploy/wordpress/` templates available alongside the worker.
 
 While starting, MariaDB health checks allow five minutes for initialization
 before failures count toward the unhealthy threshold. A successful check marks
