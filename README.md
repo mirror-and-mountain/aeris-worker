@@ -22,6 +22,19 @@ cloudflared can actually run, rather than only checking whether a file with
 that name is on `PATH`. Standalone workers and bundles without the
 `cloudflared_required` marker do not require Cloudflare software.
 
+The bundle installer supports `./install.sh --unattended` for provisioning.
+This skips terminal prompts, but still validates the bundle, container runtime,
+host capacity and worker readiness. Resource defaults must be present in
+`bundle.json`. Linux also requires explicit `--network-uplinks`,
+`--network-protected-subnets`, `--site-id-start` and `--site-id-end` values;
+the installer does not guess network isolation or host UID/GID reservations.
+Include every non-public routed network in the protected subnet list.
+Provisioning bundles may also include the snapshotted runtime version and
+immutable image digest. Before the worker API starts, the service retains and
+validates that release as the default for new environments. A conflicting
+existing default or an unavailable/mismatched release prevents startup; it is
+never silently replaced.
+
 ## Worker usage inspection
 
 `GET /v1/worker` reports `usage_supported`, which is true for Docker workers.

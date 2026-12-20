@@ -156,16 +156,36 @@ func TestBundleInstallerForwardsResourceArgumentsAcrossPrivilegeModes(t *testing
 			writeTestFile(t, filepath.Join(bin, "sudo"), "#!/bin/sh\nexec \"$@\"\n", 0700)
 			writeTestFile(t, filepath.Join(root, "aeris"), "#!/bin/sh\nprintf '%s\\n' \"$AERIS_HOST_CPU_MILLIS\" \"$AERIS_HOST_MEMORY_MB\" \"$@\"\n", 0700)
 			writeTestFile(t, filepath.Join(root, "install-cloudflared.sh"), "#!/bin/sh\nprintf '%s\\n' cloudflared-helper\n", 0700)
-			command := exec.Command("sh", script, "--cpu-millis", "1200", "--memory-mb", "1600")
+			command := exec.Command("sh", script, "--unattended", "--cpu-millis", "1200", "--memory-mb", "1600")
 			command.Dir = root
 			command.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "FAKE_SYSTEM="+mode.system, "FAKE_UID="+mode.uid,
 				"AERIS_HOST_CPU_MILLIS=1000", "AERIS_HOST_MEMORY_MB=1536")
 			output, err := command.CombinedOutput()
-			want := "cloudflared-helper\n1000\n1536\ninstall\n--bundle\n.\n--cpu-millis\n1200\n--memory-mb\n1600\n"
+			want := "cloudflared-helper\n1000\n1536\ninstall\n--bundle\n.\n--unattended\n--cpu-millis\n1200\n--memory-mb\n1600\n"
 			if err != nil || string(output) != want {
 				t.Fatalf("installer did not forward choices: %q, %v", output, err)
 			}
 		})
+	}
+}
+
+func TestPrepareUnattendedInstallRequiresCompleteSafeDefaults(t *testing.T) {
+	resources := &installationResources{ServiceLimit: sites.ServiceLimit{CPUMillis: 1800, MemoryMB: 3687}}
+	if err := prepareUnattendedInstall(installationConfig{}, "linux", map[string]bool{}, "", ""); err == nil {
+		t.Fatal("accepted unattended installation without bundled resource defaults")
+	}
+	if err := prepareUnattendedInstall(installationConfig{Resources: resources}, "linux", map[string]bool{}, "", ""); err == nil {
+		t.Fatal("guessed Linux isolation settings for unattended installation")
+	}
+	provided := map[string]bool{"network-uplinks": true, "network-protected-subnets": true, "site-id-start": true, "site-id-end": true}
+	if err := prepareUnattendedInstall(installationConfig{Resources: resources}, "linux", provided, "eth0", "10.0.0.0/8"); err != nil {
+		t.Fatalf("rejected explicit Linux isolation settings: %v", err)
+	}
+	if !provided["cpu-millis"] || !provided["memory-mb"] {
+		t.Fatal("did not select the bundled CPU and memory defaults")
+	}
+	if err := prepareUnattendedInstall(installationConfig{Resources: resources}, "darwin", map[string]bool{}, "", ""); err != nil {
+		t.Fatalf("rejected unattended macOS installation: %v", err)
 	}
 }
 
@@ -219,11 +239,13 @@ func TestInstalledResourcesSurviveServiceStartupWithoutBreakingLegacyEnvironment
 		"PATH", "HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH",
 		"CONTAINER_HOST", "CONTAINER_CONNECTION", "AERIS_HOST_CPU_MILLIS", "AERIS_HOST_MEMORY_MB", "AERIS_MAX_ENVIRONMENTS",
 		"AERIS_MAX_DEVELOPMENT_ENVIRONMENTS", "AERIS_MAX_STAGING_ENVIRONMENTS", "AERIS_MAX_PRODUCTION_ENVIRONMENTS",
-		"AERIS_HOSTING_SIZE_POLICY",
+		"AERIS_HOSTING_SIZE_POLICY", "AERIS_DEFAULT_RUNTIME_VERSION", "AERIS_DEFAULT_RUNTIME_REFERENCE",
 	} {
 		t.Setenv(name, os.Getenv(name))
 	}
 	config := installationConfig{Path: "/usr/bin:/bin", Home: t.TempDir(),
+		RuntimeVersion:   "v1.2.3",
+		RuntimeReference: "ghcr.io/mirror-and-mountain/aeris-worker-release@sha256:" + strings.Repeat("a", 64),
 		Resources: &installationResources{ServiceLimit: sites.ServiceLimit{CPUMillis: 3000, MemoryMB: 5120}, MaxEnvironments: 3,
 			EnvironmentTypeLimits: sites.EnvironmentTypeLimits{"development": 1},
 			HostingSizePolicy: sites.HostingSizePolicy{"development": {"basic": {
@@ -239,16 +261,24 @@ func TestInstalledResourcesSurviveServiceStartupWithoutBreakingLegacyEnvironment
 	if os.Getenv("AERIS_MAX_DEVELOPMENT_ENVIRONMENTS") != "1" || os.Getenv("AERIS_MAX_STAGING_ENVIRONMENTS") != "0" {
 		t.Fatal("saved type limits lost at service startup")
 	}
+	if os.Getenv("AERIS_DEFAULT_RUNTIME_VERSION") != config.RuntimeVersion ||
+		os.Getenv("AERIS_DEFAULT_RUNTIME_REFERENCE") != config.RuntimeReference {
+		t.Fatal("selected runtime release lost at service startup")
+	}
 	policy, err := sites.ParseHostingSizePolicy(os.Getenv("AERIS_HOSTING_SIZE_POLICY"))
 	if err != nil || policy["development"]["basic"] != config.Resources.HostingSizePolicy["development"]["basic"] {
 		t.Fatalf("saved hosting size policy lost at service startup: %#v %v", policy, err)
 	}
 	config.Resources = nil
+	config.RuntimeVersion, config.RuntimeReference = "", ""
 	t.Setenv("AERIS_HOST_CPU_MILLIS", "1000")
 	t.Setenv("AERIS_HOST_MEMORY_MB", "1536")
 	t.Setenv("AERIS_MAX_ENVIRONMENTS", "7")
 	if err := configureServiceEnvironment(config); err != nil || os.Getenv("AERIS_HOST_CPU_MILLIS") != "1000" || os.Getenv("AERIS_HOST_MEMORY_MB") != "1536" || os.Getenv("AERIS_MAX_ENVIRONMENTS") != "7" {
 		t.Fatalf("legacy installation environment changed: %v", err)
+	}
+	if os.Getenv("AERIS_DEFAULT_RUNTIME_VERSION") != "" || os.Getenv("AERIS_DEFAULT_RUNTIME_REFERENCE") != "" {
+		t.Fatal("legacy installation inherited an unrelated runtime selection")
 	}
 }
 
@@ -342,6 +372,27 @@ func TestBundleResourceMetadataWithoutSizeAdvertising(t *testing.T) {
 		map[string]bool{"cpu-millis": true, "memory-mb": true})
 	if err != nil || !reflect.DeepEqual(selected, expected) {
 		t.Fatalf("selected capacity policy = %#v, error %v", selected, err)
+	}
+	runtimeReference := "ghcr.io/mirror-and-mountain/aeris-worker-release@sha256:" + strings.Repeat("a", 64)
+	metadata, err = json.Marshal(bundleConfig{Listen: "0.0.0.0:18084", Version: "v1.2.3",
+		RuntimeVersion: "v2.3.4", RuntimeReference: runtimeReference})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(root, "bundle.json"), string(metadata), 0644)
+	config, err = validateBundle(root)
+	if err != nil || config.RuntimeVersion != "v2.3.4" || config.RuntimeReference != runtimeReference {
+		t.Fatalf("runtime release bundle = %#v, error %v", config, err)
+	}
+	for _, invalid := range []string{
+		`{"listen":"0.0.0.0:18084","version":"v1.2.3","runtime_version":"v2.3.4"}`,
+		`{"listen":"0.0.0.0:18084","version":"v1.2.3","runtime_reference":"` + runtimeReference + `"}`,
+		`{"listen":"0.0.0.0:18084","version":"v1.2.3","runtime_version":"latest","runtime_reference":"` + runtimeReference + `"}`,
+	} {
+		writeTestFile(t, filepath.Join(root, "bundle.json"), invalid, 0644)
+		if _, err := validateBundle(root); err == nil {
+			t.Fatalf("accepted invalid runtime bundle metadata: %s", invalid)
+		}
 	}
 	writeTestFile(t, filepath.Join(root, "bundle.json"), `{"listen":"0.0.0.0:18084","version":"v1.2.3","resources":{"cpu_millis":1800,"memory_mb":3687,"max_sites":1}}`, 0644)
 	if _, err := validateBundle(root); err == nil {

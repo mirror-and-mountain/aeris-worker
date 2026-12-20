@@ -7,14 +7,56 @@ import (
 	"io"
 	"net"
 	"os"
+	"time"
 
 	"github.com/mirror-and-mountain/aeris-worker/internal/api"
 	"github.com/mirror-and-mountain/aeris-worker/internal/connectors"
 	"github.com/mirror-and-mountain/aeris-worker/internal/dnsproxy"
+	"github.com/mirror-and-mountain/aeris-worker/internal/runtimerelease"
 	"github.com/mirror-and-mountain/aeris-worker/internal/sites"
 )
 
 var version = "dev"
+
+type runtimeDefaultConfigurer interface {
+	DefaultRuntimeRelease() (*runtimerelease.Snapshot, error)
+	SetDefaultRuntimeRelease(context.Context, string, string) (*runtimerelease.Snapshot, error)
+}
+
+func initialWorkerReadinessTimeout(config installationConfig) time.Duration {
+	if config.RuntimeReference != "" {
+		return 11 * time.Minute
+	}
+	return 20 * time.Second
+}
+
+func configureBundledRuntime(ctx context.Context, manager runtimeDefaultConfigurer, reference, releaseVersion string) error {
+	if reference == "" && releaseVersion == "" {
+		return nil
+	}
+	if reference == "" || releaseVersion == "" || !releaseTagPattern.MatchString(releaseVersion) ||
+		!runtimeReferencePattern.MatchString(reference) {
+		return fmt.Errorf("incomplete or invalid bundled runtime release selection")
+	}
+	current, err := manager.DefaultRuntimeRelease()
+	if err != nil {
+		return fmt.Errorf("read installed runtime default: %w", err)
+	}
+	if current != nil {
+		if current.Reference != reference || current.Manifest.Version != releaseVersion {
+			return fmt.Errorf("installed runtime default does not match the provisioning profile")
+		}
+		return nil
+	}
+	selected, err := manager.SetDefaultRuntimeRelease(ctx, reference, releaseVersion)
+	if err != nil {
+		return fmt.Errorf("apply provisioning runtime release: %w", err)
+	}
+	if selected == nil || selected.Reference != reference || selected.Manifest.Version != releaseVersion {
+		return fmt.Errorf("worker selected a different runtime release than the provisioning profile")
+	}
+	return nil
+}
 
 func Run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
@@ -128,6 +170,16 @@ func runServer(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	if err != nil {
 		cancel()
 		fmt.Fprintf(stderr, "Error: %v\n", err)
+		return 1
+	}
+	runtimeCtx, runtimeCancel := context.WithTimeout(workerCtx, 10*time.Minute)
+	err = configureBundledRuntime(runtimeCtx, manager, os.Getenv("AERIS_DEFAULT_RUNTIME_REFERENCE"),
+		os.Getenv("AERIS_DEFAULT_RUNTIME_VERSION"))
+	runtimeCancel()
+	if err != nil {
+		cancel()
+		manager.Close()
+		fmt.Fprintf(stderr, "Error configuring the selected runtime release: %v\n", err)
 		return 1
 	}
 	fmt.Fprintf(stdout, "Starting Aeris API on %s\n", *address)

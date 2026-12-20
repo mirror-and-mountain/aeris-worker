@@ -42,8 +42,11 @@ const (
 
 const bundleResourceSizingVersion = 1
 const bundleCapacityPolicyVersion = 1
+const bundleUnattendedInstallVersion = 1
+const bundleRuntimeDefaultVersion = 1
 
 var releaseTagPattern = regexp.MustCompile(`^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-((?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$`)
+var runtimeReferencePattern = regexp.MustCompile(`^ghcr\.io/mirror-and-mountain/aeris-worker-release@sha256:[a-f0-9]{64}$`)
 var errWorkerTLSIdentityMismatch = errors.New("listener does not present the installed worker TLS identity")
 
 type bundleConfig struct {
@@ -51,6 +54,8 @@ type bundleConfig struct {
 	Version             string                 `json:"version"`
 	CloudflaredRequired bool                   `json:"cloudflared_required,omitempty"`
 	Resources           *installationResources `json:"resources,omitempty"`
+	RuntimeVersion      string                 `json:"runtime_version,omitempty"`
+	RuntimeReference    string                 `json:"runtime_reference,omitempty"`
 }
 
 func applicationDirectory(path string) error {
@@ -135,24 +140,26 @@ func parseCertificatePEM(data []byte, name string) ([]*x509.Certificate, error) 
 }
 
 type installationConfig struct {
-	Listen          string                 `json:"listen"`
-	Version         string                 `json:"version"`
-	InstallDir      string                 `json:"install_dir"`
-	DataDir         string                 `json:"data_dir"`
-	CredentialsDir  string                 `json:"credentials_dir"`
-	Engine          string                 `json:"engine"`
-	Path            string                 `json:"path,omitempty"`
-	Home            string                 `json:"home,omitempty"`
-	Resources       *installationResources `json:"resources,omitempty"`
-	NetworkGuard    *networkguard.Config   `json:"network_guard,omitempty"`
-	SiteIDStart     uint32                 `json:"site_id_start,omitempty"`
-	SiteIDEnd       uint32                 `json:"site_id_end,omitempty"`
-	SSHBindAddress  string                 `json:"ssh_bind_address,omitempty"`
-	SSHPublicHost   string                 `json:"ssh_public_host,omitempty"`
-	SSHFirewallMode string                 `json:"ssh_firewall_mode,omitempty"`
-	SSHPortStart    int                    `json:"ssh_port_start,omitempty"`
-	SSHPortEnd      int                    `json:"ssh_port_end,omitempty"`
-	ReuseData       bool                   `json:"-"`
+	Listen           string                 `json:"listen"`
+	Version          string                 `json:"version"`
+	InstallDir       string                 `json:"install_dir"`
+	DataDir          string                 `json:"data_dir"`
+	CredentialsDir   string                 `json:"credentials_dir"`
+	Engine           string                 `json:"engine"`
+	Path             string                 `json:"path,omitempty"`
+	Home             string                 `json:"home,omitempty"`
+	Resources        *installationResources `json:"resources,omitempty"`
+	RuntimeVersion   string                 `json:"runtime_version,omitempty"`
+	RuntimeReference string                 `json:"runtime_reference,omitempty"`
+	NetworkGuard     *networkguard.Config   `json:"network_guard,omitempty"`
+	SiteIDStart      uint32                 `json:"site_id_start,omitempty"`
+	SiteIDEnd        uint32                 `json:"site_id_end,omitempty"`
+	SSHBindAddress   string                 `json:"ssh_bind_address,omitempty"`
+	SSHPublicHost    string                 `json:"ssh_public_host,omitempty"`
+	SSHFirewallMode  string                 `json:"ssh_firewall_mode,omitempty"`
+	SSHPortStart     int                    `json:"ssh_port_start,omitempty"`
+	SSHPortEnd       int                    `json:"ssh_port_end,omitempty"`
+	ReuseData        bool                   `json:"-"`
 }
 
 type installPaths struct {
@@ -284,7 +291,13 @@ func configureServiceEnvironment(config installationConfig) error {
 		return err
 	}
 	values := map[string]string{"AERIS_SSH_BIND_ADDRESS": config.SSHBindAddress, "AERIS_SSH_PUBLIC_HOST": config.SSHPublicHost,
-		"AERIS_SSH_FIREWALL_MODE": config.SSHFirewallMode, "AERIS_SSH_PORT_START": "", "AERIS_SSH_PORT_END": ""}
+		"AERIS_SSH_FIREWALL_MODE": config.SSHFirewallMode, "AERIS_SSH_PORT_START": "", "AERIS_SSH_PORT_END": "",
+		"AERIS_DEFAULT_RUNTIME_VERSION": config.RuntimeVersion, "AERIS_DEFAULT_RUNTIME_REFERENCE": config.RuntimeReference}
+	if (config.RuntimeVersion == "") != (config.RuntimeReference == "") ||
+		(config.RuntimeVersion != "" && (!releaseTagPattern.MatchString(config.RuntimeVersion) ||
+			!runtimeReferencePattern.MatchString(config.RuntimeReference))) {
+		return errors.New("invalid installed runtime release selection")
+	}
 	if config.SSHPortStart != 0 {
 		values["AERIS_SSH_PORT_START"] = strconv.Itoa(config.SSHPortStart)
 	}
@@ -562,6 +575,7 @@ func runInstall(ctx context.Context, args []string, input io.Reader, stdout, std
 	maxStaging := flags.Int64("max-staging-environments", 0, "maximum staging environments; 0 means no type limit")
 	maxProduction := flags.Int64("max-production-environments", 0, "maximum production environments; 0 means no type limit")
 	sizePolicy := flags.String("hosting-size-policy", "", "complete hosting size policy as JSON; {} disables")
+	unattended := flags.Bool("unattended", false, "install without interactive prompts; requires complete bundle defaults")
 	uplinks := flags.String("network-uplinks", "", "comma-separated Docker host uplink interfaces (required on Linux)")
 	protectedSubnets := flags.String("network-protected-subnets", "", "comma-separated non-public routed subnets that environments must not reach")
 	siteIDStart := flags.Uint64("site-id-start", 0, "first host-reserved UID/GID for environment ownership (required on Linux)")
@@ -661,22 +675,32 @@ func runInstall(ctx context.Context, args []string, input io.Reader, stdout, std
 		fmt.Fprintf(stderr, "Error checking installation capacity: %v\n", err)
 		return 1
 	}
+	explicit := make(map[string]bool)
 	provided := make(map[string]bool)
-	flags.Visit(func(f *flag.Flag) { provided[f.Name] = true })
+	flags.Visit(func(f *flag.Flag) {
+		explicit[f.Name] = true
+		provided[f.Name] = true
+	})
 	requested := installationResources{}
 	if config.Resources != nil {
 		requested = *config.Resources
 	}
-	if provided["cpu-millis"] {
+	if *unattended {
+		if err := prepareUnattendedInstall(config, paths.serviceOS, provided, *uplinks, *protectedSubnets); err != nil {
+			fmt.Fprintf(stderr, "Error: %v\n", err)
+			return 1
+		}
+	}
+	if explicit["cpu-millis"] {
 		requested.CPUMillis = *cpu
 	}
-	if provided["memory-mb"] {
+	if explicit["memory-mb"] {
 		requested.MemoryMB = *memory
 	}
-	if provided["max-environments"] {
+	if explicit["max-environments"] {
 		requested.MaxEnvironments = *maxEnvironments
 	}
-	if provided["hosting-size-policy"] {
+	if explicit["hosting-size-policy"] {
 		requested.HostingSizePolicy, err = sites.ParseHostingSizePolicy(*sizePolicy)
 		if err != nil {
 			fmt.Fprintf(stderr, "Error configuring hosting size policy: %v\n", err)
@@ -691,7 +715,7 @@ func runInstall(ctx context.Context, args []string, input io.Reader, stdout, std
 		"staging":     {maxStaging, "max-staging-environments"},
 		"production":  {maxProduction, "max-production-environments"},
 	} {
-		if provided[setting.flag] {
+		if explicit[setting.flag] {
 			if requested.EnvironmentTypeLimits == nil {
 				requested.EnvironmentTypeLimits = sites.EnvironmentTypeLimits{}
 			}
@@ -718,7 +742,7 @@ func runInstall(ctx context.Context, args []string, input io.Reader, stdout, std
 	if config.ReuseData {
 		confirmation += " reuse " + paths.data
 	}
-	if !confirm(input, stdout, "Type '"+confirmation+"' to continue: ", confirmation) {
+	if !*unattended && !confirm(input, stdout, "Type '"+confirmation+"' to continue: ", confirmation) {
 		fmt.Fprintln(stderr, "Installation cancelled.")
 		return 1
 	}
@@ -738,7 +762,7 @@ func runInstall(ctx context.Context, args []string, input io.Reader, stdout, std
 		fmt.Fprintf(stderr, "Error starting installed worker service (installation remains at %s): %v\n", paths.root, errors.Join(err, disableErr))
 		return 1
 	}
-	if err := waitForWorker(ctx, paths, config, 20*time.Second); err != nil {
+	if err := waitForWorker(ctx, paths, config, initialWorkerReadinessTimeout(config)); err != nil {
 		disableErr := serviceDisable(ctx, paths, execService)
 		fmt.Fprintf(stderr, "Error confirming installed worker readiness: %v\n", errors.Join(err, disableErr))
 		fmt.Fprintf(stderr, "Installation remains at %s for inspection or retry.\n", paths.root)
@@ -749,6 +773,24 @@ func runInstall(ctx context.Context, args []string, input io.Reader, stdout, std
 		fmt.Fprintf(stdout, "Worker command: %s (add its directory to PATH for the short `aeris` command).\n", paths.binLink)
 	}
 	return 0
+}
+
+func prepareUnattendedInstall(config installationConfig, serviceOS string, provided map[string]bool, uplinks, protectedSubnets string) error {
+	if config.Resources == nil {
+		return errors.New("unattended installation requires complete resource defaults in bundle.json")
+	}
+	if serviceOS == "linux" && (!provided["network-uplinks"] || !provided["site-id-start"] || !provided["site-id-end"]) {
+		return errors.New("unattended Linux installation requires --network-uplinks, --site-id-start and --site-id-end; no isolation settings were guessed")
+	}
+	if serviceOS == "linux" && (!provided["network-protected-subnets"] || strings.TrimSpace(protectedSubnets) == "") {
+		return errors.New("unattended Linux installation requires --network-protected-subnets containing all non-public routed networks")
+	}
+	if serviceOS == "linux" && strings.TrimSpace(uplinks) == "" {
+		return errors.New("unattended Linux installation requires at least one network uplink")
+	}
+	provided["cpu-millis"] = true
+	provided["memory-mb"] = true
+	return nil
 }
 
 func validateBundle(bundleDir string) (installationConfig, error) {
@@ -795,6 +837,11 @@ func validateBundle(bundleDir string) (installationConfig, error) {
 	}
 	if !releaseTagPattern.MatchString(bundle.Version) {
 		return installationConfig{}, errors.New("bundle version must be an immutable-looking vMAJOR.MINOR.PATCH tag")
+	}
+	if (bundle.RuntimeVersion == "") != (bundle.RuntimeReference == "") ||
+		(bundle.RuntimeVersion != "" && (!releaseTagPattern.MatchString(bundle.RuntimeVersion) ||
+			!runtimeReferencePattern.MatchString(bundle.RuntimeReference))) {
+		return installationConfig{}, errors.New("bundle runtime release selection must include a valid version and immutable reference")
 	}
 	if bundle.CloudflaredRequired && !connectors.Available() {
 		return installationConfig{}, errors.New("this Aeris bundle requires a working cloudflared executable; run ./install-cloudflared.sh before installing")
@@ -843,7 +890,10 @@ func validateBundle(bundleDir string) (installationConfig, error) {
 	if err := validateBundleCertificates(filepath.Join(credentials, "worker.crt"), filepath.Join(credentials, "ca.crt")); err != nil {
 		return installationConfig{}, err
 	}
-	return installationConfig{Listen: bundle.Listen, Version: bundle.Version, Resources: bundle.Resources}, nil
+	return installationConfig{
+		Listen: bundle.Listen, Version: bundle.Version, Resources: bundle.Resources,
+		RuntimeVersion: bundle.RuntimeVersion, RuntimeReference: bundle.RuntimeReference,
+	}, nil
 }
 
 func validateBundleBinary(path string) error {
@@ -1273,6 +1323,11 @@ func loadInstallation() (installPaths, installationConfig, error) {
 	if !releaseTagPattern.MatchString(config.Version) || (config.Engine != "docker" && config.Engine != "podman") {
 		return installPaths{}, installationConfig{}, errors.New("installation config has an invalid version or container engine")
 	}
+	if (config.RuntimeVersion == "") != (config.RuntimeReference == "") ||
+		(config.RuntimeVersion != "" && (!releaseTagPattern.MatchString(config.RuntimeVersion) ||
+			!runtimeReferencePattern.MatchString(config.RuntimeReference))) {
+		return installPaths{}, installationConfig{}, errors.New("installation config has an invalid runtime release selection")
+	}
 	if paths.serviceOS == "linux" {
 		if config.Engine != "docker" || config.NetworkGuard == nil {
 			return installPaths{}, installationConfig{}, errors.New("Linux worker installation is missing its enforced Docker network policy")
@@ -1420,7 +1475,7 @@ func runInstalledService(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "Error starting Aeris service: %v\n", err)
 		return 1
 	}
-	if err := waitForWorker(context.Background(), paths, config, 20*time.Second); err != nil {
+	if err := waitForWorker(context.Background(), paths, config, initialWorkerReadinessTimeout(config)); err != nil {
 		fmt.Fprintf(stderr, "Error confirming Aeris service readiness: %v\n", err)
 		return 1
 	}
