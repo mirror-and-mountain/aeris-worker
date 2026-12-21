@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -119,7 +120,7 @@ findCommand:
 		return nil, nil, errors.New("managed DNS could not locate the Compose subcommand")
 	}
 	allowUnsafe := args[insert] == "ps" || args[insert] == "stop" || args[insert] == "down" || args[insert] == "rm"
-	address, err := ensureDNSNetwork(ctx, engine, project, networkName, bridge, allowUnsafe)
+	address, err := ensureDNSNetwork(ctx, engine, project, networkName, bridge, allowUnsafe, values["AERIS_NETWORKGUARD_UPLINKS"])
 	if err != nil {
 		return nil, nil, err
 	}
@@ -147,13 +148,17 @@ func setEnvironmentValue(environment []string, key, value string) []string {
 	return append(result, key+"="+value)
 }
 
-func ensureDNSNetwork(ctx context.Context, engine, project, name, bridge string, allowUnsafe bool) (netip.Addr, error) {
+func ensureDNSNetwork(ctx context.Context, engine, project, name, bridge string, allowUnsafe bool, uplinks string) (netip.Addr, error) {
 	list := exec.CommandContext(ctx, engine, "network", "ls", "--filter", "name=^"+name+"$", "--format", "{{.Name}}")
 	output, err := list.Output()
 	if err != nil {
 		return netip.Addr{}, fmt.Errorf("inspect managed DNS network list: %w", err)
 	}
 	if strings.TrimSpace(string(output)) == "" {
+		mtu, err := configuredNetworkMTU(uplinks)
+		if err != nil {
+			return netip.Addr{}, fmt.Errorf("determine managed network MTU: %w", err)
+		}
 		version, err := exec.CommandContext(ctx, engine, "compose", "version", "--short").Output()
 		if err != nil {
 			return netip.Addr{}, fmt.Errorf("inspect Docker Compose version: %w", err)
@@ -164,6 +169,9 @@ func ensureDNSNetwork(ctx context.Context, engine, project, name, bridge string,
 			"--label", "com.docker.compose.network=default",
 			"--label", "com.docker.compose.version=" + strings.TrimSpace(string(version)),
 			"--opt", "com.docker.network.bridge.name=" + bridge,
+		}
+		if mtu > 0 {
+			createArgs = append(createArgs, "--opt", fmt.Sprintf("com.docker.network.driver.mtu=%d", mtu))
 		}
 		create := exec.CommandContext(ctx, engine, append(append([]string{}, createArgs...), name)...)
 		created, err := create.CombinedOutput()
@@ -228,6 +236,46 @@ func ensureDNSNetwork(ctx context.Context, engine, project, name, bridge string,
 		return address, nil
 	}
 	return netip.Addr{}, errors.New("managed DNS network has no usable IPv4 gateway")
+}
+
+func configuredNetworkMTU(uplinks string) (int, error) {
+	if strings.TrimSpace(uplinks) == "" {
+		return 0, nil
+	}
+	mtus := make([]int, 0)
+	for _, name := range strings.Split(uplinks, ",") {
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return 0, errors.New("configured uplinks contain an empty interface name")
+		}
+		iface, err := net.InterfaceByName(name)
+		if err != nil {
+			return 0, fmt.Errorf("inspect uplink %q: %w", name, err)
+		}
+		mtus = append(mtus, iface.MTU)
+	}
+
+	return minimumMTU(mtus)
+}
+
+func minimumMTU(mtus []int) (int, error) {
+	if len(mtus) == 0 {
+		return 0, errors.New("no uplink MTUs are configured")
+	}
+	minimum := mtus[0]
+	if minimum < 576 || minimum > 65535 {
+		return 0, errors.New("uplink MTU is outside the supported IPv4 range")
+	}
+	for _, mtu := range mtus[1:] {
+		if mtu < 576 || mtu > 65535 {
+			return 0, errors.New("uplink MTU is outside the supported IPv4 range")
+		}
+		if mtu < minimum {
+			minimum = mtu
+		}
+	}
+
+	return minimum, nil
 }
 
 func inspectDNSNetwork(ctx context.Context, engine, name string) (dockerNetwork, error) {

@@ -77,7 +77,7 @@ func TestDockerManagedDNSDaemonRestart(t *testing.T) {
 			}
 		}
 	})
-	address, err := ensureDNSNetwork(ctx, "docker", project, network, bridge, false)
+	address, err := ensureDNSNetwork(ctx, "docker", project, network, bridge, false, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -271,7 +271,7 @@ volumes:
 	run("docker", "compose", "-p", project, "-f", base, "up", "-d", "wordpress")
 	run("docker", "compose", "-p", project, "-f", base, "up", "-d", "mariadb")
 	run("docker", "exec", wordpress, "sh", "-c", "echo retained > /data/marker")
-	address, err := ensureDNSNetwork(ctx, "docker", project, network, bridge, true)
+	address, err := ensureDNSNetwork(ctx, "docker", project, network, bridge, true, "")
 	if err != nil {
 		t.Fatal(err)
 	}

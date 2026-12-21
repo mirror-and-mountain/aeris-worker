@@ -33,6 +33,18 @@ func TestDNSAddressRangeReservesProxyOutsideDynamicPool(t *testing.T) {
 	}
 }
 
+func TestMinimumMTUUsesTheSmallestConfiguredUplink(t *testing.T) {
+	mtu, err := minimumMTU([]int{1500, 1430, 9000})
+	if err != nil || mtu != 1430 {
+		t.Fatalf("minimumMTU returned %d, %v; want 1430", mtu, err)
+	}
+	for _, invalid := range [][]int{nil, {575}, {1500, 575}, {65536}} {
+		if _, err := minimumMTU(invalid); err == nil {
+			t.Fatalf("minimumMTU accepted invalid MTUs %v", invalid)
+		}
+	}
+}
+
 func TestWriteDNSResolverPublishesPrivateSiteResolver(t *testing.T) {
 	root := t.TempDir()
 	if err := os.Chmod(root, 0700); err != nil {

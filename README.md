@@ -29,6 +29,8 @@ host capacity and worker readiness. Resource defaults must be present in
 `--network-protected-subnets`, `--site-id-start` and `--site-id-end` values;
 the installer does not guess network isolation or host UID/GID reservations.
 Include every non-public routed network in the protected subnet list.
+New DNS-managed site networks inherit the smallest MTU among the configured
+uplinks to avoid path-MTU black holes on tunneled or overlay networks.
 Provisioning bundles may also include the snapshotted runtime version and
 immutable image digest. Before the worker API starts, the service retains and
 validates that release as the default for new environments. A conflicting
