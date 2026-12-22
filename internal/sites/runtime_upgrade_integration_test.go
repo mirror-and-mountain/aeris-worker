@@ -48,8 +48,6 @@ func (r *runtimeSmokeRunner) environment(env []string) []string {
 			result[i] = "AERIS_RUNTIME_DOCKERFILE=" + r.dockerfile
 		case strings.HasPrefix(value, "AERIS_WORDPRESS_IMAGE="):
 			result[i] = "AERIS_WORDPRESS_IMAGE=" + image
-		case strings.HasPrefix(value, "AERIS_DEV_TOOLS_IMAGE="):
-			result[i] = "AERIS_DEV_TOOLS_IMAGE=" + devImage
 		case strings.HasPrefix(value, "AERIS_SETUP_IMAGE=") && r.setupImage != "":
 			result[i] = "AERIS_SETUP_IMAGE=" + setupImage
 		}

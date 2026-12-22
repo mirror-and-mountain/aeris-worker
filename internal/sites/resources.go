@@ -157,7 +157,6 @@ type ResourceAllocation struct {
 	Database  ServiceLimit `json:"database"`
 	Setup     ServiceLimit `json:"setup"`
 	SSH       ServiceLimit `json:"ssh"`
-	DevTools  ServiceLimit `json:"dev_tools"`
 	Editor    ServiceLimit `json:"editor"`
 	TestDB    ServiceLimit `json:"test_db"`
 	DiskMB    int64        `json:"disk_mb"`
@@ -193,7 +192,6 @@ func DefaultAllocation(environment string) ResourceAllocation {
 	if environment == "" || environment == "development" {
 		// VS Code Remote runs in the development SSH sidecar.
 		a.SSH = ServiceLimit{250, 512}
-		a.DevTools = ServiceLimit{500, 512}
 		a.Editor = ServiceLimit{500, 512}
 		a.TestDB = ServiceLimit{250, 256}
 	}
@@ -206,8 +204,8 @@ func (a ResourceAllocation) total(environment string) (ServiceLimit, error) {
 	}
 	limits := []ServiceLimit{a.WordPress, a.Database, a.Setup, a.SSH}
 	if environment == "" || environment == "development" {
-		limits = append(limits, a.DevTools, a.Editor, a.TestDB)
-	} else if a.DevTools != (ServiceLimit{}) || a.Editor != (ServiceLimit{}) || a.TestDB != (ServiceLimit{}) {
+		limits = append(limits, a.Editor, a.TestDB)
+	} else if a.Editor != (ServiceLimit{}) || a.TestDB != (ServiceLimit{}) {
 		return ServiceLimit{}, fmt.Errorf("%w: development-only services cannot be allocated outside development", ErrInvalid)
 	}
 	var result ServiceLimit
@@ -272,10 +270,7 @@ func reservationCredit(rec record) (ReservationCredit, error) {
 	if err != nil {
 		return ReservationCredit{}, err
 	}
-	stopped := environment != "production" && rec.ConfirmedStopped && (rec.Status == "stopped" || rec.Status == "removed")
-	if stopped {
-		total = ServiceLimit{}
-	} else if rec.DNSProxyEnabled {
+	if rec.DNSProxyEnabled {
 		total.CPUMillis += dnsProxyResourceLimit.CPUMillis
 		total.MemoryMB += dnsProxyResourceLimit.MemoryMB
 	}

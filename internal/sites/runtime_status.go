@@ -62,9 +62,9 @@ func (m *Manager) inspectRuntimeLocked(rec record, persist bool) (Site, error) {
 		}
 		return Site{}, fmt.Errorf("decode site %s runtime: %w", rec.Slug, err)
 	}
-	required := map[string]bool{"wordpress": false, "mariadb": false, "dev-tools": false}
+	required := map[string]bool{"wordpress": false, "mariadb": false, "test-db": false}
 	if rec.Environment != "" && rec.Environment != "development" {
-		delete(required, "dev-tools")
+		delete(required, "test-db")
 	}
 	if rec.DNSProxyEnabled {
 		required["dns-proxy"] = false

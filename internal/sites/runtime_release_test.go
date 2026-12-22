@@ -75,7 +75,7 @@ func TestInspectRuntimeReleaseRetainsVerifiedTemplatesWithoutCreatingASite(t *te
 		templates["templates/"+name] = content
 	}
 	templates["templates/compose.yaml"] = []byte("${AERIS_WORDPRESS_IMAGE ${AERIS_MARIADB_IMAGE ${AERIS_RUNTIME_DOCKERFILE")
-	templates["templates/compose.dev.yaml"] = []byte("${AERIS_DEV_TOOLS_IMAGE ${AERIS_MARIADB_IMAGE ${AERIS_RUNTIME_DOCKERFILE")
+	templates["templates/compose.dev.yaml"] = []byte("test-db: ${AERIS_MARIADB_IMAGE")
 	templates["templates/compose.setup.yaml"] = []byte("${AERIS_SETUP_IMAGE ${AERIS_RUNTIME_DOCKERFILE")
 	templates["templates/compose.ssh.yaml"] = []byte("${AERIS_SSH_IMAGE ${AERIS_RUNTIME_DOCKERFILE")
 	templates["templates/compose.editor.yaml"] = []byte("${AERIS_EDITOR_IMAGE ${AERIS_RUNTIME_DOCKERFILE")

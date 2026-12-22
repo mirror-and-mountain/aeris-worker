@@ -12,7 +12,7 @@ import (
 	"testing"
 )
 
-func TestReservationsReleaseOnlyConfirmedNonproduction(t *testing.T) {
+func TestReservationsRetainCapacityWhenNonproductionStopped(t *testing.T) {
 	runner := &fakeRunner{}
 	m := newTestManager(t, runner)
 	req := validRequest(t)
@@ -26,11 +26,13 @@ func TestReservationsReleaseOnlyConfirmedNonproduction(t *testing.T) {
 		t.Fatalf("initial environment reservation: %#v %v", status, err)
 	}
 	stopped, err := m.Operate(req.Slug, "stop")
-	if err != nil || stopped.ReservedResources == nil || stopped.ReservedResources.CPUMillis != 0 || stopped.ReservedResources.MemoryMB != 0 {
+	if err != nil || stopped.ReservedResources == nil ||
+		stopped.ReservedResources.CPUMillis != allocation.CPUMillis ||
+		stopped.ReservedResources.MemoryMB != allocation.MemoryMB {
 		t.Fatalf("stopped credit: %#v %v", stopped, err)
 	}
 	status, err = m.ResourceStatus()
-	if err != nil || status.Reserved != (ServiceLimit{}) {
+	if err != nil || status.Reserved != allocation {
 		t.Fatalf("stopped reservation: %#v %v", status, err)
 	}
 	m.hostBudget = allocation
@@ -121,12 +123,12 @@ func TestStopRetainsCapacityWhenSidecarRemains(t *testing.T) {
 	}
 }
 
-func TestConcurrentRestartsCannotDoubleAdmit(t *testing.T) {
+func TestConcurrentRestartsKeepTheirExistingReservations(t *testing.T) {
 	runner := &fakeRunner{}
 	m := newTestManager(t, runner)
 	allocation := DefaultAllocation("staging")
 	total, _ := allocation.total("staging")
-	m.hostBudget = total
+	m.hostBudget = ServiceLimit{CPUMillis: 2 * total.CPUMillis, MemoryMB: 2 * total.MemoryMB}
 	for _, slug := range []string{"first", "second"} {
 		if err := os.Mkdir(filepath.Join(m.root, slug), 0700); err != nil {
 			t.Fatal(err)
@@ -143,8 +145,12 @@ func TestConcurrentRestartsCannotDoubleAdmit(t *testing.T) {
 		go func(i int, slug string) { defer wg.Done(); _, errs[i] = m.Operate(slug, "start") }(i, slug)
 	}
 	wg.Wait()
-	if !((errs[0] == nil && errors.Is(errs[1], ErrConflict)) || (errs[1] == nil && errors.Is(errs[0], ErrConflict))) {
-		t.Fatalf("restart admissions: %v", errs)
+	if errs[0] != nil || errs[1] != nil {
+		t.Fatalf("restart existing reservations: %v", errs)
+	}
+	status, err := m.ResourceStatus()
+	if err != nil || status.Reserved != m.hostBudget {
+		t.Fatalf("concurrent restart reservations: %#v %v", status, err)
 	}
 }
 
@@ -211,10 +217,7 @@ func TestStoppedResizeUsesOnlyRetainedCredit(t *testing.T) {
 			if site.SizeID != "" {
 				t.Fatalf("resize retained an unverified hosting size: %q", site.SizeID)
 			}
-			want := int64(0)
-			if environment == "production" {
-				want = old.MemoryMB + 1
-			}
+			want := old.MemoryMB + 1
 			if site.ReservedResources == nil || site.ReservedResources.MemoryMB != want {
 				t.Fatalf("credit: %#v", site.ReservedResources)
 			}
@@ -244,17 +247,14 @@ func TestManagedDNSResizeReportsOverheadAndUsesExactCapacity(t *testing.T) {
 				if err != nil || site.ResourceOverhead == nil || *site.ResourceOverhead != overhead {
 					t.Fatalf("reported overhead: %#v %v", site.ResourceOverhead, err)
 				}
-				wantCredit := ReservationCredit{}
-				if environment == "production" {
-					total, _ := rec.Resources.total(environment)
-					wantCredit = ReservationCredit{total.CPUMillis + overhead.CPUMillis, total.MemoryMB + overhead.MemoryMB, 0}
-				}
+				total, _ := rec.Resources.total(environment)
+				wantCredit := ReservationCredit{total.CPUMillis + overhead.CPUMillis, total.MemoryMB + overhead.MemoryMB, 0}
 				if site.ReservedResources == nil || *site.ReservedResources != wantCredit {
 					t.Fatalf("retained credit: %#v, want %#v", site.ReservedResources, wantCredit)
 				}
 				next := rec.Resources
 				next.SSH.MemoryMB = 1024
-				total, _ := next.total(environment)
+				total, _ = next.total(environment)
 				m.hostBudget = ServiceLimit{total.CPUMillis + overhead.CPUMillis, total.MemoryMB + overhead.MemoryMB - 1}
 				if _, err := m.UpdateResources(rec.Slug, next); !errors.Is(err, ErrInsufficientResources) {
 					t.Fatalf("over-budget resize: %v", err)

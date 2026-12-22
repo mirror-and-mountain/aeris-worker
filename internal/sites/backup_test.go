@@ -116,7 +116,7 @@ func TestMigrationBackupKeepsWritersStopped(t *testing.T) {
 	commands := strings.Join(runner.commands, "\n")
 	if err != nil || readErr != nil || status.State != "succeeded" || !status.KeepStopped || rec.Status != "stopped" ||
 		!strings.Contains(commands, "rm -s -f ssh") || !strings.Contains(commands, "stop wordpress") ||
-		strings.Contains(commands, "up -d --no-deps wordpress") || strings.Contains(commands, "dev-tools") || strings.Contains(commands, "--force-recreate ssh") {
+		strings.Contains(commands, "up -d --no-deps wordpress") || strings.Contains(commands, "test-db") || strings.Contains(commands, "--force-recreate ssh") {
 		t.Fatalf("migration backup was not frozen: %#v %#v %s %v %v", status, rec, commands, err, readErr)
 	}
 	retry, err := m.StartBackupWithOptions("example", id, true)
@@ -149,7 +149,8 @@ func TestStoppedBackupTemporarilyReservesCapacity(t *testing.T) {
 	m.jobs.Wait()
 	outcome, err := m.BackupStatus("example", id)
 	status, statusErr := m.ResourceStatus()
-	if err != nil || statusErr != nil || outcome.State != "succeeded" || status.Reserved != (ServiceLimit{}) ||
+	total, _ := rec.Resources.total("staging")
+	if err != nil || statusErr != nil || outcome.State != "succeeded" || status.Reserved != total ||
 		!strings.Contains(strings.Join(runner.commands, "\n"), "up -d --wait mariadb") ||
 		strings.Contains(strings.Join(runner.commands, "\n"), "up -d --build") {
 		t.Fatalf("stopped backup: %#v %#v %v %v", outcome, status, err, statusErr)
@@ -219,7 +220,7 @@ func TestBackupPausesWritersExportsAndResumes(t *testing.T) {
 	stop := strings.Index(commands, "stop wordpress")
 	export := strings.Index(commands, "mariadb-dump")
 	resume := strings.Index(commands, "up -d --no-deps wordpress")
-	if stop < 0 || export <= stop || resume <= export || strings.Contains(commands, "dev-tools") {
+	if stop < 0 || export <= stop || resume <= export || strings.Contains(commands, "test-db") {
 		t.Fatalf("unexpected command order: %s", commands)
 	}
 	if !strings.Contains(commands, "--routines --triggers --events") {

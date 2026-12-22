@@ -184,7 +184,7 @@ func TestPortalBundleInstallAndMutualTLSWorker(t *testing.T) {
 	unit := sites.ServiceLimit{CPUMillis: 10, MemoryMB: 16}
 	production := sites.ResourceAllocation{WordPress: unit, Database: unit, Setup: unit, SSH: unit}
 	development := sites.ResourceAllocation{WordPress: unit, Database: unit, Setup: unit, SSH: unit,
-		DevTools: unit, Editor: unit, TestDB: unit}
+		Editor: unit, TestDB: unit}
 	policy, err := json.Marshal(sites.HostingSizePolicy{
 		"production": {
 			"basic": {MaxEnvironments: 1, Resources: production},

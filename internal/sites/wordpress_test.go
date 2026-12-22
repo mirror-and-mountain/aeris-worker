@@ -123,7 +123,7 @@ func TestRefreshWordPressInformation(t *testing.T) {
 	if err != nil || refreshed.Title != "Updated title" || refreshed.URL != "https://site.example.test" || refreshed.Slug != req.Slug {
 		t.Fatalf("refresh = %#v, %v", refreshed, err)
 	}
-	if !runner.deadline || !contains(runner.args, "wordpress") || contains(runner.args, "dev-tools") || !contains(runner.args, "--path=/var/www/html/public") || !contains(runner.args, "--skip-plugins") || !contains(runner.args, "--skip-themes") {
+	if !runner.deadline || !contains(runner.args, "wordpress") || contains(runner.args, "test-db") || !contains(runner.args, "--path=/var/www/html/public") || !contains(runner.args, "--skip-plugins") || !contains(runner.args, "--skip-themes") {
 		t.Fatalf("unexpected WordPress command or timeout: %v", runner.args)
 	}
 	stored, err := m.Get(req.Slug)

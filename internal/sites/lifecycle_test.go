@@ -17,7 +17,7 @@ func TestRuntimeServiceSelection(t *testing.T) {
 		{"", true}, {"development", true}, {"staging", false}, {"production", false},
 	} {
 		args := runtimeServices(record{Site: Site{Environment: tc.environment}}, "stop")
-		if !contains(args, "wordpress") || contains(args, "dev-tools") != tc.development {
+		if !contains(args, "wordpress") || contains(args, "test-db") != tc.development {
 			t.Fatalf("runtime services for %q: %v", tc.environment, args)
 		}
 	}

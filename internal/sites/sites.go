@@ -1363,7 +1363,6 @@ func (m *Manager) environment(rec record, req Request) []string {
 		"SITE_ADMIN_USER": req.AdminUser, "SITE_ADMIN_EMAIL": req.AdminEmail, "SITE_ADMIN_PASSWORD": req.AdminPassword,
 		"AERIS_RUNTIME_DOCKERFILE": "Dockerfile",
 		"AERIS_WORDPRESS_IMAGE":    "aeris-site-runtime:" + uid + "-" + gid,
-		"AERIS_DEV_TOOLS_IMAGE":    "aeris-site-dev-tools:" + uid + "-" + gid,
 		"AERIS_SETUP_IMAGE":        "aeris-site-setup:" + uid + "-" + gid,
 		"AERIS_SSH_IMAGE":          "aeris-site-ssh:" + uid + "-" + gid,
 		"AERIS_EDITOR_IMAGE":       "aeris-site-editor:4.146.0-" + uid + "-" + gid,
@@ -1380,7 +1379,6 @@ func (m *Manager) environment(rec record, req Request) []string {
 		suffix := runtimeImageSuffix(rec, uid, gid)
 		values["AERIS_RUNTIME_DOCKERFILE"] = "Dockerfile.aeris-runtime"
 		values["AERIS_WORDPRESS_IMAGE"] = "aeris-site-runtime" + suffix
-		values["AERIS_DEV_TOOLS_IMAGE"] = "aeris-site-dev-tools" + suffix
 		values["AERIS_SETUP_IMAGE"] = "aeris-site-setup" + suffix
 		values["AERIS_SSH_IMAGE"] = "aeris-site-ssh" + suffix
 		values["AERIS_EDITOR_IMAGE"] = "aeris-site-editor" + suffix
@@ -1401,7 +1399,7 @@ func (m *Manager) environment(rec record, req Request) []string {
 	_, resourceError := resources.total(rec.Environment)
 	for name, limit := range map[string]ServiceLimit{
 		"WORDPRESS": resources.WordPress, "DATABASE": resources.Database, "SETUP": resources.Setup,
-		"SSH": resources.SSH, "DEV_TOOLS": resources.DevTools, "EDITOR": resources.Editor, "TEST_DB": resources.TestDB,
+		"SSH": resources.SSH, "EDITOR": resources.Editor, "TEST_DB": resources.TestDB,
 	} {
 		if resourceError != nil {
 			values["AERIS_"+name+"_CPUS"] = "invalid"

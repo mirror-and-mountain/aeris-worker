@@ -171,7 +171,7 @@ func TestRestorePreservesDestinationAndImportsPrefix(t *testing.T) {
 	}
 	commands := strings.Join(runner.commands, "\n")
 	if len(runner.inputs) != 2 || !strings.Contains(runner.inputs[0], "DROP DATABASE") || runner.inputs[1] != "CREATE TABLE custom_posts (id INT);" ||
-		strings.Contains(commands, "dev-tools") ||
+		strings.Contains(commands, "test-db") ||
 		!strings.Contains(commands, "search-replace https://source.example https://destination.example --all-tables-with-prefix --skip-columns=guid --precise") ||
 		!strings.Contains(commands, "option update home https://destination.example") || !strings.Contains(commands, "option update siteurl https://destination.example") {
 		t.Fatalf("incorrect import or rewrite: %q\n%s", runner.inputs, commands)
@@ -464,11 +464,7 @@ func TestRestoreKeepStoppedReservesDuringWorkAndProtectsProduction(t *testing.T)
 			m.jobs.Wait()
 			outcome, err := m.RestoreStatus("example", req.OperationID)
 			status, statusErr := m.ResourceStatus()
-			want := ServiceLimit{}
-			if environment == "production" {
-				want = total
-			}
-			if err != nil || statusErr != nil || outcome.State != "succeeded" || status.Reserved != want {
+			if err != nil || statusErr != nil || outcome.State != "succeeded" || status.Reserved != total {
 				t.Fatalf("restore outcome: %#v %#v %v %v", outcome, status, err, statusErr)
 			}
 		})
@@ -605,7 +601,9 @@ func TestRestoreStoppedChildUnderStoppedRoot(t *testing.T) {
 	rec, readErr := m.readRecord("example-dev")
 	status, statusErr := m.ResourceStatus()
 	production, _ := root.Resources.total("production")
-	if err != nil || readErr != nil || statusErr != nil || outcome.State != "succeeded" || !rec.ConfirmedStopped || status.Reserved != production {
+	development, _ := rec.Resources.total("development")
+	want := ServiceLimit{CPUMillis: production.CPUMillis + development.CPUMillis, MemoryMB: production.MemoryMB + development.MemoryMB}
+	if err != nil || readErr != nil || statusErr != nil || outcome.State != "succeeded" || !rec.ConfirmedStopped || status.Reserved != want {
 		t.Fatalf("stopped restore: %#v %#v %#v %v %v %v", outcome, rec, status, err, readErr, statusErr)
 	}
 }

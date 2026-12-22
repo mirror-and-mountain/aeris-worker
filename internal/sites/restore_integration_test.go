@@ -123,7 +123,6 @@ func TestDockerRestoreSmoke(t *testing.T) {
 	allocation := DefaultAllocation("development")
 	allocation.Setup = ServiceLimit{250, 256}
 	allocation.SSH = ServiceLimit{100, 64}
-	allocation.DevTools = ServiceLimit{250, 128}
 	allocation.Editor = ServiceLimit{100, 64}
 	allocation.TestDB = ServiceLimit{100, 128}
 	m.hostingSizePolicy = HostingSizePolicy{"development": {

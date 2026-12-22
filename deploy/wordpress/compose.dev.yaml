@@ -1,50 +1,14 @@
 services:
-  dev-tools:
-    runtime: ${AERIS_CONTAINER_RUNTIME:-runc}
-    cpus: ${AERIS_DEV_TOOLS_CPUS:?Set AERIS_DEV_TOOLS_CPUS}
-    mem_limit: ${AERIS_DEV_TOOLS_MEMORY:?Set AERIS_DEV_TOOLS_MEMORY}
-    image: ${AERIS_DEV_TOOLS_IMAGE:-aeris-site-dev-tools:${SITE_UID:-33}-${SITE_GID:-33}}
-    profiles: ["development"]
-    build:
-      context: .
-      dockerfile: ${AERIS_RUNTIME_DOCKERFILE:-Dockerfile}
-      target: development-tools
-      args:
-        WWW_UID: ${SITE_UID:-33}
-        WWW_GID: ${SITE_GID:-33}
-    entrypoint: ["sleep", "infinity"]
-    restart: unless-stopped
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    environment:
-      MEROS_ENVIRONMENT: ${SITE_ENVIRONMENT:-development}
-      AERIS_MANAGED: "true"
-      AERIS_ENVIRONMENT_TYPE: ${AERIS_ENVIRONMENT_TYPE:-dev}
-      AERIS_DEMO_LIFETIME_SECONDS: ${AERIS_DEMO_LIFETIME_SECONDS:-}
-      AERIS_DEMO_STARTED_AT: ${AERIS_DEMO_STARTED_AT:-}
-      AERIS_DEMO_EXPIRES_AT: ${AERIS_DEMO_EXPIRES_AT:-}
-      WP_TESTS_DIR: /home/www-data/meros-testing/wordpress-develop/tests/phpunit
-      WP_TESTS_ROOT: /home/www-data/meros-testing/wordpress-develop/src
-      MEROS_TEST_DB_NAME: meros_tests
-      MEROS_TEST_DB_HOST: test-db
-      MEROS_TEST_DB_USER: root
-      MEROS_TEST_DB_PASSWORD: ""
-    volumes:
-      - type: bind
-        source: ${SITE_FILES_PATH:?Set SITE_FILES_PATH to the WordPress site-files directory}
-        target: /var/www/html
-
   test-db:
     runtime: ${AERIS_CONTAINER_RUNTIME:-runc}
     cpus: ${AERIS_TEST_DB_CPUS:?Set AERIS_TEST_DB_CPUS}
     mem_limit: ${AERIS_TEST_DB_MEMORY:?Set AERIS_TEST_DB_MEMORY}
     image: ${AERIS_MARIADB_IMAGE:-mariadb:10.11}
-    profiles: ["testing"]
+    profiles: ["development"]
     environment:
       MARIADB_DATABASE: meros_tests
       MARIADB_ALLOW_EMPTY_ROOT_PASSWORD: "1"
+    restart: unless-stopped
     tmpfs:
       - /var/lib/mysql
     healthcheck:

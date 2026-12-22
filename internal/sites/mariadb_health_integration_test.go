@@ -25,11 +25,10 @@ func TestDockerMariaDBSlowStartup(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd := exec.Command("docker", "compose", "-f", filepath.Join(templates, "compose.yaml"),
-		"-f", filepath.Join(templates, "compose.dev.yaml"), "--profile", "testing", "config", "--format", "json")
+		"-f", filepath.Join(templates, "compose.dev.yaml"), "--profile", "development", "config", "--format", "json")
 	cmd.Env = append(os.Environ(),
 		"AERIS_WORDPRESS_CPUS=1", "AERIS_WORDPRESS_MEMORY=512m",
 		"AERIS_DATABASE_CPUS=0.1", "AERIS_DATABASE_MEMORY=256m",
-		"AERIS_DEV_TOOLS_CPUS=1", "AERIS_DEV_TOOLS_MEMORY=512m",
 		"AERIS_TEST_DB_CPUS=0.1", "AERIS_TEST_DB_MEMORY=256m",
 		"MARIADB_ROOT_PASSWORD=fixture", "MARIADB_PASSWORD=fixture",
 		"SITE_FILES_PATH="+t.TempDir(), "AERIS_NETWORK_NAME=aeris-health-test",

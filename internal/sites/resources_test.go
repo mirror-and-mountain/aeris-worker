@@ -489,7 +489,7 @@ func TestResourceEnvironmentIncludesEveryServiceLimit(t *testing.T) {
 		"AERIS_WORDPRESS_CPUS=0.500", "AERIS_WORDPRESS_MEMORY=512m",
 		"AERIS_DATABASE_CPUS=0.500", "AERIS_DATABASE_MEMORY=512m",
 		"AERIS_SETUP_CPUS=0.500", "AERIS_SSH_CPUS=0.250",
-		"AERIS_DEV_TOOLS_CPUS=0.500", "AERIS_EDITOR_CPUS=0.500", "AERIS_TEST_DB_CPUS=0.250",
+		"AERIS_EDITOR_CPUS=0.500", "AERIS_TEST_DB_CPUS=0.250",
 	} {
 		if !contains(env, entry) {
 			t.Errorf("missing limit %s", entry)
@@ -519,7 +519,11 @@ func TestResourceEditRequiresStoppedCapacityAndKeepsReservation(t *testing.T) {
 		t.Fatal(err)
 	}
 	status, err := m.ResourceStatus()
-	if err != nil || status.Reserved != (ServiceLimit{}) || status.Remaining != m.hostBudget {
+	decreased, _ := decrease.total(rec.Environment)
+	if err != nil || status.Reserved != decreased || status.Remaining != (ServiceLimit{
+		CPUMillis: m.hostBudget.CPUMillis - decreased.CPUMillis,
+		MemoryMB:  m.hostBudget.MemoryMB - decreased.MemoryMB,
+	}) {
 		t.Fatalf("wrong reservation after edit: %#v %v", status, err)
 	}
 	runner.output = `[{"Service":"wordpress","State":"running"},{"Service":"mariadb","State":"running"}]`

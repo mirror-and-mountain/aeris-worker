@@ -35,7 +35,6 @@ func TestDockerAddressSmoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	image := "aeris-address-smoke-" + suffix + ":test"
-	devImage := "aeris-address-smoke-dev-" + suffix + ":test"
 	setupImage := "aeris-address-smoke-setup-" + suffix + ":test"
 	port, err := choosePort(nil)
 	if err != nil {
@@ -58,7 +57,6 @@ func TestDockerAddressSmoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	imageBuilt := false
-	devImageBuilt := false
 	setupImageBuilt := false
 	t.Cleanup(func() {
 		if err := m.Purge(rec.Slug, rec.Slug); err != nil {
@@ -70,11 +68,6 @@ func TestDockerAddressSmoke(t *testing.T) {
 		if imageBuilt {
 			if output, err := exec.Command("docker", "image", "rm", image).CombinedOutput(); err != nil {
 				t.Errorf("remove disposable runtime image: %v: %s", err, output)
-			}
-		}
-		if devImageBuilt {
-			if output, err := exec.Command("docker", "image", "rm", devImage).CombinedOutput(); err != nil {
-				t.Errorf("remove disposable development image: %v: %s", err, output)
 			}
 		}
 		if setupImageBuilt {
@@ -92,8 +85,6 @@ func TestDockerAddressSmoke(t *testing.T) {
 		for i, value := range env {
 			if strings.HasPrefix(value, "AERIS_WORDPRESS_IMAGE=") {
 				env[i] = "AERIS_WORDPRESS_IMAGE=" + image
-			} else if strings.HasPrefix(value, "AERIS_DEV_TOOLS_IMAGE=") {
-				env[i] = "AERIS_DEV_TOOLS_IMAGE=" + devImage
 			} else if strings.HasPrefix(value, "AERIS_SETUP_IMAGE=") {
 				env[i] = "AERIS_SETUP_IMAGE=" + setupImage
 			}
@@ -115,10 +106,6 @@ func TestDockerAddressSmoke(t *testing.T) {
 	if err := run(m.siteFilesOwnershipArgs(rec, "/var/www/html", false)...); err != nil {
 		t.Fatalf("prepare site file ownership with restricted capabilities: %v", err)
 	}
-	if err := run("build", "dev-tools"); err != nil {
-		t.Fatal(err)
-	}
-	devImageBuilt = true
 	if err := run("build", "setup"); err != nil {
 		t.Fatal(err)
 	}
@@ -144,10 +131,7 @@ func TestDockerAddressSmoke(t *testing.T) {
 	if err := run("up", "-d", "--no-deps", "wordpress"); err != nil {
 		t.Fatal(err)
 	}
-	if err := run("up", "-d", "--no-deps", "dev-tools"); err != nil {
-		t.Fatal(err)
-	}
-	for _, service := range []string{"wordpress", "dev-tools"} {
+	for _, service := range []string{"wordpress"} {
 		if err := run("exec", "-T", service, "sh", "-c",
 			`test "$(awk '/^CapEff:/ {print $2}' /proc/self/status)" = 0000000000000000 && test "$(awk '/^CapBnd:/ {print $2}' /proc/self/status)" = 0000000000000000 && grep -Eq '^NoNewPrivs:[[:space:]]+1$' /proc/self/status`); err != nil {
 			t.Fatalf("%s privilege restrictions not applied: %v", service, err)

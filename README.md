@@ -185,6 +185,15 @@ If disk quotas are enabled, run configuration with the same `AERIS_XFS_*` and
 Configuration does not restart the worker automatically; a failed change
 leaves it stopped and does not replace the saved configuration.
 
+### Development testing database
+
+Development environments always run a disposable `test-db` MariaDB service on
+tmpfs, so its data is lost whenever it restarts. Meros integration tests can be
+run from SSH or the browser editor with `bash .devcontainer/setup-tests.sh`
+followed by `bash .devcontainer/test.sh integration`; the scripts default to
+host `test-db`. Staging and production do not run it. Development environments
+have no separate development-tools container.
+
 ### SSH access and browser editor
 
 Native SSH is opt-in per environment (development, staging or production) and

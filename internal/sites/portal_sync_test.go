@@ -36,7 +36,7 @@ func (r *nativeSyncRunner) Run(ctx context.Context, engine string, args, env []s
 		return nil
 	}
 	if contains(args, "db") && contains(args, "tables") {
-		if !contains(args, "wordpress") || contains(args, "dev-tools") {
+		if !contains(args, "wordpress") || contains(args, "test-db") {
 			return errors.New("table inspection must use the WordPress runtime")
 		}
 		r.mu.Lock()
@@ -49,7 +49,7 @@ func (r *nativeSyncRunner) Run(ctx context.Context, engine string, args, env []s
 		return err
 	}
 	if contains(args, "config") && contains(args, "table_prefix") {
-		if !contains(args, "wordpress") || contains(args, "dev-tools") {
+		if !contains(args, "wordpress") || contains(args, "test-db") {
 			return errors.New("prefix inspection must use the WordPress runtime")
 		}
 		_, err := io.WriteString(output, "wp_\n")
@@ -229,7 +229,7 @@ func TestNativeEnvironmentSyncCopiesOnlySelectedThemeAndIsIdempotent(t *testing.
 		return values
 	}(), "\n")
 	if !strings.Contains(commands, " stop ") || !strings.Contains(commands, "chown") ||
-		!strings.Contains(commands, " up -d --no-deps wordpress") || strings.Contains(commands, "dev-tools") || strings.Contains(commands, "ssh") {
+		!strings.Contains(commands, " up -d --no-deps wordpress") || strings.Contains(commands, "test-db") || strings.Contains(commands, "ssh") {
 		t.Fatalf("file-only sync invoked an unexpected command: %v", runner.args)
 	}
 }

@@ -369,7 +369,7 @@ func (m *Manager) runLifecycle(rec record, operation []string) error {
 func runtimeServices(rec record, args ...string) []string {
 	args = append(args, "wordpress")
 	if rec.Environment == "" || rec.Environment == "development" {
-		args = append(args, "dev-tools")
+		args = append(args, "test-db")
 	}
 	return args
 }
