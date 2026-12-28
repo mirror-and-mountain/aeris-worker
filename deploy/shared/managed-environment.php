@@ -29,3 +29,7 @@ if ($aerisEnvironmentType === 'demo') {
     unset($aerisDemoLifetime, $aerisDemoStarted, $aerisDemoExpires);
 }
 unset($aerisEnvironmentType);
+
+if (is_file('/opt/aeris/app-prepend.php')) {
+    require '/opt/aeris/app-prepend.php';
+}

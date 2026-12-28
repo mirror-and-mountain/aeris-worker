@@ -63,6 +63,19 @@ Runtime images built on serversideup/php can run start-up hooks from
 `/etc/entrypoint.d/`. Hooks are sourced, so they must not call `exit`; Laravel
 uses one to keep `public/storage` a relative link.
 
+Every PHP request and CLI command first runs the shared
+`/opt/aeris/managed-environment.php`, which then requires
+`/opt/aeris/app-prepend.php` when the app's runtime stage installs one. Meros
+uses it to add the analytics tracker to `wp_head`.
+
+## Analytics
+
+Production environments receive `AERIS_ANALYTICS_SCRIPT_URL` and
+`AERIS_ANALYTICS_WEBSITE_ID` when the portal enables analytics through
+`PUT /v1/sites/{slug}/analytics`; both are empty everywhere else. Apps decide
+how to use them: Meros injects the tracker automatically, Laravel apps opt in
+with the snippet in `apps/laravel/README.md`.
+
 ## Images
 
 Published images are named by role. Roles shared by every app have no app

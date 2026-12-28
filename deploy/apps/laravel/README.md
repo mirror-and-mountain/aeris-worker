@@ -34,3 +34,21 @@ See `deploy/README.md` for the app template contract.
 - New environments copy the root's code, skipping `vendor`, `node_modules`,
   `storage`, `bootstrap/cache`, `public/storage`, `public/hot`, `.git` and
   `.env*`, then run setup against a fresh database.
+- Analytics is opt-in. When the portal enables it, production environments
+  receive `AERIS_ANALYTICS_SCRIPT_URL` and `AERIS_ANALYTICS_WEBSITE_ID`
+  (empty elsewhere). Add them to `config/services.php`:
+
+  ```php
+  'aeris_analytics' => [
+      'script_url' => env('AERIS_ANALYTICS_SCRIPT_URL'),
+      'website_id' => env('AERIS_ANALYTICS_WEBSITE_ID'),
+  ],
+  ```
+
+  then add the tracker to the layout's `<head>`:
+
+  ```blade
+  @if (config('services.aeris_analytics.script_url') && config('services.aeris_analytics.website_id'))
+      <script defer src="{{ config('services.aeris_analytics.script_url') }}" data-website-id="{{ config('services.aeris_analytics.website_id') }}"></script>
+  @endif
+  ```

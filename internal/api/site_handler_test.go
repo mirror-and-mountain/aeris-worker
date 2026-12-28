@@ -272,3 +272,45 @@ func TestWordPressAdministratorRequiresAuthenticationAndStrictJSON(t *testing.T)
 		}
 	}
 }
+
+type analyticsSites struct {
+	*fakeSites
+	slug      string
+	analytics sites.Analytics
+}
+
+func (s *analyticsSites) UpdateAnalytics(slug string, analytics sites.Analytics) (sites.Site, error) {
+	if err := analytics.Validate(); err != nil {
+		return sites.Site{}, err
+	}
+	s.slug, s.analytics = slug, analytics
+	return sites.Site{Application: "meros", Slug: slug, Analytics: &analytics}, nil
+}
+
+func TestAnalyticsEndpointForwardsValidRequests(t *testing.T) {
+	service := &analyticsSites{fakeSites: &fakeSites{}}
+	handler := NewHandler("test-token", service)
+	body := `{"script_url":"https://analytics.example.com/script.js","website_id":"0b0f6c6e-5d5c-4c58-9a83-2f0d8b7f7e11"}`
+	for _, test := range []struct {
+		token, body string
+		want        int
+	}{
+		{"", body, http.StatusUnauthorized},
+		{"test-token", body, http.StatusOK},
+		{"test-token", `{"script_url":"","website_id":"","extra":1}`, http.StatusBadRequest},
+		{"test-token", `{"script_url":"http://analytics.example.com/script.js","website_id":"0b0f6c6e-5d5c-4c58-9a83-2f0d8b7f7e11"}`, http.StatusBadRequest},
+	} {
+		req := httptest.NewRequest("PUT", "/v1/sites/example/analytics", strings.NewReader(test.body))
+		if test.token != "" {
+			req.Header.Set("Authorization", "Bearer "+test.token)
+		}
+		res := httptest.NewRecorder()
+		handler.ServeHTTP(res, req)
+		if res.Code != test.want {
+			t.Errorf("%s returned %d, want %d", test.body, res.Code, test.want)
+		}
+	}
+	if service.slug != "example" || service.analytics.WebsiteID != "0b0f6c6e-5d5c-4c58-9a83-2f0d8b7f7e11" {
+		t.Fatalf("analytics request was not forwarded: %#v", service)
+	}
+}

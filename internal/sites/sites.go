@@ -88,6 +88,7 @@ type Site struct {
 	RuntimeVersion    string             `json:"runtime_version,omitempty"`
 	RuntimeReference  string             `json:"runtime_reference,omitempty"`
 	MariaDBSeries     string             `json:"mariadb_series,omitempty"`
+	Analytics         *Analytics         `json:"analytics,omitempty"`
 }
 
 type record struct {
@@ -1374,6 +1375,8 @@ func (m *Manager) environment(rec record, req Request) []string {
 		"AERIS_DEMO_LIFETIME_SECONDS": "",
 		"AERIS_DEMO_STARTED_AT":       "",
 		"AERIS_DEMO_EXPIRES_AT":       "",
+		"AERIS_ANALYTICS_SCRIPT_URL":  "",
+		"AERIS_ANALYTICS_WEBSITE_ID":  "",
 		"SITE_FILES_PATH":             filepath.Join(m.root, rec.Slug, "files"),
 		"SITE_WORKSPACE_PATH":         filepath.Join(m.root, rec.Slug, "files", application.WorkspaceDir),
 		"SITE_WORKSPACE_TARGET":       workspacePath(rec),
@@ -1405,6 +1408,7 @@ func (m *Manager) environment(rec record, req Request) []string {
 			values["AERIS_DEMO_EXPIRES_AT"] = strconv.FormatInt(rec.Demo.ExpiresAt.Unix(), 10)
 		}
 	}
+	values["AERIS_ANALYTICS_SCRIPT_URL"], values["AERIS_ANALYTICS_WEBSITE_ID"] = analyticsEnvironment(rec)
 	if rec.Runtime != nil {
 		values["AERIS_RUNTIME_DOCKERFILE"] = "Dockerfile.aeris-runtime"
 		values["AERIS_DATABASE_IMAGE"] = rec.Runtime.Release.Manifest.Images["mariadb"]

@@ -92,6 +92,10 @@ type resourceService interface {
 	UpdateResources(string, sites.ResourceAllocation) (sites.Site, error)
 }
 
+type analyticsService interface {
+	UpdateAnalytics(string, sites.Analytics) (sites.Site, error)
+}
+
 type hostingSizeService interface {
 	UpdateHostingSize(string, string, sites.ResourceAllocation) (sites.Site, error)
 }
@@ -753,6 +757,26 @@ func NewHandlerWithGate(token string, service SiteService, updater WorkerUpdateS
 		site, err := resources.UpdateResources(r.PathValue("slug"), allocation)
 		if err != nil {
 			resourceAdmissionError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, site)
+	}))
+	mux.HandleFunc("PUT /v1/sites/{slug}/analytics", authorized(func(w http.ResponseWriter, r *http.Request) {
+		analytics, ok := service.(analyticsService)
+		if !ok {
+			http.Error(w, "Analytics service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		var request sites.Analytics
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&request) != nil || decoder.Decode(&struct{}{}) != io.EOF {
+			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
+			return
+		}
+		site, err := analytics.UpdateAnalytics(r.PathValue("slug"), request)
+		if err != nil {
+			siteError(w, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, site)
