@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/mirror-and-mountain/aeris-worker/internal/backup"
+	"github.com/mirror-and-mountain/aeris-worker/internal/stack"
 )
 
 // This uses only randomly named disposable Compose projects and empty test data.
@@ -56,26 +57,24 @@ func TestDockerRestoreSmoke(t *testing.T) {
 	}
 	workspace := t.TempDir()
 	templates := filepath.Join(workspace, "templates")
-	if err := os.Mkdir(templates, 0700); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{"compose.yaml", "compose.dev.yaml", "compose.setup.yaml", "setup.sh", "deny-git.conf", "managed-environment.php"} {
-		data, err := os.ReadFile(filepath.Join("..", "..", "deploy", "wordpress", name))
-		if err != nil {
-			t.Fatal(err)
+	sourceTemplates := testReleaseTemplates(t)
+	for name, file := range sourceTemplates {
+		// Run the shared Compose layers without app overlays, built from local images.
+		if strings.HasSuffix(name, ".meros.yaml") {
+			delete(sourceTemplates, name)
+			continue
 		}
-		data = bytes.ReplaceAll(data, []byte("aeris-site-runtime:"), []byte(runtimeImage+":"))
-		data = bytes.ReplaceAll(data, []byte("aeris-site-dev-tools:"), []byte(devImage+":"))
-		if err := os.WriteFile(filepath.Join(templates, name), data, 0600); err != nil {
-			t.Fatal(err)
-		}
+		data := bytes.ReplaceAll(file.Data, []byte("aeris-site-runtime:"), []byte(runtimeImage+":"))
+		sourceTemplates[name] = stack.File{Data: bytes.ReplaceAll(data, []byte("aeris-site-dev-tools:"), []byte(devImage+":")), Mode: file.Mode}
 	}
 	identitySetup := ""
 	if identityMode {
 		identitySetup = "ARG WWW_UID\nARG WWW_GID\nRUN docker-php-serversideup-set-id www-data ${WWW_UID}:${WWW_GID} && docker-php-serversideup-set-file-permissions --owner ${WWW_UID}:${WWW_GID}\n"
 	}
 	dockerfile := fmt.Sprintf("FROM %s AS runtime\nUSER root\n%sCOPY --chmod=0644 managed-environment.php /opt/aeris/managed-environment.php\nUSER www-data\nFROM %s AS development-tools\nUSER root\n%sCOPY --chmod=0644 managed-environment.php /opt/aeris/managed-environment.php\nUSER www-data\n", runtimeBase, identitySetup, devBase, identitySetup)
-	if err := os.WriteFile(filepath.Join(templates, "Dockerfile"), []byte(dockerfile), 0600); err != nil {
+	sourceTemplates[stack.SharedDir+"/Dockerfile"] = stack.File{Data: []byte(dockerfile), Mode: 0600}
+	sourceTemplates[stack.AppsDir+"/meros/Dockerfile"] = stack.File{Data: []byte("# The smoke builds only the shared stages.\n"), Mode: 0600}
+	if err := stack.Write(templates, sourceTemplates); err != nil {
 		t.Fatal(err)
 	}
 	runner := &runtimeSmokeRunner{dockerfile: "Dockerfile", image: runtimeImage + ":33-33", devImage: devImage + ":33-33"}
@@ -128,7 +127,7 @@ func TestDockerRestoreSmoke(t *testing.T) {
 	m.hostingSizePolicy = HostingSizePolicy{"development": {
 		"source": {MaxEnvironments: 1, Resources: allocation}, "smoke": {MaxEnvironments: 1, Resources: allocation},
 	}}
-	source, err := m.reserveRestoreSite("smoke-source", RestoreCreate{ThemeSlug: "theme", Environment: "development", Title: "Source", SizeID: "source", Resources: &allocation}, nil)
+	source, err := m.reserveRestoreSite("smoke-source", RestoreCreate{Application: "meros", ThemeSlug: "theme", Environment: "development", Title: "Source", SizeID: "source", Resources: &allocation}, nil)
 	m.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)
@@ -141,7 +140,7 @@ func TestDockerRestoreSmoke(t *testing.T) {
 			t.Fatalf("docker command failed: %v: %s", err, output.String())
 		}
 	}
-	if err := m.runLifecycle(source, []string{"up", "-d", "--wait", "mariadb"}); err != nil {
+	if err := m.runLifecycle(source, []string{"up", "-d", "--wait", databaseService}); err != nil {
 		t.Fatal(err)
 	}
 	run(source, m.siteFilesOwnershipArgs(source, "/var/www/html", true)...)
@@ -161,19 +160,19 @@ func TestDockerRestoreSmoke(t *testing.T) {
 		if !ok || stat.Uid != rec.Identity.ID || stat.Gid != rec.Identity.ID || info.Mode().Perm() != 0700 {
 			t.Fatalf("incorrect site file ownership or permissions for %s: %v", rec.Slug, info)
 		}
-		run(rec, "run", "--rm", "--no-deps", "--entrypoint", "sh", "wordpress", "-c",
+		run(rec, "run", "--rm", "--no-deps", "--entrypoint", "sh", appService, "-c",
 			fmt.Sprintf(`test "$(id -u)" = %d && test "$(id -g)" = %d && test -w /var/www/html`, rec.Identity.ID, rec.Identity.ID))
 	}
 	assertIdentity(source)
 	wp := func(rec record, args ...string) string {
 		t.Helper()
-		command := []string{"run", "--rm", "--no-deps", "--entrypoint", "wp", "wordpress", "--path=/var/www/html/public", "--skip-plugins", "--skip-themes"}
+		command := []string{"run", "--rm", "--no-deps", "--entrypoint", "wp", appService, "--path=/var/www/html/public", "--skip-plugins", "--skip-themes"}
 		run(rec, append(command, args...)...)
 		return output.String()
 	}
 	wp(source, "core", "download")
 	files := filepath.Join(m.root, source.Slug, "files")
-	config := fmt.Sprintf("<?php\ndefine('DB_NAME','wordpress'); define('DB_USER','wordpress'); define('DB_PASSWORD','%s'); define('DB_HOST','mariadb'); $table_prefix='custom_'; define('ABSPATH',__DIR__.'/'); require_once ABSPATH.'wp-settings.php';\n", source.DBPassword)
+	config := fmt.Sprintf("<?php\ndefine('DB_NAME','wordpress'); define('DB_USER','wordpress'); define('DB_PASSWORD','%s'); define('DB_HOST','database'); $table_prefix='custom_'; define('ABSPATH',__DIR__.'/'); require_once ABSPATH.'wp-settings.php';\n", source.DBPassword)
 	if err := os.WriteFile(filepath.Join(files, "public", "wp-config.php"), []byte(config), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -196,7 +195,7 @@ func TestDockerRestoreSmoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	script := `export MYSQL_PWD="$MARIADB_PASSWORD"; exec mariadb-dump --skip-ssl --host=127.0.0.1 --user="$MARIADB_USER" --single-transaction --routines --triggers --events -- "$MARIADB_DATABASE"`
-	args := []string{"compose", "-p", source.Project, "-f", filepath.Join(templates, "compose.yaml"), "exec", "-T", "mariadb", "sh", "-c", script}
+	args := []string{"compose", "-p", source.Project, "-f", filepath.Join(templates, "compose.yaml"), "exec", "-T", databaseService, "sh", "-c", script}
 	output.Reset()
 	if err := m.runner.(splitRunner).RunSplit(m.ctx, "docker", args, m.environment(source, Request{}), dump, &output); err != nil {
 		t.Fatalf("dump failed: %v: %s", err, output.String())
@@ -205,7 +204,7 @@ func TestDockerRestoreSmoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	var bundle bytes.Buffer
-	manifest := backup.Manifest{Version: backup.FormatVersion, SiteSlug: "smoke-source", ThemeSlug: "theme", Environment: "development", URL: "https://source.example", TablePrefix: "custom_", CreatedAt: time.Now().UTC(), RuntimeRecorded: true}
+	manifest := backup.Manifest{Application: "meros", Version: backup.FormatVersion, SiteSlug: "smoke-source", ThemeSlug: "theme", Environment: "development", URL: "https://source.example", TablePrefix: "custom_", CreatedAt: time.Now().UTC(), RuntimeRecorded: true}
 	if err := backup.Write(&bundle, files, db, manifest); err != nil {
 		t.Fatal(err)
 	}
@@ -215,7 +214,7 @@ func TestDockerRestoreSmoke(t *testing.T) {
 		Environments: map[string]HeldEnvironment{"development": {Slug: "smoke-dest", SizeID: "smoke", Resources: allocation}}}); err != nil {
 		t.Fatal(err)
 	}
-	req := RestoreRequest{OperationID: "12345678-2222-4333-8444-555555555555", Size: int64(bundle.Len()), SHA256: hex.EncodeToString(digest[:]), Create: &RestoreCreate{ThemeSlug: "theme", Environment: "development", Title: "Destination", SizeID: "smoke", ResourceHoldID: holdID, Resources: &allocation}, ExternalSource: &RestoreExternalSource{SiteSlug: "smoke-source", Environment: "development"}}
+	req := RestoreRequest{OperationID: "12345678-2222-4333-8444-555555555555", Size: int64(bundle.Len()), SHA256: hex.EncodeToString(digest[:]), Create: &RestoreCreate{Application: "meros", ThemeSlug: "theme", Environment: "development", Title: "Destination", SizeID: "smoke", ResourceHoldID: holdID, Resources: &allocation}, ExternalSource: &RestoreExternalSource{SiteSlug: "smoke-source", Environment: "development"}}
 	if _, err := m.UploadRestore(req.OperationID, req.Size, req.SHA256, bytes.NewReader(bundle.Bytes())); err != nil {
 		t.Fatal(err)
 	}
@@ -320,7 +319,7 @@ func TestDockerRestoreSmoke(t *testing.T) {
 
 	demoReq := req
 	demoReq.OperationID = "34567890-2222-4333-8444-555555555555"
-	demoReq.Create = &RestoreCreate{ThemeSlug: "theme", Environment: "development", Title: "Demo",
+	demoReq.Create = &RestoreCreate{Application: "meros", ThemeSlug: "theme", Environment: "development", Title: "Demo",
 		PublicURL: "https://demo.example.test", ManagedIngress: true, Resources: &allocation}
 	if _, err := m.UploadRestore(demoReq.OperationID, demoReq.Size, demoReq.SHA256, bytes.NewReader(bundle.Bytes())); err != nil {
 		t.Fatal(err)
@@ -346,7 +345,7 @@ func TestDockerRestoreSmoke(t *testing.T) {
 	}
 	var countdown bytes.Buffer
 	if err := m.restoreCommandContext(context.Background(), demoRecord, []string{
-		"exec", "-T", "wordpress", "php", "-r",
+		"exec", "-T", appService, "php", "-r",
 		`if (!defined("AERIS_MANAGED")) require "/opt/aeris/managed-environment.php"; echo json_encode([getenv("AERIS_ENVIRONMENT_TYPE"), getenv("AERIS_DEMO_LIFETIME_SECONDS"), getenv("AERIS_DEMO_STARTED_AT"), getenv("AERIS_DEMO_EXPIRES_AT"), AERIS_ENVIRONMENT_TYPE, AERIS_DEMO_LIFETIME_SECONDS, AERIS_DEMO_STARTED_AT, AERIS_DEMO_EXPIRES_AT]);`,
 	}, nil, &countdown); err != nil {
 		t.Fatalf("read demo PHP container countdown: %v", err)
@@ -371,7 +370,7 @@ func TestDockerRestoreSmoke(t *testing.T) {
 	if posts := lastLine(wp(demoRecord, "eval", `global $wpdb; echo $wpdb->get_var("SELECT COUNT(*) FROM custom_posts");`)); posts != "0" {
 		t.Fatalf("selected demo table was not reset: %s", posts)
 	}
-	volume := demoRecord.Project + "_mariadb_data"
+	volume := demoRecord.Project + "_database_data"
 	if err := exec.Command("docker", "volume", "inspect", volume).Run(); err != nil {
 		t.Fatalf("demo database volume was not created: %v", err)
 	}

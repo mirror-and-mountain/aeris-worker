@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/mirror-and-mountain/aeris-worker/internal/apps"
 )
 
 type DistributedSyncExportStatus struct {
@@ -129,6 +131,13 @@ func (m *Manager) exportDistributedBundle(slug string, req DistributedSyncFenceR
 	}
 	source, err := m.lifecycleRecord(slug)
 	if err != nil {
+		return DistributedSyncExportStatus{}, err
+	}
+	capability := apps.PortalSync
+	if seed {
+		capability = apps.ThemeSeed
+	}
+	if err := requireCapability(source.Application, capability); err != nil {
 		return DistributedSyncExportStatus{}, err
 	}
 	root := groupRoot(source)

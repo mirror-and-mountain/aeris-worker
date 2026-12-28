@@ -86,7 +86,7 @@ func TestConfiguredBudgetRespectsExistingReservations(t *testing.T) {
 		t.Fatal(err)
 	}
 	manager := &Manager{root: root}
-	rec := record{Site: Site{Slug: "example", Environment: "development", Resources: allocation}, Project: "example"}
+	rec := record{Site: Site{Application: "meros", Slug: "example", Environment: "development", Resources: allocation}, Project: "example"}
 	if err := manager.writeRecord(rec); err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +158,7 @@ func TestConfiguredHostingSizePolicyValidatesCommitments(t *testing.T) {
 		if err := os.Mkdir(filepath.Join(root, slug), 0700); err != nil {
 			t.Fatal(err)
 		}
-		rec := record{Site: Site{Slug: slug, Environment: "development", SizeID: "basic", Resources: allocation}, Project: slug}
+		rec := record{Site: Site{Application: "meros", Slug: slug, Environment: "development", SizeID: "basic", Resources: allocation}, Project: slug}
 		if err := manager.writeRecord(rec); err != nil {
 			t.Fatal(err)
 		}
@@ -282,7 +282,7 @@ func TestConfiguredBudgetValidatesSiteIdentities(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(root, siteIdentityJournal), []byte(siteIdentityJournalHeader+"\n540000 example"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			rec := record{Site: Site{Slug: "example", Environment: "development", Resources: allocation}, Project: "example", Identity: &siteIdentity{ID: 540000}}
+			rec := record{Site: Site{Application: "meros", Slug: "example", Environment: "development", Resources: allocation}, Project: "example", Identity: &siteIdentity{ID: 540000}}
 			if tc.change != nil {
 				tc.change(t, root, &rec)
 			}
@@ -483,22 +483,29 @@ func TestResourceBudgetRequiresDaemonEnforcement(t *testing.T) {
 
 func TestResourceEnvironmentIncludesEveryServiceLimit(t *testing.T) {
 	m := newTestManager(t, &fakeRunner{})
-	rec := record{Site: Site{Environment: "development", Resources: DefaultAllocation("development")}}
+	rec := record{Site: Site{Application: "meros", Environment: "development", Resources: DefaultAllocation("development")}}
 	env := m.environment(rec, Request{})
 	for _, entry := range []string{
-		"AERIS_WORDPRESS_CPUS=0.500", "AERIS_WORDPRESS_MEMORY=512m",
+		"AERIS_APP_CPUS=1.000", "AERIS_APP_MEMORY=1024m",
 		"AERIS_DATABASE_CPUS=0.500", "AERIS_DATABASE_MEMORY=512m",
-		"AERIS_SETUP_CPUS=0.500", "AERIS_SSH_CPUS=0.250",
+		"AERIS_SETUP_CPUS=0.500", "AERIS_SETUP_MEMORY=512m", "AERIS_SSH_CPUS=0.250",
 		"AERIS_EDITOR_CPUS=0.500", "AERIS_TEST_DB_CPUS=0.250",
 	} {
 		if !contains(env, entry) {
 			t.Errorf("missing limit %s", entry)
 		}
 	}
+	credit, err := reservationCredit(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if credit.CPUMillis != 2500 || credit.MemoryMB != 2816 {
+		t.Fatalf("lending setup capacity changed the reservation: %+v", credit)
+	}
 }
 
 func TestResourceEditRequiresStoppedCapacityAndKeepsReservation(t *testing.T) {
-	runner := &runtimeRunner{output: `[{"Service":"wordpress","State":"exited"},{"Service":"mariadb","State":"exited"}]`}
+	runner := &runtimeRunner{output: `[{"Service":"app","State":"exited"},{"Service":"database","State":"exited"}]`}
 	m := newTestManager(t, runner)
 	rec := runtimeFixture(t, m, "stopped")
 	rec.Environment = "staging"
@@ -509,12 +516,12 @@ func TestResourceEditRequiresStoppedCapacityAndKeepsReservation(t *testing.T) {
 	old, _ := rec.Resources.total(rec.Environment)
 	m.hostBudget = old
 	increase := rec.Resources
-	increase.WordPress.MemoryMB++
+	increase.App.MemoryMB++
 	if _, err := m.UpdateResources(rec.Slug, increase); !errors.Is(err, ErrConflict) {
 		t.Fatalf("capacity increase accepted: %v", err)
 	}
 	decrease := rec.Resources
-	decrease.WordPress.MemoryMB -= 100
+	decrease.App.MemoryMB -= 100
 	if _, err := m.UpdateResources(rec.Slug, decrease); err != nil {
 		t.Fatal(err)
 	}
@@ -526,7 +533,7 @@ func TestResourceEditRequiresStoppedCapacityAndKeepsReservation(t *testing.T) {
 	}) {
 		t.Fatalf("wrong reservation after edit: %#v %v", status, err)
 	}
-	runner.output = `[{"Service":"wordpress","State":"running"},{"Service":"mariadb","State":"running"}]`
+	runner.output = `[{"Service":"app","State":"running"},{"Service":"database","State":"running"}]`
 	if _, err := m.UpdateResources(rec.Slug, decrease); !errors.Is(err, ErrConflict) {
 		t.Fatalf("running containers accepted edit: %v", err)
 	}
@@ -551,7 +558,7 @@ func TestPlacementRequiresExplicitDiskChoice(t *testing.T) {
 		t.Fatalf("implicit resource allocation accepted: %v", err)
 	}
 	var allocation ResourceAllocation
-	if err := json.Unmarshal([]byte(`{"wordpress":{"cpu_millis":500,"memory_mb":512}}`), &allocation); err == nil {
+	if err := json.Unmarshal([]byte(`{"app":{"cpu_millis":500,"memory_mb":512}}`), &allocation); err == nil {
 		t.Fatal("omitted disk choice was accepted")
 	}
 	data, err := json.Marshal(DefaultAllocation("development"))
@@ -671,7 +678,7 @@ func TestUncertainQuotaSetupBlocksPlacementAndPurge(t *testing.T) {
 }
 
 func TestQuotaResizeChecksBudgetAndFencesUncertainOutcome(t *testing.T) {
-	runner := &runtimeRunner{output: `[{"Service":"wordpress","State":"exited"},{"Service":"mariadb","State":"exited"}]`}
+	runner := &runtimeRunner{output: `[{"Service":"app","State":"exited"},{"Service":"database","State":"exited"}]`}
 	m := newTestManager(t, runner)
 	q := &fakeQuota{}
 	m.quota, m.diskBudgetMB = q, 1200

@@ -166,7 +166,7 @@ func runServer(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		engine = "podman"
 	}
 	workerCtx, cancel := context.WithCancel(ctx)
-	manager, err := sites.NewManager(workerCtx, os.Getenv("AERIS_DATA_DIR"), os.Getenv("AERIS_COMPOSE_DIR"), engine)
+	manager, err := sites.NewManager(workerCtx, os.Getenv("AERIS_DATA_DIR"), os.Getenv("AERIS_TEMPLATES_DIR"), engine)
 	if err != nil {
 		cancel()
 		fmt.Fprintf(stderr, "Error: %v\n", err)

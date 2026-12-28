@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/mirror-and-mountain/aeris-worker/internal/stack"
 )
 
 func TestDockerProvisionPreparesFileOwnership(t *testing.T) {
@@ -22,27 +24,23 @@ func TestDockerProvisionPreparesFileOwnership(t *testing.T) {
 	m := newTestManager(t, commandRunner{})
 	m.engine = "docker"
 	compose := `services:
-  wordpress:
-    image: aeris-site-setup:33-33
+  app:
+    image: aeris-worker-meros-setup:33-33
     entrypoint: ["sh", "-c", "sleep 300"]
     volumes:
       - ${SITE_FILES_PATH}:/var/www/html
 `
 	setup := `services:
   setup:
-    image: aeris-site-setup:33-33
+    image: aeris-worker-meros-setup:33-33
     profiles: ["setup"]
     entrypoint: ["sh", "-c", "mkdir /var/www/html/.meros-setup-lock && rmdir /var/www/html/.meros-setup-lock"]
     volumes:
       - ${SITE_FILES_PATH}:/var/www/html
 `
-	for name, content := range map[string]string{
+	overrideTemplates(t, m, map[string]string{
 		"compose.yaml": compose, "compose.setup.yaml": setup, "compose.dev.yaml": "services: {}\n",
-	} {
-		if err := os.WriteFile(filepath.Join(m.templates, name), []byte(content), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
+	})
 	req := validRequest(t)
 	t.Cleanup(func() {
 		m.jobs.Wait()
@@ -67,30 +65,8 @@ func TestRealComposeLifecycle(t *testing.T) {
 	if os.Getenv("AERIS_TEST_REAL_COMPOSE") != "1" {
 		t.Skip("set AERIS_TEST_REAL_COMPOSE=1 to test with a local Podman Compose provider")
 	}
-	dir := t.TempDir()
-	templates := filepath.Join(dir, "templates")
-	root := filepath.Join(dir, "state")
-	if err := os.Mkdir(templates, 0700); err != nil {
-		t.Fatal(err)
-	}
-	compose := `services:
-  app:
-    image: docker.io/library/golang:1.22
-    command: ["sh", "-c", "echo retained > /data/marker; sleep 600"]
-    volumes:
-      - data:/data
-volumes:
-  data:
-`
-	for name, content := range map[string]string{
-		"compose.yaml": compose, "compose.dev.yaml": "services: {}\n",
-		"compose.setup.yaml": "services: {}\n", "Dockerfile": "", "setup.sh": "", "deny-git.conf": "",
-	} {
-		if err := os.WriteFile(filepath.Join(templates, name), []byte(content), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	m, err := NewManager(context.Background(), root, templates, "podman")
+	root := filepath.Join(t.TempDir(), "state")
+	m, err := NewManager(context.Background(), root, testTemplates(t), "podman")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,11 +75,24 @@ volumes:
 			t.Error(err)
 		}
 	}()
+	overrideTemplates(t, m, map[string]string{
+		"compose.yaml": `services:
+  app:
+    image: docker.io/library/golang:1.22
+    command: ["sh", "-c", "echo retained > /data/marker; sleep 600"]
+    volumes:
+      - data:/data
+volumes:
+  data:
+`,
+		"compose.dev.yaml": "services: {}\n",
+	})
+	templates := stack.Dir(root, "meros")
 	suffix, err := randomHex(6)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec := record{Site: Site{Slug: "lifecycle-test", Title: "Test", Port: 8082, Status: "removed"}, Project: "aeris-lifecycle-test-" + suffix}
+	rec := record{Site: Site{Application: "meros", Slug: "lifecycle-test", Title: "Test", Port: 8082, Status: "removed"}, Project: "aeris-lifecycle-test-" + suffix}
 	if err := os.Mkdir(filepath.Join(root, rec.Slug), 0700); err != nil {
 		t.Fatal(err)
 	}

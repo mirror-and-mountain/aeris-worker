@@ -10,7 +10,7 @@ import (
 
 func TestRuntimeDatabaseStorageRetainsAndValidatesGenerations(t *testing.T) {
 	m := newTestManager(t, &fakeRunner{})
-	rec := record{Site: Site{Slug: "example", Environment: "development"}, Project: "aeris-example-012345abcdef"}
+	rec := record{Site: Site{Application: "meros", Slug: "example", Environment: "development"}, Project: "aeris-example-012345abcdef"}
 	if err := os.Mkdir(filepath.Join(m.root, rec.Slug), 0700); err != nil {
 		t.Fatal(err)
 	}

@@ -11,14 +11,27 @@ func TestDerivedDockerfilePinsEveryPublishedImage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dockerfile, err := DerivedDockerfile(bundle)
+	dockerfile, err := DerivedDockerfile(bundle, "meros")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, target := range []string{"runtime", "development-tools", "setup", "ssh", "editor"} {
-		if !strings.Contains(dockerfile, "FROM "+bundle.Manifest.Images[target]+" AS "+target+"\n") {
+	images := map[string]string{
+		"runtime": bundle.Manifest.Applications["meros"].Runtime,
+		"setup":   bundle.Manifest.Applications["meros"].Setup,
+	}
+	for _, role := range SharedImages {
+		images[role] = bundle.Manifest.Images[role]
+	}
+	for target, image := range images {
+		if !strings.Contains(image, "@sha256:") || !strings.Contains(dockerfile, "FROM "+image+" AS "+target+"\n") {
 			t.Errorf("%s image not pinned", target)
 		}
+	}
+	if !strings.Contains(images["runtime"], "aeris-worker-meros-runtime@") {
+		t.Fatalf("runtime image is not app specific: %s", images["runtime"])
+	}
+	if _, err := DerivedDockerfile(bundle, "unknown"); err == nil {
+		t.Fatal("Dockerfile derived for an app outside the release")
 	}
 	if strings.Count(dockerfile, "docker-php-serversideup-set-id") != 5 ||
 		strings.Count(dockerfile, "--dir /home/www-data") != 4 ||
@@ -26,8 +39,8 @@ func TestDerivedDockerfilePinsEveryPublishedImage(t *testing.T) {
 		!strings.HasSuffix(dockerfile, "USER root\n") {
 		t.Fatalf("incorrect ownership adaptation:\n%s", dockerfile)
 	}
-	bundle.Manifest.Images["runtime"] = "attacker\nRUN echo hacked"
-	if _, err := DerivedDockerfile(bundle); err == nil {
+	bundle.Manifest.Applications["meros"] = ApplicationImages{Runtime: "attacker\nRUN echo hacked", Setup: images["setup"]}
+	if _, err := DerivedDockerfile(bundle, "meros"); err == nil {
 		t.Fatal("invalid image accepted into Dockerfile")
 	}
 }

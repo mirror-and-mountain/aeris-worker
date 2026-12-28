@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mirror-and-mountain/aeris-worker/internal/apps"
 	"github.com/mirror-and-mountain/aeris-worker/internal/sites"
 )
 
@@ -99,6 +100,7 @@ func runSite(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		flags.SetOutput(stderr)
 		var request sites.Request
 		flags.StringVar(&request.Slug, "slug", "", "site and theme slug")
+		flags.StringVar(&request.Application, "application", "", "hosted application: "+strings.Join(apps.IDs(), ", "))
 		flags.StringVar(&request.ThemeSlug, "theme-slug", "", "stable theme folder slug")
 		flags.StringVar(&request.Environment, "environment", "", "development (default), staging or production")
 		flags.StringVar(&request.SourceSiteSlug, "source-site-slug", "", "same-worker development root for a site theme copy")
@@ -106,13 +108,13 @@ func runSite(ctx context.Context, args []string, stdin io.Reader, stdout, stderr
 		flags.IntVar(&request.Port, "port", 0, "local HTTP port")
 		flags.BoolVar(&request.AutoPort, "auto-port", false, "let the worker select a local HTTP port instead of --port")
 		flags.StringVar(&request.PublicURL, "public-url", "", "HTTPS origin served through separate trusted ingress")
-		flags.StringVar(&request.AdminUser, "admin-user", "", "WordPress administrator username")
-		flags.StringVar(&request.AdminEmail, "admin-email", "", "WordPress administrator email")
-		flags.StringVar(&request.ThemeSource, "theme-source", "", "theme source: composer (default), git or site")
-		flags.StringVar(&request.ThemeRepository, "theme-repository", "", "credential-free HTTPS Git repository URL")
-		flags.StringVar(&request.ThemeRef, "theme-ref", "", "optional Git branch or tag")
+		flags.StringVar(&request.AdminUser, "admin-user", "", "initial site administrator username")
+		flags.StringVar(&request.AdminEmail, "admin-email", "", "initial site administrator email")
+		flags.StringVar(&request.Source, "source", "", "theme source: composer (default), git or site")
+		flags.StringVar(&request.SourceRepository, "source-repository", "", "credential-free HTTPS Git repository URL")
+		flags.StringVar(&request.SourceRef, "source-ref", "", "optional Git branch or tag")
 		resources := flags.String("resources-json", "", "service resource limits as a JSON object")
-		passwordStdin := flags.Bool("password-stdin", false, "read the WordPress administrator password from standard input")
+		passwordStdin := flags.Bool("password-stdin", false, "read the initial site administrator password from standard input")
 		if err := flags.Parse(args[1:]); err != nil || flags.NArg() != 0 || !*passwordStdin || *resources == "" {
 			fmt.Fprintln(stderr, "Error: provide the site options, --resources-json and --password-stdin.")
 			return 2

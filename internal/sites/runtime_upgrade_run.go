@@ -97,11 +97,11 @@ func (m *Manager) applyRuntimeUpgrade(ctx context.Context, rec record, j *runtim
 
 func (m *Manager) startRuntimeUpgradeDatabase(ctx context.Context, target record) error {
 	if target.DNSProxyEnabled {
-		if err := m.runLifecycleContext(ctx, target, []string{"build", "wordpress"}); err != nil {
+		if err := m.runLifecycleContext(ctx, target, []string{"build", appService}); err != nil {
 			return fmt.Errorf("build runtime image for managed DNS: %w", err)
 		}
 	}
-	return m.runLifecycleContext(ctx, target, []string{"up", "-d", "--wait", "mariadb"})
+	return m.runLifecycleContext(ctx, target, []string{"up", "-d", "--wait", databaseService})
 }
 
 func (m *Manager) prepareRuntimeUpgradeDatabase(ctx context.Context, rec record, j *runtimeUpgradeJournal, binding *runtimeBinding, name string) (record, error) {
@@ -159,7 +159,7 @@ func (m *Manager) importRuntimeUpgradeDatabase(ctx context.Context, target recor
 		return errors.Join(err, log.Close())
 	}
 	script := `export MYSQL_PWD="$MARIADB_PASSWORD"; exec mariadb --binary-mode --skip-ssl --host=127.0.0.1 --user="$MARIADB_USER" -- "$MARIADB_DATABASE"`
-	err = m.restoreCommandContext(ctx, target, []string{"exec", "-T", "mariadb", "sh", "-c", script}, dump, log)
+	err = m.restoreCommandContext(ctx, target, []string{"exec", "-T", databaseService, "sh", "-c", script}, dump, log)
 	if err := errors.Join(err, dump.Close(), log.Close()); err != nil {
 		return fmt.Errorf("import runtime safety backup: %w", err)
 	}

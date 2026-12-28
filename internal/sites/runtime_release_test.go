@@ -47,40 +47,17 @@ func runtimeTestTar(t *testing.T, files map[string][]byte) []byte {
 
 func TestInspectRuntimeReleaseRetainsVerifiedTemplatesWithoutCreatingASite(t *testing.T) {
 	digest := "sha256:" + strings.Repeat("a", 64)
-	manifest := runtimerelease.Manifest{
-		SchemaVersion: 1, Version: "v1.0.0", SourceCommit: strings.Repeat("b", 40),
-		SiteUID: 33, SiteGID: 33, MariaDBSeries: "10.11",
-		Images: map[string]string{"mariadb": "docker.io/library/mariadb@" + digest},
-	}
-
-	for _, name := range []string{"runtime", "development-tools", "setup", "ssh", "editor"} {
-		manifest.Images[name] = "ghcr.io/mirror-and-mountain/aeris-worker-" + name + "@" + digest
-	}
+	manifest := testRuntimeManifest("a", "v1.0.0", "10.11", "")
 	manifestBytes, err := json.Marshal(manifest)
 	if err != nil {
 		t.Fatal(err)
 	}
 	templates := map[string][]byte{"runtime-release.json": manifestBytes}
-	for _, name := range []string{"Dockerfile", "compose.yaml", "compose.dev.yaml", "compose.setup.yaml",
-		"compose.ssh.yaml", "compose.editor.yaml", "compose.sync.yaml", "compose.seed.yaml", "compose.ssh.sync.yaml",
-		"compose.dns.yaml", "compose.dns.base.yaml", "compose.dns.dev.yaml", "compose.dns.setup.yaml",
-		"compose.dns.ssh.yaml", "compose.dns.editor.yaml"} {
-		content := []byte(name)
-		if strings.HasPrefix(name, "compose.dns.") {
-			content, err = os.ReadFile(filepath.Join("..", "..", "deploy", "wordpress", name))
-			if err != nil {
-				t.Fatal(err)
-			}
-		}
-		templates["templates/"+name] = content
+	for name, file := range testReleaseTemplates(t) {
+		templates["templates/"+name] = file.Data
 	}
-	templates["templates/compose.yaml"] = []byte("${AERIS_WORDPRESS_IMAGE ${AERIS_MARIADB_IMAGE ${AERIS_RUNTIME_DOCKERFILE")
-	templates["templates/compose.dev.yaml"] = []byte("test-db: ${AERIS_MARIADB_IMAGE")
-	templates["templates/compose.setup.yaml"] = []byte("${AERIS_SETUP_IMAGE ${AERIS_RUNTIME_DOCKERFILE")
-	templates["templates/compose.ssh.yaml"] = []byte("${AERIS_SSH_IMAGE ${AERIS_RUNTIME_DOCKERFILE")
-	templates["templates/compose.editor.yaml"] = []byte("${AERIS_EDITOR_IMAGE ${AERIS_RUNTIME_DOCKERFILE")
-	validCompose := templates["templates/compose.yaml"]
-	templates["templates/compose.yaml"] = []byte("services: {}")
+	validCompose := templates["templates/shared/compose.yaml"]
+	templates["templates/shared/compose.yaml"] = []byte("services: {}")
 	invalidLayer := runtimeTestTar(t, templates)
 	invalidRunner := &runtimeReleaseRunner{archive: runtimeTestTar(t, map[string][]byte{
 		"manifest.json": []byte(`[{"Layers":["layer.tar"]}]`),
@@ -91,7 +68,7 @@ func TestInspectRuntimeReleaseRetainsVerifiedTemplatesWithoutCreatingASite(t *te
 	if _, err := invalidManager.InspectRuntimeRelease(context.Background(), reference, "v1.0.0"); err == nil {
 		t.Fatal("inspection accepted templates that cannot select immutable images")
 	}
-	templates["templates/compose.yaml"] = validCompose
+	templates["templates/shared/compose.yaml"] = validCompose
 	layer := runtimeTestTar(t, templates)
 	runner := &runtimeReleaseRunner{archive: runtimeTestTar(t, map[string][]byte{
 		"manifest.json": []byte(`[{"Layers":["layer.tar"]}]`),
@@ -152,7 +129,7 @@ func TestInspectRuntimeReleaseRetainsVerifiedTemplatesWithoutCreatingASite(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	rec := record{Site: Site{Slug: "example-site", Environment: "development"}, Project: "aeris-example-site-012345abcdef",
+	rec := record{Site: Site{Application: "meros", Slug: "example-site", Environment: "development"}, Project: "aeris-example-site-012345abcdef",
 		Runtime: &runtimeBinding{Release: snapshot, SiteUID: "1234", SiteGID: "1235"}}
 	if err := os.Mkdir(filepath.Join(m.root, rec.Slug), 0700); err != nil {
 		t.Fatal(err)
@@ -167,18 +144,18 @@ func TestInspectRuntimeReleaseRetainsVerifiedTemplatesWithoutCreatingASite(t *te
 	if rec.RuntimeVersion != manifest.Version || rec.RuntimeReference != reference || rec.MariaDBSeries != "10.11" {
 		t.Fatal("site did not report its pinned runtime release")
 	}
-	expectedTemplate := filepath.Join(runtimerelease.TemplatesPath(m.root, snapshot), "compose.yaml")
+	expectedTemplate := filepath.Join(runtimerelease.TemplatesPath(m.root, snapshot, rec.Application), "compose.yaml")
 	if args := m.siteComposeArgs(rec, "ps"); !contains(args, expectedTemplate) {
 		t.Fatalf("compose did not use retained templates: %v", args)
 	}
 	env := strings.Join(m.environment(rec, Request{}), "\n") + "\n"
 	if !strings.Contains(env, "AERIS_RUNTIME_DOCKERFILE=Dockerfile.aeris-runtime") ||
-		!strings.Contains(env, "AERIS_MARIADB_IMAGE="+manifest.Images["mariadb"]) ||
+		!strings.Contains(env, "AERIS_DATABASE_IMAGE="+manifest.Images["mariadb"]) ||
 		!strings.Contains(env, "SITE_UID=1234\n") || !strings.Contains(env, "SITE_GID=1235\n") ||
-		!strings.Contains(env, "AERIS_WORDPRESS_IMAGE="+m.runtimeImage(rec)) {
+		!strings.Contains(env, "AERIS_APP_IMAGE="+m.runtimeImage(rec)) {
 		t.Fatal("runtime image selection is inconsistent")
 	}
-	filename := filepath.Join(runtimerelease.TemplatesPath(m.root, snapshot), "compose.yaml")
+	filename := filepath.Join(runtimerelease.TemplatesPath(m.root, snapshot, rec.Application), "compose.yaml")
 	if err := os.WriteFile(filename, []byte("modified"), 0600); err != nil {
 		t.Fatal(err)
 	}

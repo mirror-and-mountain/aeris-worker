@@ -95,6 +95,12 @@ responding and redirects are not followed. Three consecutive failures emit
 one `down` transition; the first subsequent success emits `up`. Intermittent
 success resets the failure count, and a healthy baseline emits no recovery.
 
+For provisioning and lifecycle readiness in local mode, the worker waits up to
+one minute, allowing each HTTP request up to 20 seconds. This tolerates slow
+responses but does not resolve their cause. The uptime monitor retains its
+shorter five-second deadline and may report a site as down if it responds more
+slowly.
+
 Planned provisioning, backup, clone, sync, restore and emergency operations
 pause sampling. Explicit stop/remove operations remain paused until a start;
 unexpected container stops are not treated as planned maintenance. Samples
@@ -146,6 +152,10 @@ The installer checks the container host and prompts for a shared site CPU/RAM
 budget. `--cpu-millis` and `--memory-mb`
 override the prompts. Portal host estimates are optional. Environment sizes
 are managed in the portal; the worker reports and enforces its capacity.
+
+The setup container only runs during first provisioning, before WordPress
+starts. WordPress therefore runs with its own limit plus the setup limit. The
+environment's reservation still counts each allocation once.
 
 Detected capacity is shared with other workloads, including other workers using
 the same Docker Desktop VM. Leave additional headroom; accepting the maximum
@@ -400,7 +410,7 @@ Workers reporting `theme_seed_supported` can export only a fenced source theme
 through `POST /v1/sites/SLUG/distributed-sync/seed-export`. The caller verifies
 the bundle size and digest, uploads it to private restore staging, and supplies
 its receipt and approved source identity in a fresh site's `theme_seed` with
-`theme_source: "seed"`. This creates a fresh WordPress installation rather
+`source: "seed"`. This creates a fresh WordPress installation rather
 than restoring the source database. The upload is bound to one destination.
 To abandon an unbound seed, `POST /v1/restores/ID/seed-cancel` with its
 `operation_id`, `size`, and `sha256` durably blocks late uploads; `active`
@@ -441,7 +451,9 @@ go test -race ./...
 go vet ./...
 ```
 
-Keep the `deploy/wordpress/` templates available alongside the worker.
+Keep the `deploy/shared/` and `deploy/apps/` templates available alongside the worker
+and point `AERIS_TEMPLATES_DIR` at the directory containing them. See
+[deploy/README.md](deploy/README.md) for the template layout and how to add an app.
 
 While starting, MariaDB health checks allow five minutes for initialization
 before failures count toward the unhealthy threshold. A successful check marks

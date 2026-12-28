@@ -1,0 +1,21 @@
+# Laravel stages, appended to deploy/shared/Dockerfile by the worker.
+FROM base AS runtime
+USER root
+# The queue worker and scheduler run beside PHP-FPM and Apache under S6.
+COPY --chmod=755 laravel-s6/ /etc/s6-overlay/s6-rc.d/
+COPY --chmod=755 laravel-storage-link.sh /etc/entrypoint.d/60-laravel-storage-link.sh
+RUN for service in laravel-queue laravel-scheduler; do \
+        mkdir -p "/etc/s6-overlay/s6-rc.d/$service/dependencies.d" \
+        && touch "/etc/s6-overlay/s6-rc.d/$service/dependencies.d/base" \
+                 "/etc/s6-overlay/s6-rc.d/$service/dependencies.d/php-fpm" \
+                 "/etc/s6-overlay/user-bundles.d/user/contents.d/$service"; \
+    done
+USER www-data
+
+FROM development-tools AS setup
+USER root
+COPY --chown=www-data:www-data --chmod=755 laravel-setup.sh /usr/local/bin/aeris-site-setup
+USER www-data
+WORKDIR /var/www/html
+ENTRYPOINT ["sh", "/usr/local/bin/aeris-site-setup"]
+CMD []

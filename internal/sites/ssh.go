@@ -19,6 +19,8 @@ import (
 	"syscall"
 
 	"golang.org/x/crypto/ssh"
+
+	"github.com/mirror-and-mountain/aeris-worker/internal/stack"
 )
 
 type SSHRequest struct {
@@ -159,7 +161,7 @@ func (m *Manager) sshStatusLocked(rec record) (SSHStatus, error) {
 }
 
 func (m *Manager) sshStatusContextLocked(ctx context.Context, rec record) (SSHStatus, error) {
-	status := SSHStatus{Port: rec.SSH.Port, Username: "www-data", Path: "/var/www/html/public", HostKey: rec.SSH.HostKey, Fingerprints: append([]string{}, rec.SSH.Fingerprints...)}
+	status := SSHStatus{Port: rec.SSH.Port, Username: "www-data", Path: workspacePath(rec), HostKey: rec.SSH.HostKey, Fingerprints: append([]string{}, rec.SSH.Fingerprints...)}
 	switch rec.SSH.State {
 	case "", "disabled":
 		return status, nil
@@ -447,15 +449,16 @@ func (m *Manager) runSSH(rec record, operation []string, output io.Writer) error
 }
 
 func (m *Manager) runSSHContext(ctx context.Context, rec record, operation []string, output io.Writer) error {
-	sshTemplate := filepath.Join(m.runtimeTemplates(rec), "compose.ssh.yaml")
-	if nativeSSHOpen(rec) && m.nativeSSHTemplateAvailable() {
+	args := m.composeArgs(rec, "compose.yaml")
+	if nativeSSHOpen(rec) && m.nativeSSHTemplateAvailable(rec) {
 		// Native SSH always uses the worker's restricted mount definition, even
 		// when this environment is pinned to an older runtime release.
-		sshTemplate = filepath.Join(m.templates, "compose.native-ssh.yaml")
+		args = append(args, stack.ComposeFiles(stack.Dir(m.root, rec.Application), rec.Application, "compose.native-ssh.yaml")...)
+	} else {
+		args = append(args, stack.ComposeFiles(m.runtimeTemplates(rec), rec.Application, "compose.ssh.yaml")...)
 	}
-	args := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.yaml"), "-f", sshTemplate}
 	if rec.SyncNetwork != "" {
-		args = append(args, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.ssh.sync.yaml"))
+		args = append(args, stack.ComposeFiles(m.runtimeTemplates(rec), rec.Application, "compose.ssh.sync.yaml")...)
 	}
 	args = append(args, "--profile", "ssh")
 	args = append(args, operation...)

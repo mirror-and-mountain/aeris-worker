@@ -14,8 +14,9 @@ import (
 	"reflect"
 	"time"
 
-	"github.com/mirror-and-mountain/aeris-worker/internal/backup"
 	"golang.org/x/sys/unix"
+
+	"github.com/mirror-and-mountain/aeris-worker/internal/backup"
 )
 
 const distributedSelectionFile = ".aeris-sync-selection.json"
@@ -81,7 +82,7 @@ func (m *Manager) writeDistributedSyncBundle(ctx context.Context, source record,
 			return 0, "", err
 		}
 		if themeSeed && directory.theme {
-			if err := m.copyTheme(ctx, source.Slug, theme, target); err != nil {
+			if err := m.copyCode(ctx, source.Application, source.Slug, theme, target); err != nil {
 				return 0, "", fmt.Errorf("copy source theme: %w", err)
 			}
 			continue
@@ -142,7 +143,7 @@ func (m *Manager) writeDistributedSyncBundle(ctx context.Context, source record,
 	if environment == "" {
 		environment = "development"
 	}
-	manifest := backup.Manifest{Version: backup.FormatVersion, SiteSlug: source.Slug, ThemeSlug: theme,
+	manifest := backup.Manifest{Version: backup.FormatVersion, SiteSlug: source.Slug, Application: source.Application, ThemeSlug: theme,
 		Environment: environment, URL: source.URL, TablePrefix: prefix, CreatedAt: time.Now().UTC()}
 	writeErr := backup.Write(&contextWriter{ctx: ctx, writer: writer}, files, database, manifest)
 	closeErr := errors.Join(output.Sync(), output.Close())
@@ -152,22 +153,22 @@ func (m *Manager) writeDistributedSyncBundle(ctx context.Context, source record,
 	return writer.wrote, hex.EncodeToString(hash.Sum(nil)), nil
 }
 
-func extractDistributedSyncBundle(ctx context.Context, input io.Reader, stage string, source RestoreExternalSource, theme string, selection EnvironmentSyncSelection) (backup.Manifest, error) {
-	return extractDistributedBundle(ctx, input, stage, source, theme, selection, false)
+func extractDistributedSyncBundle(ctx context.Context, input io.Reader, stage string, source RestoreExternalSource, application, theme string, selection EnvironmentSyncSelection) (backup.Manifest, error) {
+	return extractDistributedBundle(ctx, input, stage, source, application, theme, selection, false)
 }
 
-func extractDistributedBundle(ctx context.Context, input io.Reader, stage string, source RestoreExternalSource, theme string, selection EnvironmentSyncSelection, themeSeed bool) (backup.Manifest, error) {
+func extractDistributedBundle(ctx context.Context, input io.Reader, stage string, source RestoreExternalSource, application, theme string, selection EnvironmentSyncSelection, themeSeed bool) (backup.Manifest, error) {
 	var manifest backup.Manifest
 	var err error
 	if themeSeed {
-		manifest, err = backup.ExtractLimited(&contextReader{ctx: ctx, reader: input}, stage, maxThemeBytes+(1<<20), maxThemeEntries+16)
+		manifest, err = backup.ExtractLimited(&contextReader{ctx: ctx, reader: input}, stage, maxCodeBytes+(1<<20), maxCodeEntries+16)
 	} else {
 		manifest, err = backup.Extract(&contextReader{ctx: ctx, reader: input}, stage)
 	}
 	if err != nil {
 		return manifest, err
 	}
-	if manifest.SiteSlug != source.SiteSlug || manifest.Environment != source.Environment || manifest.ThemeSlug != theme {
+	if manifest.SiteSlug != source.SiteSlug || manifest.Environment != source.Environment || manifest.Application != application || manifest.ThemeSlug != theme {
 		return manifest, errors.New("selective sync bundle does not match the approved source")
 	}
 	sourceURL, err := url.Parse(manifest.URL)

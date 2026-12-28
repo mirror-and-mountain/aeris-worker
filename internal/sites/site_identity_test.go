@@ -74,7 +74,7 @@ func TestSiteIdentityWithLocalDocker(t *testing.T) {
 	requireIdentityTestHost(t)
 	t.Setenv("AERIS_SITE_ID_START", "541000")
 	t.Setenv("AERIS_SITE_ID_END", "541001")
-	templates, err := filepath.Abs("../../deploy/wordpress")
+	templates, err := filepath.Abs("../../deploy")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +91,7 @@ func TestSiteIdentityWithLocalDocker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := m.validateSiteIdentity(record{Site: Site{Slug: "identity-probe"}, Identity: id}); err != nil {
+	if err := m.validateSiteIdentity(record{Site: Site{Application: "meros", Slug: "identity-probe"}, Identity: id}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -132,7 +132,7 @@ func TestSiteIdentityRejectsRuntimeRegistryLoss(t *testing.T) {
 	if _, err := m.reserveSiteIdentity("second"); err == nil {
 		t.Fatal("allocated an identity after the registry disappeared")
 	}
-	if err := m.validateSiteIdentity(record{Site: Site{Slug: "first"}, Identity: id}); err == nil {
+	if err := m.validateSiteIdentity(record{Site: Site{Application: "meros", Slug: "first"}, Identity: id}); err == nil {
 		t.Fatal("accepted an identity after the registry disappeared")
 	}
 	if _, err := os.Lstat(filepath.Join(root, siteIdentityFile)); !os.IsNotExist(err) {
@@ -164,7 +164,7 @@ func TestSiteIdentityRejectsRuntimeRegistryRollback(t *testing.T) {
 	if _, err := m.reserveSiteIdentity("second"); err == nil {
 		t.Fatal("allocated an identity after the registry was rolled back")
 	}
-	if err := m.validateSiteIdentity(record{Site: Site{Slug: "first"}, Identity: id}); err == nil {
+	if err := m.validateSiteIdentity(record{Site: Site{Application: "meros", Slug: "first"}, Identity: id}); err == nil {
 		t.Fatal("accepted an identity after the registry was rolled back")
 	}
 }
@@ -323,16 +323,16 @@ func TestSiteIdentitiesPersistAndFailClosed(t *testing.T) {
 	if err := restarted.configureSiteIdentities(); err != nil {
 		t.Fatal(err)
 	}
-	if err := restarted.validateSiteIdentity(record{Site: Site{Slug: "first"}, Identity: first}); err != nil {
+	if err := restarted.validateSiteIdentity(record{Site: Site{Application: "meros", Slug: "first"}, Identity: first}); err != nil {
 		t.Fatal(err)
 	}
-	if err := restarted.validateSiteIdentity(record{Site: Site{Slug: "second"}, Identity: first}); err == nil {
+	if err := restarted.validateSiteIdentity(record{Site: Site{Application: "meros", Slug: "second"}, Identity: first}); err == nil {
 		t.Fatal("another environment's identity was accepted")
 	}
-	if err := restarted.validateSiteIdentity(record{Site: Site{Slug: "first"}}); err == nil {
+	if err := restarted.validateSiteIdentity(record{Site: Site{Application: "meros", Slug: "first"}}); err == nil {
 		t.Fatal("missing environment identity was accepted")
 	}
-	if err := restarted.validateSiteIdentity(record{Site: Site{Slug: "first"}, Identity: first, Runtime: &runtimeBinding{SiteUID: "33", SiteGID: "33"}}); err == nil {
+	if err := restarted.validateSiteIdentity(record{Site: Site{Application: "meros", Slug: "first"}, Identity: first, Runtime: &runtimeBinding{SiteUID: "33", SiteGID: "33"}}); err == nil {
 		t.Fatal("mismatched runtime identity was accepted")
 	}
 	t.Setenv("AERIS_SITE_ID_END", "540003")
@@ -359,12 +359,7 @@ func TestSiteIdentityAppliesToCreateAndDemo(t *testing.T) {
 	t.Setenv("AERIS_SITE_ID_START", "540100")
 	t.Setenv("AERIS_SITE_ID_END", "540110")
 	runner := &identityTestRunner{}
-	root, templates := filepath.Join(t.TempDir(), "state"), t.TempDir()
-	for _, name := range []string{"compose.yaml", "compose.setup.yaml", "compose.dev.yaml", "Dockerfile", "setup.sh", "deny-git.conf"} {
-		if err := os.WriteFile(filepath.Join(templates, name), nil, 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
+	root, templates := filepath.Join(t.TempDir(), "state"), testTemplates(t)
 	m, err := newManager(context.Background(), root, templates, "docker", runner)
 	if err != nil {
 		t.Fatal(err)
@@ -389,12 +384,12 @@ func TestSiteIdentityAppliesToCreateAndDemo(t *testing.T) {
 	if uid, gid := m.runtimeIDs(created); uid != id || gid != id || !contains(runner.args[0], id+":"+id) {
 		t.Fatal("provisioning did not use the reserved identity")
 	}
-	if m.runtimeImage(created) != "aeris-site-runtime:"+id+"-"+id {
+	if m.runtimeImage(created) != "aeris-worker-meros-runtime:"+id+"-"+id {
 		t.Fatal("runtime image did not use the reserved identity")
 	}
 	allocation := DefaultAllocation("development")
 	m.mu.Lock()
-	demo, err := m.reserveRestoreSite("demo", RestoreCreate{ThemeSlug: "theme", Environment: "development", Title: "Demo", Resources: &allocation}, &demoRecord{})
+	demo, err := m.reserveRestoreSite("demo", RestoreCreate{Application: "meros", ThemeSlug: "theme", Environment: "development", Title: "Demo", Resources: &allocation}, &demoRecord{})
 	m.mu.Unlock()
 	if err != nil || demo.Identity == nil || demo.Identity.ID == created.Identity.ID {
 		t.Fatalf("reserve separate demo identity: %#v %v", demo.Identity, err)

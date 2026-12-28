@@ -249,7 +249,7 @@ func TestEditorGatewayTicketsIsolationAndCredentialStripping(t *testing.T) {
 	}
 	res := call("POST", prefix+"bootstrap", "ticket="+session.Ticket, nil, "")
 	if res.Code != 303 || strings.Contains(res.Header().Get("Location"), session.Ticket) ||
-		!strings.Contains(res.Header().Get("Location"), url.QueryEscape(themePath(rec))) {
+		!strings.Contains(res.Header().Get("Location"), url.QueryEscape(codePath(rec))) {
 		t.Fatalf("bootstrap: %d %v", res.Code, res.Header())
 	}
 	cookies := res.Result().Cookies()

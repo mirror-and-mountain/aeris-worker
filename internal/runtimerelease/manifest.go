@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+
+	"github.com/mirror-and-mountain/aeris-worker/internal/apps"
 )
 
 var versionPattern = regexp.MustCompile(`^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-((?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$`)
@@ -17,6 +19,17 @@ var componentVersionPattern = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+(?:[.-]
 
 const imagePrefix = "ghcr.io/mirror-and-mountain/aeris-worker-"
 
+// SchemaVersion is the runtime release manifest schema this worker reads.
+const SchemaVersion = 2
+
+// SharedImages are the published image roles every app shares.
+var SharedImages = []string{"development-tools", "ssh", "editor"}
+
+// ApplicationImageRoles are the published image roles built separately for each app.
+var ApplicationImageRoles = []string{"runtime", "setup"}
+
+const maxApplications = 32
+
 // Manifest is the immutable runtime release metadata produced by the worker publisher.
 type Manifest struct {
 	SchemaVersion int                          `json:"schema_version"`
@@ -26,7 +39,36 @@ type Manifest struct {
 	SiteGID       int                          `json:"site_gid"`
 	MariaDBSeries string                       `json:"mariadb_series"`
 	Versions      map[string]ComponentVersions `json:"versions,omitempty"`
-	Images        map[string]string            `json:"images"`
+	// Images holds the shared image roles and the pinned MariaDB image.
+	Images map[string]string `json:"images"`
+	// Applications holds each app's own image roles, keyed by app ID.
+	Applications map[string]ApplicationImages `json:"applications"`
+}
+
+// ApplicationImages are the images published for one app.
+type ApplicationImages struct {
+	Runtime string `json:"runtime"`
+	Setup   string `json:"setup"`
+}
+
+// Image returns the published image for one of an app's roles.
+func (a ApplicationImages) Image(role string) string {
+	switch role {
+	case "runtime":
+		return a.Runtime
+	case "setup":
+		return a.Setup
+	}
+	return ""
+}
+
+// ImageName returns the published repository of a shared role or, when app is
+// set, of an app-specific role.
+func ImageName(app, role string) string {
+	if app == "" {
+		return imagePrefix + role
+	}
+	return imagePrefix + app + "-" + role
 }
 
 // ComponentVersions are the versions observed in a release's built images.
@@ -61,9 +103,9 @@ func Parse(input io.Reader, expectedVersion string) (Manifest, error) {
 		return Manifest{}, fmt.Errorf("decode runtime manifest: %w", err)
 	}
 	if len(expectedVersion) > 128 || !versionPattern.MatchString(expectedVersion) ||
-		manifest.Version != expectedVersion || manifest.SchemaVersion != 1 ||
+		manifest.Version != expectedVersion || manifest.SchemaVersion != SchemaVersion ||
 		!commitPattern.MatchString(manifest.SourceCommit) || manifest.SiteUID != 33 || manifest.SiteGID != 33 ||
-		!databaseSeriesPattern.MatchString(manifest.MariaDBSeries) || len(manifest.Images) != 6 {
+		!databaseSeriesPattern.MatchString(manifest.MariaDBSeries) || len(manifest.Images) != len(SharedImages)+1 {
 		return Manifest{}, errors.New("runtime manifest has invalid release metadata")
 	}
 	if manifest.Versions != nil {
@@ -82,11 +124,27 @@ func Parse(input io.Reader, expectedVersion string) (Manifest, error) {
 			}
 		}
 	}
-	for _, target := range []string{"runtime", "development-tools", "setup", "ssh", "editor"} {
-		prefix := imagePrefix + target + "@"
-		image := manifest.Images[target]
-		if len(image) <= len(prefix) || image[:len(prefix)] != prefix || !digestPattern.MatchString(image[len(prefix):]) {
-			return Manifest{}, fmt.Errorf("runtime manifest has invalid %s image", target)
+	for _, role := range SharedImages {
+		if !validImage(manifest.Images[role], ImageName("", role)) {
+			return Manifest{}, fmt.Errorf("runtime manifest has invalid %s image", role)
+		}
+	}
+	if len(manifest.Applications) == 0 || len(manifest.Applications) > maxApplications {
+		return Manifest{}, errors.New("runtime manifest has invalid applications")
+	}
+	for id, images := range manifest.Applications {
+		if !apps.ValidID(id) {
+			return Manifest{}, errors.New("runtime manifest has an invalid application ID")
+		}
+		for _, role := range ApplicationImageRoles {
+			if !validImage(images.Image(role), ImageName(id, role)) {
+				return Manifest{}, fmt.Errorf("runtime manifest has invalid %s %s image", id, role)
+			}
+		}
+	}
+	for _, id := range apps.IDs() {
+		if _, ok := manifest.Applications[id]; !ok {
+			return Manifest{}, fmt.Errorf("runtime manifest is missing application %s", id)
 		}
 	}
 	const databasePrefix = "docker.io/library/mariadb@"
@@ -96,6 +154,12 @@ func Parse(input io.Reader, expectedVersion string) (Manifest, error) {
 		return Manifest{}, errors.New("runtime manifest has invalid MariaDB image")
 	}
 	return manifest, nil
+}
+
+// validImage reports whether image is repository pinned to a sha256 digest.
+func validImage(image, repository string) bool {
+	prefix := repository + "@"
+	return len(image) > len(prefix) && image[:len(prefix)] == prefix && digestPattern.MatchString(image[len(prefix):])
 }
 
 func uniqueValue(decoder *json.Decoder, depth int) error {

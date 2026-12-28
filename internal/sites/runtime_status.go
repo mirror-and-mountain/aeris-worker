@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"path/filepath"
 	"strings"
 	"time"
 )
@@ -37,10 +36,7 @@ func (m *Manager) inspectRuntimeLocked(rec record, persist bool) (Site, error) {
 	}
 	ctx, cancel := context.WithTimeout(m.ctx, 5*time.Second)
 	defer cancel()
-	args := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.yaml"), "-f", filepath.Join(m.runtimeTemplates(rec), "compose.dev.yaml")}
-	if rec.SyncNetwork != "" {
-		args = append(args, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.sync.yaml"))
-	}
+	args := m.composeArgs(rec, siteLayers(rec)...)
 	args = append(args, "ps", "--all", "--format", "json")
 	var output bytes.Buffer
 	var runErr error
@@ -62,9 +58,9 @@ func (m *Manager) inspectRuntimeLocked(rec record, persist bool) (Site, error) {
 		}
 		return Site{}, fmt.Errorf("decode site %s runtime: %w", rec.Slug, err)
 	}
-	required := map[string]bool{"wordpress": false, "mariadb": false, "test-db": false}
+	required := map[string]bool{appService: false, databaseService: false, testDatabaseService: false}
 	if rec.Environment != "" && rec.Environment != "development" {
-		delete(required, "test-db")
+		delete(required, testDatabaseService)
 	}
 	if rec.DNSProxyEnabled {
 		required["dns-proxy"] = false

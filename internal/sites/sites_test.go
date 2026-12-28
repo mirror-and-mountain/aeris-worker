@@ -11,6 +11,10 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/mirror-and-mountain/aeris-worker/internal/apps"
+	"github.com/mirror-and-mountain/aeris-worker/internal/runtimerelease"
+	"github.com/mirror-and-mountain/aeris-worker/internal/stack"
 )
 
 type fakeRunner struct {
@@ -35,7 +39,7 @@ func (r *fakeRunner) Run(_ context.Context, _ string, args []string, env []strin
 		state := r.states[project]
 		data := healthyRuntimeJSON
 		if state == "stopped" {
-			data = `[{"Service":"wordpress","State":"exited"},{"Service":"mariadb","State":"exited"}]`
+			data = `[{"Service":"app","State":"exited"},{"Service":"database","State":"exited"}]`
 		}
 		if state == "removed" {
 			data = `[]`
@@ -72,13 +76,7 @@ func (r *fakeRunner) Run(_ context.Context, _ string, args []string, env []strin
 func newTestManager(t *testing.T, runner Runner) *Manager {
 	t.Helper()
 	root := filepath.Join(t.TempDir(), "state")
-	templates := t.TempDir()
-	for _, file := range []string{"compose.yaml", "compose.setup.yaml", "compose.dev.yaml", "Dockerfile", "setup.sh", "deny-git.conf"} {
-		if err := os.WriteFile(filepath.Join(templates, file), nil, 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	m, err := newManager(context.Background(), root, templates, "podman", runner)
+	m, err := newManager(context.Background(), root, testTemplates(t), "podman", runner)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,6 +90,37 @@ func newTestManager(t *testing.T, runner Runner) *Manager {
 	return m
 }
 
+// testTemplates returns the repository's environment template source.
+func testTemplates(t *testing.T) string {
+	t.Helper()
+	templates, err := filepath.Abs(filepath.Join("..", "..", "deploy"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return templates
+}
+
+// overrideTemplates replaces assembled Meros templates and drops the app's
+// Compose overlays so tests run exactly the given Compose definitions.
+func overrideTemplates(t *testing.T, m *Manager, files map[string]string) {
+	t.Helper()
+	dir := stack.Dir(m.root, "meros")
+	overlays, err := filepath.Glob(filepath.Join(dir, "compose*.meros.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, overlay := range overlays {
+		if err := os.Remove(overlay); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, content := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func validRequest(t *testing.T) Request {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -103,7 +132,7 @@ func validRequest(t *testing.T) Request {
 		t.Fatal(err)
 	}
 	allocation := DefaultAllocation("development")
-	return Request{Slug: "example-site", Title: "Example", Port: port, AdminUser: "admin", AdminEmail: "admin@example.test", AdminPassword: "temporary-secret", Resources: &allocation}
+	return Request{Application: "meros", Slug: "example-site", Title: "Example", Port: port, AdminUser: "admin", AdminEmail: "admin@example.test", AdminPassword: "temporary-secret", Resources: &allocation}
 }
 
 func TestUpdateBusyReportsMutationsAndSynchronization(t *testing.T) {
@@ -116,7 +145,7 @@ func TestUpdateBusyReportsMutationsAndSynchronization(t *testing.T) {
 	}
 	m.mu.Lock()
 	err := m.writeRecord(record{
-		Site:    Site{Slug: "example-site", Status: "provisioning"},
+		Site:    Site{Application: "meros", Slug: "example-site", Status: "provisioning"},
 		Project: "aeris-example-site-012345abcdef",
 	})
 	m.mu.Unlock()
@@ -313,12 +342,12 @@ func TestContainerReadinessUsesProjectContainerAndDoesNotPassWorkerToken(t *test
 	t.Setenv("AERIS_API_TOKEN", "a-secret-worker-token-that-is-long-enough")
 	runner := &fakeRunner{}
 	m := newTestManager(t, runner)
-	rec := record{Site: Site{Slug: "example", Port: 8082}, Project: "aeris-example"}
+	rec := record{Site: Site{Application: "meros", Slug: "example", Port: 8082}, Project: "aeris-example"}
 	if err := m.waitForContainerSite(context.Background(), rec); err != nil {
 		t.Fatal(err)
 	}
 	if len(runner.args) != 1 || !contains(runner.args[0], "exec") ||
-		!contains(runner.args[0], "aeris-example") || !contains(runner.args[0], "wordpress") {
+		!contains(runner.args[0], "aeris-example") || !contains(runner.args[0], appService) {
 		t.Fatalf("unexpected readiness command: %#v", runner.args)
 	}
 	if contains(runner.envs[0], "AERIS_API_TOKEN=a-secret-worker-token-that-is-long-enough") {
@@ -344,7 +373,7 @@ func TestManagedEnvironmentMetadata(t *testing.T) {
 		{"production", "production"},
 	} {
 		t.Run(tc.environment, func(t *testing.T) {
-			env := m.environment(record{Site: Site{Environment: tc.environment}}, Request{})
+			env := m.environment(record{Site: Site{Application: "meros", Environment: tc.environment}}, Request{})
 			if !contains(env, "AERIS_MANAGED=true") || !contains(env, "AERIS_ENVIRONMENT_TYPE="+tc.want) {
 				t.Fatalf("managed environment metadata missing for %q", tc.environment)
 			}
@@ -383,7 +412,7 @@ func TestSiteOwnershipIDsAreValidated(t *testing.T) {
 		t.Fatal("configured site ownership was not passed to Compose")
 	}
 	managed := m.environment(record{
-		Site:    Site{Slug: "example"},
+		Site:    Site{Application: "meros", Slug: "example"},
 		Project: "aeris-example-012345abcdef",
 	}, Request{})
 	for _, value := range []string{
@@ -407,18 +436,18 @@ func TestGitThemeUsesAllowedCredentialFreeRepositoryOnlyForSetup(t *testing.T) {
 	runner := &fakeRunner{}
 	m := newTestManager(t, runner)
 	req := validRequest(t)
-	req.ThemeSource = "git"
-	req.ThemeRepository = "https://github.com/example/theme.git"
-	req.ThemeRef = "feature/example"
+	req.Source = "git"
+	req.SourceRepository = "https://github.com/example/theme.git"
+	req.SourceRef = "feature/example"
 	if _, err := m.Create(req); err != nil {
 		t.Fatal(err)
 	}
 	m.jobs.Wait()
-	if len(runner.envs) != 3 || !contains(runner.envs[1], "SITE_THEME_SOURCE=git") ||
-		!contains(runner.envs[1], "SITE_THEME_REPOSITORY="+req.ThemeRepository) ||
-		!contains(runner.envs[1], "SITE_THEME_REF="+req.ThemeRef) ||
-		contains(runner.envs[0], "SITE_THEME_REPOSITORY="+req.ThemeRepository) ||
-		contains(runner.envs[2], "SITE_THEME_REPOSITORY="+req.ThemeRepository) {
+	if len(runner.envs) != 3 || !contains(runner.envs[1], "SITE_SOURCE=git") ||
+		!contains(runner.envs[1], "SITE_SOURCE_REPOSITORY="+req.SourceRepository) ||
+		!contains(runner.envs[1], "SITE_SOURCE_REF="+req.SourceRef) ||
+		contains(runner.envs[0], "SITE_SOURCE_REPOSITORY="+req.SourceRepository) ||
+		contains(runner.envs[2], "SITE_SOURCE_REPOSITORY="+req.SourceRepository) {
 		t.Fatal("repository settings were not confined to setup")
 	}
 }
@@ -429,7 +458,7 @@ func TestGitThemeRejectsCredentialsUnapprovedHostsAndInvalidInputs(t *testing.T)
 		t.Fatal(err)
 	}
 	req := validRequest(t)
-	req.ThemeSource = "git"
+	req.Source = "git"
 	for _, repo := range []string{
 		"https://token@github.com/example/theme.git",
 		"https://github.com/example/theme.git?token=secret",
@@ -439,21 +468,21 @@ func TestGitThemeRejectsCredentialsUnapprovedHostsAndInvalidInputs(t *testing.T)
 		"https://evil.example/example/theme.git",
 		"https://github.com/example/%74heme.git",
 	} {
-		req.ThemeRepository = repo
+		req.SourceRepository = repo
 		if err := validate(req, hosts); !errors.Is(err, ErrInvalid) || strings.Contains(err.Error(), "secret") {
 			t.Fatalf("repository %q accepted or exposed: %v", repo, err)
 		}
 	}
-	req.ThemeRepository = "https://git.example.test/group/theme.git"
-	req.ThemeRef = "bad..ref"
+	req.SourceRepository = "https://git.example.test/group/theme.git"
+	req.SourceRef = "bad..ref"
 	if err := validate(req, hosts); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("invalid ref accepted: %v", err)
 	}
-	req.ThemeRef = ""
+	req.SourceRef = ""
 	if err := validate(req, hosts); err != nil {
 		t.Fatalf("allowed repository rejected: %v", err)
 	}
-	req.ThemeSource = "composer"
+	req.Source = "composer"
 	if err := validate(req, hosts); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("repository accepted for Composer source: %v", err)
 	}
@@ -501,4 +530,36 @@ func contains(values []string, value string) bool {
 		}
 	}
 	return false
+}
+
+// testRuntimeManifest returns a valid release manifest whose images are pinned
+// to a fake digest built from character.
+func testRuntimeManifest(character, version, series, database string) runtimerelease.Manifest {
+	digest := "sha256:" + strings.Repeat(character, 64)
+	if database == "" {
+		database = "docker.io/library/mariadb@" + digest
+	}
+	manifest := runtimerelease.Manifest{SchemaVersion: runtimerelease.SchemaVersion, Version: version,
+		SourceCommit: strings.Repeat("b", 40), SiteUID: 33, SiteGID: 33, MariaDBSeries: series,
+		Images: map[string]string{"mariadb": database}, Applications: map[string]runtimerelease.ApplicationImages{}}
+	for _, role := range runtimerelease.SharedImages {
+		manifest.Images[role] = runtimerelease.ImageName("", role) + "@" + digest
+	}
+	for _, app := range apps.IDs() {
+		manifest.Applications[app] = runtimerelease.ApplicationImages{
+			Runtime: runtimerelease.ImageName(app, "runtime") + "@" + digest,
+			Setup:   runtimerelease.ImageName(app, "setup") + "@" + digest,
+		}
+	}
+	return manifest
+}
+
+// testReleaseTemplates returns the repository's source templates as published in a release.
+func testReleaseTemplates(t *testing.T) map[string]runtimerelease.File {
+	t.Helper()
+	files, err := stack.Load(testTemplates(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return files
 }

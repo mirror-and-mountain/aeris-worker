@@ -53,7 +53,7 @@ func TestDistributedSyncExportBindsSelectionAndHoldsFenceDuringTransfer(t *testi
 	stage := filepath.Join(t.TempDir(), "stage")
 	manifest, err := extractDistributedSyncBundle(context.Background(), reader, stage, RestoreExternalSource{
 		SiteSlug: source.Slug, Environment: source.Environment,
-	}, source.ThemeSlug, req.Selection)
+	}, source.Application, source.ThemeSlug, req.Selection)
 	if err != nil || manifest.TablePrefix != "wp_" {
 		t.Fatalf("extract: %#v %v", manifest, err)
 	}

@@ -224,7 +224,7 @@ func TestExtractRefusesExistingStagingDirectory(t *testing.T) {
 }
 
 func testManifest() Manifest {
-	return Manifest{Version: FormatVersion, SiteSlug: "site", ThemeSlug: "theme", Environment: "production",
+	return Manifest{Application: "meros", Version: FormatVersion, SiteSlug: "site", ThemeSlug: "theme", Environment: "production",
 		URL: "https://example.test", TablePrefix: "custom_", CreatedAt: time.Now().UTC()}
 }
 

@@ -31,7 +31,7 @@ type SiteService interface {
 	ConfigureSSH(string, sites.SSHRequest) (sites.SSHStatus, error)
 	DisableSSH(string) (sites.SSHStatus, error)
 	ReleaseManagedIngress(string, string, bool) error
-	UpdateWordPressAddress(string, string, string) (sites.Site, error)
+	UpdateAddress(string, string, string) (sites.Site, error)
 	StartEnvironmentSync(string, sites.EnvironmentSyncRequest) (sites.EnvironmentSyncStatus, error)
 	EnvironmentSyncStatus(string, string) (sites.EnvironmentSyncStatus, error)
 	RestoreEnvironmentSync(string, string) (sites.EnvironmentSyncStatus, error)
@@ -1226,7 +1226,7 @@ func NewHandlerWithGate(token string, service SiteService, updater WorkerUpdateS
 			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
 			return
 		}
-		result, err := service.UpdateWordPressAddress(r.PathValue("slug"), request.ExpectedURL, request.PublicURL)
+		result, err := service.UpdateAddress(r.PathValue("slug"), request.ExpectedURL, request.PublicURL)
 		if err != nil {
 			siteError(w, err)
 			return

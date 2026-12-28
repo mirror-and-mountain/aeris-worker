@@ -1,0 +1,7 @@
+services:
+  app:
+    networks: [default, aeris-sync]
+networks:
+  aeris-sync:
+    external: true
+    name: ${SYNC_NETWORK_NAME:?Set SYNC_NETWORK_NAME}

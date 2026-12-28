@@ -58,14 +58,14 @@ func TestAddressUpdateBacksUpVerifiesAndSupportsRetry(t *testing.T) {
 	m.jobs.Wait()
 	runner.home, runner.siteURL = req.PublicURL, req.PublicURL
 	newURL := "https://new.example.test"
-	if _, err := m.UpdateWordPressAddress(req.Slug, "https://wrong.example.test", newURL); !errors.Is(err, ErrConflict) || runner.backups != 0 {
+	if _, err := m.UpdateAddress(req.Slug, "https://wrong.example.test", newURL); !errors.Is(err, ErrConflict) || runner.backups != 0 {
 		t.Fatalf("stale update accepted: %v", err)
 	}
-	site, err := m.UpdateWordPressAddress(req.Slug, req.PublicURL, newURL)
+	site, err := m.UpdateAddress(req.Slug, req.PublicURL, newURL)
 	if err != nil || site.URL != newURL || runner.backups != 1 {
 		t.Fatalf("address update = %#v %v", site, err)
 	}
-	if _, err := m.UpdateWordPressAddress(req.Slug, req.PublicURL, newURL); err != nil || runner.backups != 1 {
+	if _, err := m.UpdateAddress(req.Slug, req.PublicURL, newURL); err != nil || runner.backups != 1 {
 		t.Fatalf("idempotent retry: %v", err)
 	}
 	backups, err := os.ReadDir(filepath.Join(m.root, req.Slug, "address-backups"))
@@ -77,7 +77,7 @@ func TestAddressUpdateBacksUpVerifiesAndSupportsRetry(t *testing.T) {
 		t.Fatalf("backup permissions: %v", err)
 	}
 	runner.failMutation = true
-	if _, err := m.UpdateWordPressAddress(req.Slug, newURL, "https://third.example.test"); !errors.Is(err, ErrAddressPartial) {
+	if _, err := m.UpdateAddress(req.Slug, newURL, "https://third.example.test"); !errors.Is(err, ErrAddressPartial) {
 		t.Fatalf("partial update not surfaced: %v", err)
 	}
 	site, err = m.Get(req.Slug)

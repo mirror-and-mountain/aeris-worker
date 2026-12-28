@@ -1,0 +1,5 @@
+services:
+  ssh:
+    environment:
+      MEROS_ENVIRONMENT: ${SITE_ENVIRONMENT:-development}
+      AERIS_SESSION_ENV: MEROS_ENVIRONMENT

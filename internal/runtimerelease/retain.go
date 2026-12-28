@@ -12,7 +12,12 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/mirror-and-mountain/aeris-worker/internal/stack"
 )
+
+// runtimeDockerfile is the per-app build definition generated from a release's images.
+const runtimeDockerfile = "Dockerfile.aeris-runtime"
 
 // Snapshot identifies an immutable set of release templates retained by a worker.
 type Snapshot struct {
@@ -26,9 +31,47 @@ func snapshotDirectory(root string, snapshot Snapshot) string {
 	return filepath.Join(root, ".runtime-releases", digest)
 }
 
-// TemplatesPath returns the template path of a previously verified snapshot.
-func TemplatesPath(root string, snapshot Snapshot) string {
-	return filepath.Join(snapshotDirectory(root, snapshot), "templates")
+// TemplatesPath returns an app's assembled template path in a previously verified snapshot.
+func TemplatesPath(root string, snapshot Snapshot, app string) string {
+	return filepath.Join(snapshotDirectory(root, snapshot), "templates", app)
+}
+
+// snapshotFiles returns every file a retained snapshot holds: the manifest, the
+// published source templates and, for each app, its assembled templates plus a
+// Dockerfile.aeris-runtime derived from the app's digest-pinned images.
+func snapshotFiles(bundle Bundle) (map[string]File, error) {
+	if err := validateBundle(bundle); err != nil {
+		return nil, err
+	}
+	files := make(map[string]File)
+	for name, file := range bundle.Templates {
+		files[filepath.Join("source", filepath.FromSlash(name))] = File{Data: file.Data, Mode: 0600 | (file.Mode & 0100)}
+	}
+	for app := range bundle.Manifest.Applications {
+		assembled, err := stack.Assemble(bundle.Templates, app)
+		if err != nil {
+			return nil, err
+		}
+		if _, exists := assembled[runtimeDockerfile]; exists {
+			return nil, errors.New("runtime bundle conflicts with the generated Dockerfile")
+		}
+		dockerfile, err := DerivedDockerfile(bundle, app)
+		if err != nil {
+			return nil, err
+		}
+		// Published templates are retained intact; the generated Dockerfile is an
+		// additional build definition based solely on their digest-pinned images.
+		assembled[runtimeDockerfile] = File{Data: []byte(dockerfile), Mode: 0600}
+		for name, file := range assembled {
+			files[filepath.Join("templates", app, filepath.FromSlash(name))] = File{Data: file.Data, Mode: 0600 | (file.Mode & 0100)}
+		}
+	}
+	manifest, err := json.Marshal(bundle.Manifest)
+	if err != nil {
+		return nil, err
+	}
+	files["manifest.json"] = File{Data: manifest, Mode: 0600}
+	return files, nil
 }
 
 // Retain atomically stores a validated bundle in a private worker data directory.
@@ -38,31 +81,10 @@ func Retain(root, reference string, bundle Bundle) (Snapshot, error) {
 	if !validReference(reference, bundle.Manifest.Version) {
 		return snapshot, ErrInvalidRelease
 	}
-	if err := validateBundle(bundle); err != nil {
-		return snapshot, err
-	}
-	dockerfile, err := DerivedDockerfile(bundle)
+	files, err := snapshotFiles(bundle)
 	if err != nil {
 		return snapshot, err
 	}
-	files := make(map[string]File, len(bundle.Templates)+1)
-	for name, file := range bundle.Templates {
-		files[filepath.Join("templates", filepath.FromSlash(name))] = File{
-			Data: file.Data,
-			Mode: 0600 | (file.Mode & 0100),
-		}
-	}
-	if _, exists := files[filepath.Join("templates", "Dockerfile.aeris-runtime")]; exists {
-		return Snapshot{}, errors.New("runtime bundle conflicts with the generated Dockerfile")
-	}
-	// Published templates are retained intact; the generated Dockerfile is an
-	// additional build definition based solely on their digest-pinned images.
-	files[filepath.Join("templates", "Dockerfile.aeris-runtime")] = File{Data: []byte(dockerfile), Mode: 0600}
-	manifest, err := json.Marshal(bundle.Manifest)
-	if err != nil {
-		return snapshot, err
-	}
-	files["manifest.json"] = File{Data: manifest, Mode: 0600}
 	snapshot = Snapshot{Reference: reference, Manifest: bundle.Manifest, Fingerprint: fingerprint(files)}
 
 	info, err := os.Lstat(root)
@@ -141,10 +163,13 @@ func Retain(root, reference string, bundle Bundle) (Snapshot, error) {
 	return snapshot, nil
 }
 
-// Verify checks that a retained snapshot still matches its recorded fingerprint.
+// Verify checks that a retained snapshot still matches its recorded fingerprint
+// and that its assembled templates derive exactly from its source templates.
+// It returns the snapshot's templates directory.
 func Verify(root string, snapshot Snapshot) (string, error) {
 	if !validReference(snapshot.Reference, snapshot.Manifest.Version) ||
-		len(snapshot.Fingerprint) != 64 || strings.Trim(snapshot.Fingerprint, "0123456789abcdef") != "" {
+		len(snapshot.Fingerprint) != 64 || strings.Trim(snapshot.Fingerprint, "0123456789abcdef") != "" ||
+		len(snapshot.Manifest.Applications) > maxApplications {
 		return "", ErrInvalidRelease
 	}
 	cache := filepath.Join(root, ".runtime-releases")
@@ -155,6 +180,8 @@ func Verify(root string, snapshot Snapshot) (string, error) {
 			return "", errors.New("retained runtime release directory is missing or unsafe")
 		}
 	}
+	copies := int64(len(snapshot.Manifest.Applications)) + 1
+	maxCount, maxSize := int(copies)*(stack.MaxFiles+1)+1, copies*(maxBundleSize+(1<<20))
 	files := make(map[string]File)
 	var total int64
 	err := filepath.WalkDir(destination, func(name string, entry fs.DirEntry, err error) error {
@@ -171,11 +198,11 @@ func Verify(root string, snapshot Snapshot) (string, error) {
 			}
 			return nil
 		}
-		if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 1<<20 || info.Size() < 0 || len(files) >= 1002 {
+		if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 1<<20 || info.Size() < 0 || len(files) >= maxCount {
 			return errors.New("retained runtime file is unsafe")
 		}
 		total += info.Size()
-		if total > maxBundleSize+(1<<20) {
+		if total > maxSize {
 			return errors.New("retained runtime files exceed size limit")
 		}
 		relative, err := filepath.Rel(destination, name)
@@ -201,49 +228,58 @@ func Verify(root string, snapshot Snapshot) (string, error) {
 	}
 	bundle := Bundle{Manifest: snapshot.Manifest, Templates: make(map[string]File)}
 	for name, file := range files {
-		if name == "manifest.json" || name == filepath.Join("templates", "Dockerfile.aeris-runtime") {
+		relative, err := filepath.Rel("source", name)
+		if err != nil || relative == "." || strings.HasPrefix(relative, "..") {
 			continue
-		}
-		relative, err := filepath.Rel("templates", name)
-		if err != nil || relative == "." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) {
-			return "", errors.New("unexpected retained runtime file")
 		}
 		bundle.Templates[filepath.ToSlash(relative)] = file
 	}
-	dockerfile, err := DerivedDockerfile(bundle)
-	if err != nil || !bytes.Equal(files[filepath.Join("templates", "Dockerfile.aeris-runtime")].Data, []byte(dockerfile)) {
-		return "", errors.New("retained runtime build definition differs")
+	expected, err := snapshotFiles(bundle)
+	if err != nil {
+		return "", fmt.Errorf("retained runtime templates are invalid: %w", err)
+	}
+	if len(expected) != len(files) {
+		return "", errors.New("retained runtime contains unexpected files")
+	}
+	for name, file := range expected {
+		actual, ok := files[name]
+		if !ok || actual.Mode != file.Mode || !bytes.Equal(actual.Data, file.Data) {
+			return "", errors.New("retained runtime build definition differs")
+		}
 	}
 	return filepath.Join(destination, "templates"), nil
 }
 
-// VerifyForUse also requires Compose templates to support immutable image selection.
+// VerifyForUse also requires every app's Compose templates to support
+// immutable image selection.
 func VerifyForUse(root string, snapshot Snapshot) (string, error) {
 	dir, err := Verify(root, snapshot)
 	if err != nil {
 		return "", err
 	}
 	required := map[string][]string{
-		"compose.yaml":            {"${AERIS_WORDPRESS_IMAGE", "${AERIS_MARIADB_IMAGE", "${AERIS_RUNTIME_DOCKERFILE"},
-		"compose.dev.yaml":        {"test-db:", "${AERIS_MARIADB_IMAGE"},
+		"compose.yaml":            {"${AERIS_APP_IMAGE", "${AERIS_DATABASE_IMAGE", "${AERIS_RUNTIME_DOCKERFILE"},
+		"compose.dev.yaml":        {"test-db:", "${AERIS_DATABASE_IMAGE"},
 		"compose.setup.yaml":      {"${AERIS_SETUP_IMAGE", "${AERIS_RUNTIME_DOCKERFILE"},
 		"compose.ssh.yaml":        {"${AERIS_SSH_IMAGE", "${AERIS_RUNTIME_DOCKERFILE"},
 		"compose.editor.yaml":     {"${AERIS_EDITOR_IMAGE", "${AERIS_RUNTIME_DOCKERFILE"},
-		"compose.dns.yaml":        {"${AERIS_WORDPRESS_IMAGE", "${AERIS_DNS_PROXY_IP", "dns-proxy"},
-		"compose.dns.base.yaml":   {"wordpress:", "mariadb:", "${AERIS_DNS_RESOLV_CONF", "dns-proxy"},
+		"compose.dns.yaml":        {"${AERIS_APP_IMAGE", "${AERIS_DNS_PROXY_IP", "dns-proxy"},
+		"compose.dns.base.yaml":   {"app:", "database:", "${AERIS_DNS_RESOLV_CONF", "dns-proxy"},
 		"compose.dns.dev.yaml":    {"test-db:", "${AERIS_DNS_RESOLV_CONF", "dns-proxy"},
 		"compose.dns.setup.yaml":  {"setup:", "${AERIS_DNS_RESOLV_CONF", "dns-proxy"},
 		"compose.dns.ssh.yaml":    {"ssh:", "${AERIS_DNS_RESOLV_CONF", "dns-proxy"},
 		"compose.dns.editor.yaml": {"editor:", "${AERIS_DNS_RESOLV_CONF", "dns-proxy"},
 	}
-	for name, markers := range required {
-		content, err := os.ReadFile(filepath.Join(dir, name))
-		if err != nil {
-			return "", err
-		}
-		for _, marker := range markers {
-			if !bytes.Contains(content, []byte(marker)) {
-				return "", fmt.Errorf("runtime template %s does not support immutable image selection", name)
+	for app := range snapshot.Manifest.Applications {
+		for name, markers := range required {
+			content, err := os.ReadFile(filepath.Join(dir, app, name))
+			if err != nil {
+				return "", err
+			}
+			for _, marker := range markers {
+				if !bytes.Contains(content, []byte(marker)) {
+					return "", fmt.Errorf("runtime template %s/%s does not support immutable image selection", app, name)
+				}
 			}
 		}
 	}

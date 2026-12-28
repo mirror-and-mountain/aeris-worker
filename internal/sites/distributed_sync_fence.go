@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+
+	"github.com/mirror-and-mountain/aeris-worker/internal/apps"
 )
 
 type DistributedSyncFenceRequest struct {
@@ -67,6 +69,9 @@ func (m *Manager) AcquireDistributedSyncFence(slug string, req DistributedSyncFe
 	}
 	rec, err := m.lifecycleRecord(slug)
 	if err != nil {
+		return DistributedSyncFenceStatus{}, err
+	}
+	if err := requireCapability(rec.Application, apps.PortalSync); err != nil {
 		return DistributedSyncFenceStatus{}, err
 	}
 	root := groupRoot(rec)

@@ -54,7 +54,7 @@ func TestMaintenanceLockPreventsWorkerRestartDuringManagedCheck(t *testing.T) {
 	if _, err := AcquireWorkerDataLock(root); err == nil {
 		t.Fatal("second worker acquired maintenance lock")
 	}
-	sites, err := InspectRunningManagedSitesLocked(context.Background(), root, "unused", "docker", lock)
+	sites, err := InspectRunningManagedSitesLocked(context.Background(), root, testTemplates(t), "docker", lock)
 	if err != nil || len(sites) != 0 {
 		t.Fatalf("locked inspection = %v, %v", sites, err)
 	}
@@ -76,17 +76,9 @@ func TestManagerTakesOwnershipOfMaintenanceLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(root) })
-	dataDir, templateDir := filepath.Join(root, "data"), filepath.Join(root, "templates")
+	dataDir, templateDir := filepath.Join(root, "data"), testTemplates(t)
 	if err := os.Mkdir(dataDir, 0700); err != nil {
 		t.Fatal(err)
-	}
-	if err := os.Mkdir(templateDir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{"compose.yaml", "compose.setup.yaml", "compose.dev.yaml", "Dockerfile", "setup.sh", "deny-git.conf"} {
-		if err := os.WriteFile(filepath.Join(templateDir, name), []byte("template"), 0600); err != nil {
-			t.Fatal(err)
-		}
 	}
 	lock, err := AcquireWorkerDataLock(dataDir)
 	if err != nil {
@@ -164,7 +156,7 @@ func TestDecommissionReconcilesRemovedRecordWithoutDeletingData(t *testing.T) {
 	if err := os.Mkdir(siteDir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	rec := record{Site: Site{Slug: "example", Status: "removed"}, Project: "aeris-example-012345abcdef"}
+	rec := record{Site: Site{Application: "meros", Slug: "example", Status: "removed"}, Project: "aeris-example-012345abcdef"}
 	data, err := json.Marshal(rec)
 	if err != nil {
 		t.Fatal(err)

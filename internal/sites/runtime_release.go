@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/mirror-and-mountain/aeris-worker/internal/runtimerelease"
+	"github.com/mirror-and-mountain/aeris-worker/internal/stack"
 )
 
 type runtimeBinding struct {
@@ -165,23 +167,48 @@ func (m *Manager) runtimeIDs(rec record) (string, string) {
 
 func (m *Manager) runtimeTemplates(rec record) string {
 	if rec.Runtime == nil {
-		return m.templates
+		return stack.Dir(m.root, rec.Application)
 	}
-	return runtimerelease.TemplatesPath(m.root, rec.Runtime.Release)
+	return runtimerelease.TemplatesPath(m.root, rec.Runtime.Release, rec.Application)
 }
 
-func runtimeImageSuffix(rec record, uid, gid string) string {
-	digest := strings.TrimPrefix(rec.Runtime.Release.Reference, "ghcr.io/mirror-and-mountain/aeris-worker-release@sha256:")
-	return "-" + digest + ":" + uid + "-" + gid
+// composeArgs starts a Compose command for a site with the given template
+// layers, each followed by the site application's overlay when it has one.
+func (m *Manager) composeArgs(rec record, layers ...string) []string {
+	return append([]string{"compose", "-p", rec.Project}, stack.ComposeFiles(m.runtimeTemplates(rec), rec.Application, layers...)...)
 }
 
-func (m *Manager) runtimeImage(rec record) string {
-	if rec.Runtime == nil {
-		uid, gid := m.runtimeIDs(rec)
-		return "aeris-site-runtime:" + uid + "-" + gid
+// siteLayers returns the Compose layers that define a site's running services.
+func siteLayers(rec record) []string {
+	if rec.SyncNetwork != "" {
+		return []string{"compose.yaml", "compose.dev.yaml", "compose.sync.yaml"}
 	}
+	return []string{"compose.yaml", "compose.dev.yaml"}
+}
+
+// localImage returns the local tag of a site image role. Tags mirror the
+// published names: aeris-worker-<role> for shared roles and
+// aeris-worker-<app>-<role> for app-specific ones. Release-pinned sites add the
+// release digest so each release builds its own images.
+func (m *Manager) localImage(rec record, role string) string {
+	app := ""
+	if slices.Contains(runtimerelease.ApplicationImageRoles, role) {
+		app = rec.Application
+	}
+	name := strings.TrimPrefix(runtimerelease.ImageName(app, role), "ghcr.io/mirror-and-mountain/")
 	uid, gid := m.runtimeIDs(rec)
-	return "aeris-site-runtime" + runtimeImageSuffix(rec, uid, gid)
+	tag := uid + "-" + gid
+	if rec.Runtime != nil {
+		name += "-" + strings.TrimPrefix(rec.Runtime.Release.Reference, "ghcr.io/mirror-and-mountain/aeris-worker-release@sha256:")
+	} else if role == "editor" {
+		tag = editorVersion + "-" + tag
+	}
+	return name + ":" + tag
+}
+
+// runtimeImage returns the local tag of a site's application runtime image.
+func (m *Manager) runtimeImage(rec record) string {
+	return m.localImage(rec, "runtime")
 }
 
 // InspectRuntimeRelease validates the manifest and templates of an immutable release.

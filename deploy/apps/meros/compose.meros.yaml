@@ -1,0 +1,4 @@
+services:
+  app:
+    environment:
+      MEROS_ENVIRONMENT: ${SITE_ENVIRONMENT:-development}

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/mirror-and-mountain/aeris-worker/internal/apps"
 	"golang.org/x/sys/unix"
 )
 
@@ -82,14 +83,15 @@ func (m *Manager) prepareThemeSeed(ctx context.Context, req Request) (directory 
 		}
 	}()
 	stage := filepath.Join(work, "archive")
-	if _, err := extractDistributedBundle(ctx, file, stage, seed.Source, req.ThemeSlug, EnvironmentSyncSelection{Theme: true}, true); err != nil {
+	if _, err := extractDistributedBundle(ctx, file, stage, seed.Source, req.Application, req.ThemeSlug, EnvironmentSyncSelection{Theme: true}, true); err != nil {
 		return "", fmt.Errorf("validate theme seed: %w", err)
 	}
 	root, err := unix.Open(filepath.Join(stage, "files"), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return "", err
 	}
-	source, openErr := openSyncDirectoryAt(root, filepath.Join("public", "wp-content", "themes", req.ThemeSlug))
+	definition, _ := apps.Lookup(req.Application)
+	source, openErr := openSyncDirectoryAt(root, filepath.FromSlash(definition.CodePath(req.ThemeSlug)))
 	closeErr := unix.Close(root)
 	if err := errors.Join(openErr, closeErr); err != nil {
 		return "", err
@@ -98,9 +100,8 @@ func (m *Manager) prepareThemeSeed(ctx context.Context, req Request) (directory 
 	if err := os.Mkdir(target, 0755); err != nil {
 		return "", errors.Join(err, source.Close())
 	}
-	var entries int
-	var size int64
-	if err := errors.Join(copyThemeDirectory(ctx, source, target, &entries, &size), source.Close(), ctx.Err()); err != nil {
+	copier := codeCopy{excludes: definition.CodeExcludes}
+	if err := errors.Join(copier.directory(ctx, source, target, ""), source.Close(), ctx.Err()); err != nil {
 		return "", err
 	}
 	journal.Seed = &binding

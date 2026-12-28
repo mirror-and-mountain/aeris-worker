@@ -20,17 +20,19 @@ func TestDockerMariaDBSlowStartup(t *testing.T) {
 	if image == "" {
 		image = "mariadb:10.11"
 	}
-	templates, err := filepath.Abs("../../deploy/wordpress")
+	templates, err := filepath.Abs("../../deploy/shared")
 	if err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.Command("docker", "compose", "-f", filepath.Join(templates, "compose.yaml"),
 		"-f", filepath.Join(templates, "compose.dev.yaml"), "--profile", "development", "config", "--format", "json")
 	cmd.Env = append(os.Environ(),
-		"AERIS_WORDPRESS_CPUS=1", "AERIS_WORDPRESS_MEMORY=512m",
+		"AERIS_APP_CPUS=1", "AERIS_APP_MEMORY=512m",
 		"AERIS_DATABASE_CPUS=0.1", "AERIS_DATABASE_MEMORY=256m",
 		"AERIS_TEST_DB_CPUS=0.1", "AERIS_TEST_DB_MEMORY=256m",
 		"MARIADB_ROOT_PASSWORD=fixture", "MARIADB_PASSWORD=fixture",
+		"MARIADB_DATABASE=fixture", "MARIADB_USER=fixture",
+		"AERIS_APP_IMAGE=aeris-health-test", "AERIS_DATABASE_IMAGE="+image,
 		"SITE_FILES_PATH="+t.TempDir(), "AERIS_NETWORK_NAME=aeris-health-test",
 		"AERIS_NETWORK_BRIDGE=br-health-test")
 	output, err := cmd.CombinedOutput()
@@ -52,7 +54,7 @@ func TestDockerMariaDBSlowStartup(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, service := range []string{"mariadb", "test-db"} {
+	for _, service := range []string{databaseService, testDatabaseService} {
 		t.Run(service, func(t *testing.T) {
 			t.Parallel()
 			health := config.Services[service].Healthcheck

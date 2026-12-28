@@ -1,0 +1,7 @@
+services:
+  setup:
+    volumes:
+      - type: bind
+        source: ${SITE_SOURCE_PATH:?Set SITE_SOURCE_PATH}
+        target: /run/aeris-source
+        read_only: true

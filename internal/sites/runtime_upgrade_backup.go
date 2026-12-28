@@ -63,7 +63,7 @@ func (m *Manager) verifyRuntimeUpgradeBackup(ctx context.Context, rec record, op
 	if rec.Runtime != nil {
 		runtime = &backup.Runtime{Release: rec.Runtime.Release, SiteUID: rec.Runtime.SiteUID, SiteGID: rec.Runtime.SiteGID}
 	}
-	if manifest.SiteSlug != rec.Slug || manifest.ThemeSlug != theme || manifest.Environment != environment ||
+	if manifest.SiteSlug != rec.Slug || manifest.Application != rec.Application || manifest.ThemeSlug != theme || manifest.Environment != environment ||
 		manifest.URL != rec.URL || !manifest.RuntimeRecorded || !reflect.DeepEqual(manifest.Runtime, runtime) {
 		return "", errors.Join(errors.New("runtime safety backup does not match the source environment"), os.RemoveAll(work))
 	}

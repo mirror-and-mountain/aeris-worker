@@ -36,7 +36,7 @@ func (r *nativeSyncRunner) Run(ctx context.Context, engine string, args, env []s
 		return nil
 	}
 	if contains(args, "db") && contains(args, "tables") {
-		if !contains(args, "wordpress") || contains(args, "test-db") {
+		if !contains(args, appService) || contains(args, "test-db") {
 			return errors.New("table inspection must use the WordPress runtime")
 		}
 		r.mu.Lock()
@@ -49,7 +49,7 @@ func (r *nativeSyncRunner) Run(ctx context.Context, engine string, args, env []s
 		return err
 	}
 	if contains(args, "config") && contains(args, "table_prefix") {
-		if !contains(args, "wordpress") || contains(args, "test-db") {
+		if !contains(args, appService) || contains(args, "test-db") {
 			return errors.New("prefix inspection must use the WordPress runtime")
 		}
 		_, err := io.WriteString(output, "wp_\n")
@@ -92,7 +92,7 @@ func syncTestGroup(t *testing.T, runner Runner, rootEnvironment string) (*Manage
 	records := make(map[string]record)
 	for _, spec := range specs {
 		rec := record{
-			Site:    Site{Slug: spec.slug, ThemeSlug: "sample-theme", Environment: spec.environment, SourceSiteSlug: spec.parent, Status: "ready", URL: "http://" + spec.slug + ".example.test", Resources: DefaultAllocation(spec.environment)},
+			Site:    Site{Application: "meros", Slug: spec.slug, ThemeSlug: "sample-theme", Environment: spec.environment, SourceSiteSlug: spec.parent, Status: "ready", URL: "http://" + spec.slug + ".example.test", Resources: DefaultAllocation(spec.environment)},
 			Project: "aeris-" + spec.slug + "-123456abcdef", DBPassword: "db-secret", RootPassword: "root-secret",
 		}
 		siteFiles := filepath.Join(m.root, rec.Slug, "files", "public", "wp-content")
@@ -229,7 +229,7 @@ func TestNativeEnvironmentSyncCopiesOnlySelectedThemeAndIsIdempotent(t *testing.
 		return values
 	}(), "\n")
 	if !strings.Contains(commands, " stop ") || !strings.Contains(commands, "chown") ||
-		!strings.Contains(commands, " up -d --no-deps wordpress") || strings.Contains(commands, "test-db") || strings.Contains(commands, "ssh") {
+		!strings.Contains(commands, " up -d --no-deps app") || strings.Contains(commands, "test-db") || strings.Contains(commands, "ssh") {
 		t.Fatalf("file-only sync invoked an unexpected command: %v", runner.args)
 	}
 }

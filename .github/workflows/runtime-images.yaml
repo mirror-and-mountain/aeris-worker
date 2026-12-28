@@ -10,12 +10,34 @@ permissions:
   packages: write
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      applications: ${{ steps.plan.outputs.applications }}
+      images: ${{ steps.plan.outputs.images }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Plan images from the registered apps
+        id: plan
+        run: |
+          applications=$(go run ./cmd/aeris-stack apps deploy)
+          # Shared roles build from the first app's context; their stages are app independent.
+          images=$(jq -c '.[0] as $first |
+            [("development-tools", "ssh", "editor") | {application: "", context: $first, role: ., name: .}] +
+            [.[] as $app | ("runtime", "setup") | {application: $app, context: $app, role: ., name: ($app + "-" + .)}]' <<< "$applications")
+          echo "applications=$applications" >> "$GITHUB_OUTPUT"
+          echo "images=$images" >> "$GITHUB_OUTPUT"
+
   image:
+    needs: plan
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        target: [runtime, development-tools, setup, ssh, editor]
+        include: ${{ fromJSON(needs.plan.outputs.images) }}
     steps:
       - name: Require a version tag
         env:
@@ -27,6 +49,13 @@ jobs:
             exit 1
           fi
       - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Assemble the build context
+        env:
+          APPLICATION: ${{ matrix.context }}
+        run: go run ./cmd/aeris-stack assemble deploy "$APPLICATION" "$RUNNER_TEMP/context"
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
@@ -37,38 +66,40 @@ jobs:
       - uses: docker/metadata-action@v5
         id: meta
         with:
-          images: ghcr.io/${{ github.repository }}-${{ matrix.target }}
+          images: ghcr.io/${{ github.repository }}-${{ matrix.name }}
           tags: |
             type=semver,pattern={{version}}
             type=sha
       - uses: docker/build-push-action@v6
         id: build
         with:
-          context: deploy/wordpress
-          target: ${{ matrix.target }}
+          context: ${{ runner.temp }}/context
+          target: ${{ matrix.role }}
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
       - name: Record published digest
         env:
-          TARGET: ${{ matrix.target }}
+          ROLE: ${{ matrix.role }}
+          APPLICATION: ${{ matrix.application }}
+          NAME: ${{ matrix.name }}
           DIGEST: ${{ steps.build.outputs.digest }}
           METADATA: ${{ steps.meta.outputs.json }}
         run: |
           image=$(jq -er '.tags[0] | sub(":[^/:]+$"; "")' <<< "$METADATA")
-          versions=$(sh deploy/wordpress/runtime-image-versions.sh "$image@$DIGEST" "$TARGET")
-          jq -n --arg target "$TARGET" --arg image "$image@$DIGEST" --argjson versions "$versions" \
-            '{target: $target, image: $image, versions: $versions}' > "digest-$TARGET.json"
-          printf '%s: %s\n' "$TARGET" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+          versions=$(sh deploy/runtime-image-versions.sh "$image@$DIGEST" "$ROLE")
+          jq -n --arg role "$ROLE" --arg application "$APPLICATION" --arg image "$image@$DIGEST" --argjson versions "$versions" \
+            '{role: $role, application: $application, image: $image, versions: $versions}' > "digest-$NAME.json"
+          printf '%s: %s\n' "$NAME" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
-          name: runtime-digest-${{ matrix.target }}
-          path: digest-${{ matrix.target }}.json
+          name: runtime-digest-${{ matrix.name }}
+          path: digest-${{ matrix.name }}.json
           if-no-files-found: error
 
   manifest:
-    needs: image
+    needs: [plan, image]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -90,6 +121,7 @@ jobs:
           SOURCE_COMMIT: ${{ github.sha }}
           REPOSITORY: ${{ github.repository }}
           MARIADB_SERIES: "10.11"
+          APPLICATIONS: ${{ needs.plan.outputs.applications }}
         run: |
           mariadb=$(docker buildx imagetools inspect "docker.io/library/mariadb:$MARIADB_SERIES" --format '{{json .Manifest}}')
           jq -e 'all(["amd64", "arm64"][]; . as $arch | any($m.manifests[]; .platform.os == "linux" and .platform.architecture == $arch))' \
@@ -97,8 +129,9 @@ jobs:
           export MARIADB_DIGEST
           MARIADB_DIGEST=$(jq -er '.digest' <<< "$mariadb")
           mkdir runtime-release
-          sh deploy/wordpress/runtime-release-manifest.sh runtime-digests > runtime-release/runtime-release.json
-          cp -R deploy/wordpress runtime-release/templates
+          sh deploy/runtime-release-manifest.sh runtime-digests > runtime-release/runtime-release.json
+          mkdir runtime-release/templates
+          cp -R deploy/shared deploy/apps runtime-release/templates/
           printf 'FROM scratch\nCOPY runtime-release.json /runtime-release.json\nCOPY templates /templates\n' > runtime-release/Dockerfile
       - uses: docker/metadata-action@v5
         id: meta

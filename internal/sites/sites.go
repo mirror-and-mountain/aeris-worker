@@ -24,8 +24,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/mirror-and-mountain/aeris-worker/internal/apps"
 	"github.com/mirror-and-mountain/aeris-worker/internal/networkguard"
 	"github.com/mirror-and-mountain/aeris-worker/internal/runtimerelease"
+	"github.com/mirror-and-mountain/aeris-worker/internal/stack"
 )
 
 var (
@@ -42,29 +44,31 @@ var (
 )
 
 type Request struct {
-	Slug            string              `json:"slug"`
-	ThemeSlug       string              `json:"theme_slug,omitempty"`
-	Environment     string              `json:"environment,omitempty"`
-	SizeID          string              `json:"size_id,omitempty"`
-	SourceSiteSlug  string              `json:"source_site_slug,omitempty"`
-	ManagedIngress  bool                `json:"managed_ingress,omitempty"`
-	Title           string              `json:"title"`
-	Port            int                 `json:"port"`
-	AutoPort        bool                `json:"auto_port,omitempty"`
-	PublicURL       string              `json:"public_url,omitempty"`
-	AdminUser       string              `json:"admin_user"`
-	AdminEmail      string              `json:"admin_email"`
-	AdminPassword   string              `json:"admin_password"`
-	ThemeSource     string              `json:"theme_source,omitempty"`
-	ThemeSeed       *ThemeSeedRequest   `json:"theme_seed,omitempty"`
-	ThemeRepository string              `json:"theme_repository,omitempty"`
-	ThemeRef        string              `json:"theme_ref,omitempty"`
-	Resources       *ResourceAllocation `json:"resources,omitempty"`
-	ResourceHoldID  string              `json:"resource_hold_id,omitempty"`
+	Slug             string              `json:"slug"`
+	Application      string              `json:"application"`
+	ThemeSlug        string              `json:"theme_slug,omitempty"`
+	Environment      string              `json:"environment,omitempty"`
+	SizeID           string              `json:"size_id,omitempty"`
+	SourceSiteSlug   string              `json:"source_site_slug,omitempty"`
+	ManagedIngress   bool                `json:"managed_ingress,omitempty"`
+	Title            string              `json:"title"`
+	Port             int                 `json:"port"`
+	AutoPort         bool                `json:"auto_port,omitempty"`
+	PublicURL        string              `json:"public_url,omitempty"`
+	AdminUser        string              `json:"admin_user"`
+	AdminEmail       string              `json:"admin_email"`
+	AdminPassword    string              `json:"admin_password"`
+	Source           string              `json:"source,omitempty"`
+	ThemeSeed        *ThemeSeedRequest   `json:"theme_seed,omitempty"`
+	SourceRepository string              `json:"source_repository,omitempty"`
+	SourceRef        string              `json:"source_ref,omitempty"`
+	Resources        *ResourceAllocation `json:"resources,omitempty"`
+	ResourceHoldID   string              `json:"resource_hold_id,omitempty"`
 }
 
 type Site struct {
 	Slug              string             `json:"slug"`
+	Application       string             `json:"application"`
 	ThemeSlug         string             `json:"theme_slug,omitempty"`
 	Environment       string             `json:"environment,omitempty"`
 	SizeID            string             `json:"size_id,omitempty"`
@@ -323,7 +327,7 @@ func NewManagerWithWorkerDataLock(ctx context.Context, root, templates, engine s
 
 func newManagerWithWorkerLock(ctx context.Context, root, templates, engine string, runner Runner, heldLock *os.File) (*Manager, error) {
 	if root == "" || templates == "" || (engine != "podman" && engine != "docker") {
-		return nil, errors.New("set AERIS_DATA_DIR, AERIS_COMPOSE_DIR and a supported AERIS_CONTAINER_ENGINE (podman or docker)")
+		return nil, errors.New("set AERIS_DATA_DIR, AERIS_TEMPLATES_DIR and a supported AERIS_CONTAINER_ENGINE (podman or docker)")
 	}
 	hostname, err := reportedHostname()
 	if err != nil {
@@ -354,18 +358,7 @@ func newManagerWithWorkerLock(ctx context.Context, root, templates, engine strin
 	}
 	templates, err = filepath.Abs(templates)
 	if err != nil {
-		return nil, fmt.Errorf("resolve Compose directory: %w", err)
-	}
-	requiredTemplates := []string{"compose.yaml", "compose.setup.yaml", "compose.dev.yaml", "Dockerfile", "setup.sh", "deny-git.conf"}
-	if dnsEnabled {
-		requiredTemplates = append(requiredTemplates,
-			"compose.dns.yaml", "compose.dns.base.yaml", "compose.dns.dev.yaml",
-			"compose.dns.setup.yaml", "compose.dns.ssh.yaml", "compose.dns.editor.yaml")
-	}
-	for _, name := range requiredTemplates {
-		if _, err := os.Stat(filepath.Join(templates, name)); err != nil {
-			return nil, fmt.Errorf("access Compose template %s: %w", name, err)
-		}
+		return nil, fmt.Errorf("resolve templates directory: %w", err)
 	}
 	if err := os.MkdirAll(root, 0700); err != nil {
 		return nil, fmt.Errorf("create data directory: %w", err)
@@ -387,6 +380,10 @@ func newManagerWithWorkerLock(ctx context.Context, root, templates, engine strin
 			lock.Close()
 			return nil, fmt.Errorf("data directory is already in use: %w", err)
 		}
+	}
+	if err := stack.Prepare(templates, root); err != nil {
+		lock.Close()
+		return nil, fmt.Errorf("prepare environment templates: %w", err)
 	}
 	uid, err := siteID("AERIS_SITE_UID")
 	if err != nil {
@@ -587,6 +584,15 @@ func validate(req Request, gitHosts map[string]bool) error {
 	if !slugPattern.MatchString(req.Slug) {
 		return fmt.Errorf("%w: slug must start with a lowercase letter or digit and contain at most 41 lowercase letters, digits, hyphens or underscores", ErrInvalid)
 	}
+	application, ok := apps.Lookup(req.Application)
+	if !ok {
+		return fmt.Errorf("%w: application must be one of %s", ErrInvalid, strings.Join(apps.IDs(), ", "))
+	}
+	if req.ThemeSeed != nil {
+		if err := requireCapability(req.Application, apps.ThemeSeed); err != nil {
+			return err
+		}
+	}
 	if req.ThemeSlug != "" && !slugPattern.MatchString(req.ThemeSlug) {
 		return fmt.Errorf("%w: invalid theme slug", ErrInvalid)
 	}
@@ -602,6 +608,59 @@ func validate(req Request, gitHosts map[string]bool) error {
 	if (req.AutoPort && req.Port != 0) || (!req.AutoPort && (req.Port < 1024 || req.Port > 65535)) {
 		return fmt.Errorf("%w: specify either automatic port selection or a port between 1024 and 65535", ErrInvalid)
 	}
+	if err := validateAdministrator(req, application); err != nil {
+		return err
+	}
+	if req.Source != "" && !application.AcceptsSource(req.Source) {
+		return fmt.Errorf("%w: %s sites accept the sources %s", ErrInvalid, application.ID, strings.Join(application.Sources, ", "))
+	}
+	switch req.Source {
+	case "", "composer":
+		if req.SourceRepository != "" || req.SourceRef != "" || req.SourceSiteSlug != "" || req.ThemeSeed != nil {
+			return fmt.Errorf("%w: repository and ref require a Git source", ErrInvalid)
+		}
+	case "git":
+		if req.SourceSiteSlug != "" || req.ThemeSeed != nil {
+			return fmt.Errorf("%w: source site requires the site source", ErrInvalid)
+		}
+		repository, err := url.Parse(req.SourceRepository)
+		if err != nil || len(req.SourceRepository) > 2048 || repository.Scheme != "https" ||
+			repository.User != nil || repository.Port() != "" || repository.RawQuery != "" ||
+			repository.Fragment != "" || repository.Path == "" || repository.Path == "/" ||
+			strings.ContainsAny(req.SourceRepository, "@%?#\\\r\n\t ") ||
+			!gitHosts[strings.ToLower(repository.Hostname())] {
+			return fmt.Errorf("%w: use a credential-free HTTPS repository on an allowed Git host", ErrInvalid)
+		}
+		if req.SourceRef != "" && (!gitRefPattern.MatchString(req.SourceRef) || strings.Contains(req.SourceRef, "..") || strings.Contains(req.SourceRef, "//")) {
+			return fmt.Errorf("%w: invalid Git branch or tag", ErrInvalid)
+		}
+	case "site":
+		if !slugPattern.MatchString(req.SourceSiteSlug) || req.SourceSiteSlug == req.Slug || req.SourceRepository != "" || req.SourceRef != "" || req.ThemeSeed != nil {
+			return fmt.Errorf("%w: the site source requires another source site slug", ErrInvalid)
+		}
+	case "seed":
+		if req.ThemeSeed == nil || !validRestoreReceipt(req.ThemeSeed.OperationID, req.ThemeSeed.Size, req.ThemeSeed.SHA256) ||
+			!slugPattern.MatchString(req.ThemeSeed.Source.SiteSlug) || !validEnvironment(req.ThemeSeed.Source.Environment) ||
+			!validEnvironment(req.Environment) || req.Environment == req.ThemeSeed.Source.Environment ||
+			!slugPattern.MatchString(req.ThemeSlug) || (req.SourceSiteSlug != "" && (!slugPattern.MatchString(req.SourceSiteSlug) || req.SourceSiteSlug == req.Slug)) ||
+			req.SourceRepository != "" || req.SourceRef != "" {
+			return fmt.Errorf("%w: invalid external theme seed", ErrInvalid)
+		}
+	default:
+		return fmt.Errorf("%w: source must be composer, git, site or seed", ErrInvalid)
+	}
+	return nil
+}
+
+// validateAdministrator requires administrator credentials for apps that
+// create one during setup and rejects them for every other app.
+func validateAdministrator(req Request, application apps.Definition) error {
+	if !application.Supports(apps.WordPressAdmin) {
+		if req.AdminUser != "" || req.AdminEmail != "" || req.AdminPassword != "" {
+			return fmt.Errorf("%w: %s sites do not create an administrator", ErrInvalid, application.ID)
+		}
+		return nil
+	}
 	if strings.TrimSpace(req.AdminUser) == "" || len(req.AdminUser) > 60 || strings.ContainsAny(req.AdminUser, "\r\n") {
 		return fmt.Errorf("%w: administrator username is required", ErrInvalid)
 	}
@@ -611,41 +670,6 @@ func validate(req Request, gitHosts map[string]bool) error {
 	}
 	if len(req.AdminPassword) < 12 || len(req.AdminPassword) > 256 || strings.ContainsAny(req.AdminPassword, "\r\n") {
 		return fmt.Errorf("%w: administrator password must contain 12–256 bytes and no newlines", ErrInvalid)
-	}
-	switch req.ThemeSource {
-	case "", "composer":
-		if req.ThemeRepository != "" || req.ThemeRef != "" || req.SourceSiteSlug != "" || req.ThemeSeed != nil {
-			return fmt.Errorf("%w: repository and ref require a Git theme source", ErrInvalid)
-		}
-	case "git":
-		if req.SourceSiteSlug != "" || req.ThemeSeed != nil {
-			return fmt.Errorf("%w: source site requires site theme source", ErrInvalid)
-		}
-		repository, err := url.Parse(req.ThemeRepository)
-		if err != nil || len(req.ThemeRepository) > 2048 || repository.Scheme != "https" ||
-			repository.User != nil || repository.Port() != "" || repository.RawQuery != "" ||
-			repository.Fragment != "" || repository.Path == "" || repository.Path == "/" ||
-			strings.ContainsAny(req.ThemeRepository, "@%?#\\\r\n\t ") ||
-			!gitHosts[strings.ToLower(repository.Hostname())] {
-			return fmt.Errorf("%w: use a credential-free HTTPS repository on an allowed Git host", ErrInvalid)
-		}
-		if req.ThemeRef != "" && (!gitRefPattern.MatchString(req.ThemeRef) || strings.Contains(req.ThemeRef, "..") || strings.Contains(req.ThemeRef, "//")) {
-			return fmt.Errorf("%w: invalid Git branch or tag", ErrInvalid)
-		}
-	case "site":
-		if !slugPattern.MatchString(req.SourceSiteSlug) || req.SourceSiteSlug == req.Slug || req.ThemeRepository != "" || req.ThemeRef != "" || req.ThemeSeed != nil {
-			return fmt.Errorf("%w: site theme source requires another source site slug", ErrInvalid)
-		}
-	case "seed":
-		if req.ThemeSeed == nil || !validRestoreReceipt(req.ThemeSeed.OperationID, req.ThemeSeed.Size, req.ThemeSeed.SHA256) ||
-			!slugPattern.MatchString(req.ThemeSeed.Source.SiteSlug) || !validEnvironment(req.ThemeSeed.Source.Environment) ||
-			!validEnvironment(req.Environment) || req.Environment == req.ThemeSeed.Source.Environment ||
-			!slugPattern.MatchString(req.ThemeSlug) || (req.SourceSiteSlug != "" && (!slugPattern.MatchString(req.SourceSiteSlug) || req.SourceSiteSlug == req.Slug)) ||
-			req.ThemeRepository != "" || req.ThemeRef != "" {
-			return fmt.Errorf("%w: invalid external theme seed", ErrInvalid)
-		}
-	default:
-		return fmt.Errorf("%w: theme source must be composer, git, site or seed", ErrInvalid)
 	}
 	return nil
 }
@@ -712,6 +736,9 @@ func (m *Manager) Create(req Request) (Site, error) {
 		if sourceEnvironment == "" {
 			sourceEnvironment = "development"
 		}
+		if source.Application != req.Application {
+			return Site{}, fmt.Errorf("%w: environments of a site must use the same application", ErrConflict)
+		}
 		if source.Status != "ready" || source.Demo != nil || source.SourceSiteSlug != "" || !validEnvironment(sourceEnvironment) || req.Environment == sourceEnvironment {
 			return Site{}, fmt.Errorf("%w: source must be a ready root and destination must use a different environment", ErrConflict)
 		}
@@ -755,7 +782,7 @@ func (m *Manager) Create(req Request) (Site, error) {
 		}
 	}
 	var seedDirectory string
-	if req.ThemeSource == "seed" {
+	if req.Source == "seed" {
 		seedDirectory, err = m.prepareThemeSeed(operation.ctx, req)
 		if err != nil {
 			return Site{}, err
@@ -807,7 +834,7 @@ func (m *Manager) Create(req Request) (Site, error) {
 	}
 	rec := record{
 		ResourceHoldID:  req.ResourceHoldID,
-		Site:            Site{Slug: req.Slug, ThemeSlug: req.ThemeSlug, Environment: req.Environment, SizeID: req.SizeID, SourceSiteSlug: req.SourceSiteSlug, Title: req.Title, Port: req.Port, URL: siteURL, Status: "provisioning", Resources: *req.Resources},
+		Site:            Site{Slug: req.Slug, Application: req.Application, ThemeSlug: req.ThemeSlug, Environment: req.Environment, SizeID: req.SizeID, SourceSiteSlug: req.SourceSiteSlug, Title: req.Title, Port: req.Port, URL: siteURL, Status: "provisioning", Resources: *req.Resources},
 		Project:         "aeris-" + req.Slug + "-" + suffix,
 		DBPassword:      dbPassword,
 		RootPassword:    rootPassword,
@@ -849,15 +876,15 @@ func (m *Manager) Create(req Request) (Site, error) {
 		rec.Status, rec.Error = "failed", "Disk quota setup is uncertain; inspect the project quota before recovery."
 		return Site{}, errors.Join(fmt.Errorf("prepare disk quota: %w", err), m.writeRecord(rec))
 	}
-	if req.ThemeSource == "site" {
-		if err := m.copyTheme(operation.ctx, req.SourceSiteSlug, req.ThemeSlug, filepath.Join(dir, "seed-theme")); err != nil {
+	if req.Source == "site" {
+		if err := m.copyCode(operation.ctx, req.Application, req.SourceSiteSlug, req.ThemeSlug, filepath.Join(dir, "setup-source")); err != nil {
 			rec.Status = "failed"
-			rec.Error = "Theme copy failed; inspect the site before recovery."
-			return Site{}, errors.Join(fmt.Errorf("copy source theme: %w", err), m.writeRecord(rec))
+			rec.Error = "Code copy failed; inspect the site before recovery."
+			return Site{}, errors.Join(fmt.Errorf("copy source code: %w", err), m.writeRecord(rec))
 		}
 	}
-	if req.ThemeSource == "seed" {
-		if err := os.Rename(filepath.Join(seedDirectory, "theme"), filepath.Join(dir, "seed-theme")); err != nil {
+	if req.Source == "seed" {
+		if err := os.Rename(filepath.Join(seedDirectory, "theme"), filepath.Join(dir, "setup-source")); err != nil {
 			rec.Status = "failed"
 			rec.Error = "Theme seed staging failed; inspect the site before recovery."
 			return Site{}, errors.Join(fmt.Errorf("stage source theme: %w", err), m.writeRecord(rec))
@@ -1011,7 +1038,7 @@ func (m *Manager) listSites(recoverFencedRuntime bool) ([]Site, error) {
 	}
 	sites := make([]Site, 0)
 	for _, entry := range entries {
-		if !entry.IsDir() || entry.Name() == ".environment-sync" || entry.Name() == ".restores" || entry.Name() == ".emergency-intents" || entry.Name() == ".runtime-releases" || entry.Name() == ".capacity-holds" {
+		if !entry.IsDir() || entry.Name() == ".environment-sync" || entry.Name() == ".restores" || entry.Name() == ".emergency-intents" || entry.Name() == ".runtime-releases" || entry.Name() == ".capacity-holds" || entry.Name() == stack.AssembledDir {
 			continue
 		}
 		rec, err := m.readRecord(entry.Name())
@@ -1192,12 +1219,12 @@ func (m *Manager) provision(ctx context.Context, rec record, req Request) {
 	output, err := os.OpenFile(logPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err == nil {
 		env := m.environment(rec, req)
-		base := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.yaml")}
-		setup := append(append([]string{}, base...), "-f", filepath.Join(m.runtimeTemplates(rec), "compose.setup.yaml"))
-		if req.ThemeSource == "site" || req.ThemeSource == "seed" {
-			setup = append(setup, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.seed.yaml"))
+		base := m.composeArgs(rec, "compose.yaml")
+		setupLayers := []string{"compose.yaml", "compose.setup.yaml"}
+		if req.Source == "site" || req.Source == "seed" {
+			setupLayers = append(setupLayers, "compose.source.yaml")
 		}
-		setup = append(setup, "--profile", "setup", "run", "--rm", "--build", "setup")
+		setup := append(m.composeArgs(rec, setupLayers...), "--profile", "setup", "run", "--rm", "--build", "setup")
 		err = ctx.Err()
 		if err == nil {
 			ownership := append(append([]string{}, base...), m.siteFilesOwnershipArgs(rec, "/var/www/html", true)...)
@@ -1216,7 +1243,7 @@ func (m *Manager) provision(ctx context.Context, rec record, req Request) {
 			err = ctx.Err()
 		}
 		if err == nil {
-			up := append(append([]string{}, base...), "-f", filepath.Join(m.runtimeTemplates(rec), "compose.dev.yaml"), "up", "-d", "--build")
+			up := append(m.composeArgs(rec, "compose.yaml", "compose.dev.yaml"), "up", "-d", "--build")
 			err = m.runner.Run(ctx, m.engine, up, m.environment(rec, Request{}), output)
 		}
 		if err == nil {
@@ -1257,14 +1284,14 @@ func (m *Manager) siteFilesOwnershipArgs(rec record, path string, build bool) []
 		args = append(args, "--build")
 	}
 	return append(args, "--rm", "--no-deps", "--user", "0", "--cap-add", "CHOWN", "--cap-add", "DAC_OVERRIDE",
-		"--entrypoint", "chown", "wordpress", "-R", uid+":"+gid, path)
+		"--entrypoint", "chown", appService, "-R", uid+":"+gid, path)
 }
 
 func waitForSite(ctx context.Context, port int) error {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	client := &http.Client{
-		Timeout:       3 * time.Second,
+		Timeout:       20 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	url := fmt.Sprintf("http://127.0.0.1:%d/", port)
@@ -1294,7 +1321,7 @@ func (m *Manager) waitForContainerSite(ctx context.Context, rec record) error {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	code := `$s=@fsockopen("127.0.0.1",8080,$n,$e,2); if (!$s) exit(1); stream_set_timeout($s,2); fwrite($s,"GET / HTTP/1.0\r\nHost: localhost:` + strconv.Itoa(rec.Port) + `\r\n\r\n"); $status=fgets($s); fclose($s); exit(is_string($status) && preg_match("/^HTTP\/\S+ [23][0-9]{2}/",$status) ? 0 : 1);`
-	args := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.yaml"), "exec", "-T", "wordpress", "php", "-r", code}
+	args := append(m.composeArgs(rec, "compose.yaml"), "exec", "-T", appService, "php", "-r", code)
 	for {
 		if err := m.runner.Run(ctx, m.engine, args, m.environment(rec, Request{}), io.Discard); err == nil {
 			return nil
@@ -1308,12 +1335,13 @@ func (m *Manager) waitForContainerSite(ctx context.Context, rec record) error {
 }
 
 func (m *Manager) environment(rec record, req Request) []string {
-	source := req.ThemeSource
+	application, _ := apps.Lookup(rec.Application)
+	source := req.Source
 	if source == "seed" {
 		source = "site"
 	}
 	if source == "" {
-		source = "composer"
+		source = application.DefaultSource()
 	}
 	themeSlug := rec.ThemeSlug
 	if themeSlug == "" {
@@ -1347,26 +1375,28 @@ func (m *Manager) environment(rec record, req Request) []string {
 		"AERIS_DEMO_STARTED_AT":       "",
 		"AERIS_DEMO_EXPIRES_AT":       "",
 		"SITE_FILES_PATH":             filepath.Join(m.root, rec.Slug, "files"),
+		"SITE_WORKSPACE_PATH":         filepath.Join(m.root, rec.Slug, "files", application.WorkspaceDir),
+		"SITE_WORKSPACE_TARGET":       workspacePath(rec),
 		"AERIS_NETWORK_NAME":          rec.Project + "-net",
 		"AERIS_NETWORK_BRIDGE":        bridge,
 		"AERIS_CONTAINER_RUNTIME":     "runc",
-		"SITE_DB_STORAGE":             "mariadb_data",
+		"SITE_DB_STORAGE":             "database_data",
 		"SITE_EDITOR_HOME_STORAGE":    "editor_home",
 		"SITE_SSH_HOME_STORAGE":       "editor_ssh_home",
 		"HTTP_PORT":                   strconv.Itoa(rec.Port), "SITE_UID": uid, "SITE_GID": gid,
-		"MARIADB_DATABASE": "wordpress", "MARIADB_USER": "wordpress",
+		"MARIADB_DATABASE": databaseName(rec), "MARIADB_USER": databaseName(rec),
 		"MARIADB_PASSWORD": rec.DBPassword, "MARIADB_ROOT_PASSWORD": rec.RootPassword,
 		"SITE_URL": rec.URL, "SITE_TITLE": rec.Title, "SITE_THEME_SLUG": themeSlug, "SITE_ENVIRONMENT": environment,
-		"SITE_THEME_SOURCE": source, "SITE_THEME_REPOSITORY": req.ThemeRepository, "SITE_THEME_REF": req.ThemeRef,
-		"SITE_THEME_SEED_PATH": filepath.Join(m.root, rec.Slug, "seed-theme"),
-		"SYNC_NETWORK_NAME":    rec.SyncNetwork, "SYNC_ALIAS": rec.SyncAlias,
+		"SITE_SOURCE": source, "SITE_SOURCE_REPOSITORY": req.SourceRepository, "SITE_SOURCE_REF": req.SourceRef,
+		"SITE_SOURCE_PATH":  filepath.Join(m.root, rec.Slug, "setup-source"),
+		"SYNC_NETWORK_NAME": rec.SyncNetwork, "SYNC_ALIAS": rec.SyncAlias,
 		"SITE_ADMIN_USER": req.AdminUser, "SITE_ADMIN_EMAIL": req.AdminEmail, "SITE_ADMIN_PASSWORD": req.AdminPassword,
 		"AERIS_RUNTIME_DOCKERFILE": "Dockerfile",
-		"AERIS_WORDPRESS_IMAGE":    "aeris-site-runtime:" + uid + "-" + gid,
-		"AERIS_SETUP_IMAGE":        "aeris-site-setup:" + uid + "-" + gid,
-		"AERIS_SSH_IMAGE":          "aeris-site-ssh:" + uid + "-" + gid,
-		"AERIS_EDITOR_IMAGE":       "aeris-site-editor:4.146.0-" + uid + "-" + gid,
-		"AERIS_MARIADB_IMAGE":      "mariadb:10.11",
+		"AERIS_APP_IMAGE":          m.localImage(rec, "runtime"),
+		"AERIS_SETUP_IMAGE":        m.localImage(rec, "setup"),
+		"AERIS_SSH_IMAGE":          m.localImage(rec, "ssh"),
+		"AERIS_EDITOR_IMAGE":       m.localImage(rec, "editor"),
+		"AERIS_DATABASE_IMAGE":     "mariadb:10.11",
 	}
 	if rec.Demo != nil {
 		values["AERIS_DEMO_LIFETIME_SECONDS"] = strconv.FormatInt(rec.Demo.LifetimeSeconds, 10)
@@ -1376,13 +1406,8 @@ func (m *Manager) environment(rec record, req Request) []string {
 		}
 	}
 	if rec.Runtime != nil {
-		suffix := runtimeImageSuffix(rec, uid, gid)
 		values["AERIS_RUNTIME_DOCKERFILE"] = "Dockerfile.aeris-runtime"
-		values["AERIS_WORDPRESS_IMAGE"] = "aeris-site-runtime" + suffix
-		values["AERIS_SETUP_IMAGE"] = "aeris-site-setup" + suffix
-		values["AERIS_SSH_IMAGE"] = "aeris-site-ssh" + suffix
-		values["AERIS_EDITOR_IMAGE"] = "aeris-site-editor" + suffix
-		values["AERIS_MARIADB_IMAGE"] = rec.Runtime.Release.Manifest.Images["mariadb"]
+		values["AERIS_DATABASE_IMAGE"] = rec.Runtime.Release.Manifest.Images["mariadb"]
 	}
 	if runtime := os.Getenv("AERIS_CONTAINER_RUNTIME"); runtime != "" {
 		values["AERIS_CONTAINER_RUNTIME"] = runtime
@@ -1397,23 +1422,23 @@ func (m *Manager) environment(rec record, req Request) []string {
 	}
 	resources := rec.Resources
 	_, resourceError := resources.total(rec.Environment)
-	for name, limit := range map[string]ServiceLimit{
-		"WORDPRESS": resources.WordPress, "DATABASE": resources.Database, "SETUP": resources.Setup,
-		"SSH": resources.SSH, "EDITOR": resources.Editor, "TEST_DB": resources.TestDB,
-	} {
+	for name, limit := range resources.runtimeLimits() {
 		if resourceError != nil {
 			values["AERIS_"+name+"_CPUS"] = "invalid"
 			values["AERIS_"+name+"_MEMORY"] = "invalid"
 			continue
-		}
-		if limit == (ServiceLimit{}) {
-			limit = ServiceLimit{10, 16}
 		}
 		values["AERIS_"+name+"_CPUS"] = strconv.FormatFloat(float64(limit.CPUMillis)/1000, 'f', 3, 64)
 		values["AERIS_"+name+"_MEMORY"] = strconv.FormatInt(limit.MemoryMB, 10) + "m"
 	}
 	if environment == "development" {
 		values["COMPOSE_PROFILES"] = "development"
+	}
+	for key, value := range application.Environment(environment) {
+		// App variables never replace the worker's own.
+		if _, exists := values[key]; !exists {
+			values[key] = value
+		}
 	}
 	env := make([]string, 0, len(os.Environ())+len(values))
 	for _, entry := range os.Environ() {

@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/mirror-and-mountain/aeris-worker/internal/apps"
 )
 
 type wordPressRunner struct {
@@ -50,7 +52,7 @@ func TestCreateWordPressAdministrator(t *testing.T) {
 	if err := json.Unmarshal(runner.input, &sent); err != nil || sent != admin {
 		t.Fatal("administrator details were not passed through standard input")
 	}
-	if !runner.deadline || !contains(runner.args, "wordpress") || !contains(runner.args, "--skip-plugins") ||
+	if !runner.deadline || !contains(runner.args, appService) || !contains(runner.args, "--skip-plugins") ||
 		strings.Contains(strings.Join(runner.args, " "), admin.Password) || strings.Contains(strings.Join(runner.env, " "), admin.Password) {
 		t.Fatal("password was exposed in command arguments or environment, or command was not bounded")
 	}
@@ -123,7 +125,7 @@ func TestRefreshWordPressInformation(t *testing.T) {
 	if err != nil || refreshed.Title != "Updated title" || refreshed.URL != "https://site.example.test" || refreshed.Slug != req.Slug {
 		t.Fatalf("refresh = %#v, %v", refreshed, err)
 	}
-	if !runner.deadline || !contains(runner.args, "wordpress") || contains(runner.args, "test-db") || !contains(runner.args, "--path=/var/www/html/public") || !contains(runner.args, "--skip-plugins") || !contains(runner.args, "--skip-themes") {
+	if !runner.deadline || !contains(runner.args, appService) || contains(runner.args, "test-db") || !contains(runner.args, "--path=/var/www/html/public") || !contains(runner.args, "--skip-plugins") || !contains(runner.args, "--skip-themes") {
 		t.Fatalf("unexpected WordPress command or timeout: %v", runner.args)
 	}
 	stored, err := m.Get(req.Slug)
@@ -156,5 +158,31 @@ func TestRefreshWordPressInformation(t *testing.T) {
 	calls := runner.calls
 	if _, err := m.RefreshWordPressInformation(req.Slug); !errors.Is(err, ErrConflict) || runner.calls != calls {
 		t.Fatalf("stopped site refresh error = %v", err)
+	}
+}
+
+func TestWordPressOperationsRequireApplicationCapabilities(t *testing.T) {
+	runner := &wordPressRunner{output: `{"status":"created"}`}
+	m := newTestManager(t, runner)
+	req := validRequest(t)
+	if _, err := m.Create(req); err != nil {
+		t.Fatal(err)
+	}
+	m.jobs.Wait()
+	apps.RegisterForTesting(t, apps.Definition{ID: apps.Meros, Label: "Meros (WP)", Database: "wordpress"})
+	calls := runner.calls
+	admin := WordPressAdministratorRequest{Username: "new-admin", Email: "new@example.test", Password: "secret-password-123"}
+	checks := map[string]error{"administrator": m.CreateWordPressAdministrator(req.Slug, admin)}
+	_, checks["refresh"] = m.RefreshWordPressInformation(req.Slug)
+	_, checks["tables"] = m.SiteTables(req.Slug)
+	req.Slug, req.ThemeSeed = "seeded-site", &ThemeSeedRequest{}
+	_, checks["theme seed"] = m.Create(req)
+	for name, err := range checks {
+		if !errors.Is(err, ErrInvalid) || !strings.Contains(err.Error(), "meros sites do not support") {
+			t.Errorf("%s error = %v", name, err)
+		}
+	}
+	if runner.calls != calls {
+		t.Fatal("unsupported operations ran WordPress commands")
 	}
 }

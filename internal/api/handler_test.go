@@ -104,7 +104,7 @@ func TestRemovedResourcePlanEndpointAndCreateFields(t *testing.T) {
 		}
 	}
 	allocation := sites.DefaultAllocation("development")
-	payload, err := json.Marshal(sites.Request{Slug: "example", Environment: "development", Resources: &allocation})
+	payload, err := json.Marshal(sites.Request{Application: "meros", Slug: "example", Environment: "development", Resources: &allocation})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,7 +292,7 @@ func TestEmergencyStopRequiresAuthenticationConfirmationAndBypassesUpdateGate(t 
 func (s blockingMutationSiteService) Create(_ sites.Request) (sites.Site, error) {
 	close(s.entered)
 	<-s.release
-	return sites.Site{Slug: "example-site", Status: "ready"}, nil
+	return sites.Site{Application: "meros", Slug: "example-site", Status: "ready"}, nil
 }
 
 func TestHealthEndpoint(t *testing.T) {

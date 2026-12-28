@@ -8,12 +8,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/mirror-and-mountain/aeris-worker/internal/stack"
 )
 
 type tarEntry struct {
@@ -42,32 +43,11 @@ func TestDockerBuiltReleaseArchive(t *testing.T) {
 		t.Skip("set AERIS_DOCKER_RELEASE_SMOKE=1 to build a disposable local release image")
 	}
 	dir := t.TempDir()
-	source := filepath.Join("..", "..", "deploy", "wordpress")
-	if err := filepath.WalkDir(source, func(name string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		relative, err := filepath.Rel(source, name)
-		if err != nil {
-			return err
-		}
-		destination := filepath.Join(dir, "templates", relative)
-		if entry.IsDir() {
-			return os.MkdirAll(destination, 0755)
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			t.Fatalf("release template is not a regular file: %s", name)
-		}
-		content, err := os.ReadFile(name)
-		if err != nil {
-			return err
-		}
-		return os.WriteFile(destination, content, info.Mode().Perm())
-	}); err != nil {
+	templates, err := stack.Load(filepath.Join("..", "..", "deploy"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := stack.Write(filepath.Join(dir, "templates"), templates); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "runtime-release.json"), []byte(testManifest(t)), 0644); err != nil {
@@ -104,8 +84,7 @@ func TestDockerBuiltReleaseArchive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("worker rejected a locally built release archive: %v", err)
 	}
-	expected, err := os.ReadFile(filepath.Join(source, "compose.yaml"))
-	if err != nil || !bytes.Equal(bundle.Templates["compose.yaml"].Data, expected) {
+	if !bytes.Equal(bundle.Templates["shared/compose.yaml"].Data, templates["shared/compose.yaml"].Data) {
 		t.Fatalf("release archive did not preserve the compose template: %v", err)
 	}
 }
@@ -140,12 +119,13 @@ func testTar(t *testing.T, entries []tarEntry) []byte {
 
 func testReleaseArchive(t *testing.T, extra []tarEntry) []byte {
 	t.Helper()
+	templates, err := stack.Load(filepath.Join("..", "..", "deploy"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	files := []tarEntry{{name: "templates/", kind: tar.TypeDir}}
-	for _, name := range []string{"Dockerfile", "compose.yaml", "compose.dev.yaml", "compose.setup.yaml",
-		"compose.ssh.yaml", "compose.editor.yaml", "compose.sync.yaml", "compose.seed.yaml", "compose.ssh.sync.yaml",
-		"compose.dns.yaml", "compose.dns.base.yaml", "compose.dns.dev.yaml", "compose.dns.setup.yaml",
-		"compose.dns.ssh.yaml", "compose.dns.editor.yaml"} {
-		files = append(files, tarEntry{name: "templates/" + name, data: "template " + name})
+	for name, file := range templates {
+		files = append(files, tarEntry{name: "templates/" + name, data: string(file.Data)})
 	}
 	files = append(files, extra...)
 	layer1 := testTar(t, []tarEntry{{name: "runtime-release.json", data: testManifest(t)}})
@@ -159,13 +139,13 @@ func testReleaseArchive(t *testing.T, extra []tarEntry) []byte {
 
 func TestReadArchiveValidatesTemplatesAndManifest(t *testing.T) {
 	bundle, err := ReadArchive(bytes.NewReader(testReleaseArchive(t, []tarEntry{
-		{name: "templates/editor-idle/", kind: tar.TypeDir},
-		{name: "templates/editor-idle/install.js", data: "example"},
+		{name: "templates/shared/extra/", kind: tar.TypeDir},
+		{name: "templates/shared/extra/install.js", data: "example"},
 	})), "v1.2.3-beta.1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bundle.Manifest.MariaDBSeries != "10.11" || string(bundle.Templates["editor-idle/install.js"].Data) != "example" {
+	if bundle.Manifest.MariaDBSeries != "10.11" || string(bundle.Templates["shared/extra/install.js"].Data) != "example" {
 		t.Fatalf("unexpected bundle: %+v", bundle)
 	}
 }
@@ -178,10 +158,12 @@ func TestReadArchiveRejectsUnsafeOrIncompleteBundles(t *testing.T) {
 		{"path traversal", []tarEntry{{name: "templates/../outside", data: "bad"}}},
 		{"absolute path", []tarEntry{{name: "/outside", data: "bad"}}},
 		{"symlink", []tarEntry{{name: "templates/link", kind: tar.TypeSymlink}}},
-		{"whiteout", []tarEntry{{name: "templates/.wh.compose.yaml", data: ""}}},
+		{"whiteout", []tarEntry{{name: "templates/shared/.wh.compose.yaml", data: ""}}},
 		{"nested whiteout", []tarEntry{{name: "templates/.wh.hidden/file", data: ""}}},
-		{"duplicate", []tarEntry{{name: "templates/compose.yaml", data: "replacement"}}},
-		{"file directory collision", []tarEntry{{name: "templates/conflict", data: "file"}, {name: "templates/conflict/file", data: "file"}}},
+		{"duplicate", []tarEntry{{name: "templates/shared/compose.yaml", data: "replacement"}}},
+		{"stray template", []tarEntry{{name: "templates/compose.yaml", data: "flat"}}},
+		{"unregistered app", []tarEntry{{name: "templates/apps/other/Dockerfile", data: "FROM scratch AS runtime"}}},
+		{"file directory collision", []tarEntry{{name: "templates/shared/conflict", data: "file"}, {name: "templates/shared/conflict/file", data: "file"}}},
 		{"unexpected file", []tarEntry{{name: "unexpected", data: "bad"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

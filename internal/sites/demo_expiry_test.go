@@ -51,7 +51,7 @@ func TestExpiredDemoDestroysDataButRetainsIngressReservation(t *testing.T) {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(-time.Minute).UTC()
-	rec := record{Site: Site{Slug: "example", Environment: "development", Status: "ready", URL: "https://demo.example.test",
+	rec := record{Site: Site{Application: "meros", Slug: "example", Environment: "development", Status: "ready", URL: "https://demo.example.test",
 		Resources: DefaultAllocation("development")}, Project: "aeris-example-012345abcdef", ManagedIngress: true,
 		ManagedIngressHostname: "demo.example.test", Demo: &demoRecord{ProvisionDeadline: deadline.Add(-time.Hour), ExpiresAt: &deadline}}
 	rec.Resources.DiskMB, rec.QuotaProjectID, rec.QuotaState = 100, 100, "active"
@@ -93,7 +93,7 @@ func TestExpiredDemoRetriesFailedDataDestruction(t *testing.T) {
 	if err := os.WriteFile(file, []byte("private"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	rec := record{Site: Site{Slug: "example", Environment: "development", Status: "ready", Resources: DefaultAllocation("development")},
+	rec := record{Site: Site{Application: "meros", Slug: "example", Environment: "development", Status: "ready", Resources: DefaultAllocation("development")},
 		Project: "aeris-example-012345abcdef", Demo: &demoRecord{ProvisionDeadline: time.Now().Add(-time.Hour)}}
 	if err := m.writeRecord(rec); err != nil {
 		t.Fatal(err)
@@ -131,7 +131,7 @@ func TestExpiredDemoStopsWhenIdentityRegistryIsMissing(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.identities = &siteIdentityRegistry{Start: 540000, End: 540000, Next: 540001, Reservations: map[string]string{"540000": "example"}}
-	rec := record{Site: Site{Slug: "example", Environment: "development", Status: "ready"},
+	rec := record{Site: Site{Application: "meros", Slug: "example", Environment: "development", Status: "ready"},
 		Project: "aeris-example-012345abcdef", Identity: &siteIdentity{ID: 540000},
 		Demo: &demoRecord{ProvisionDeadline: time.Now().Add(-time.Hour)}}
 	if err := m.writeRecord(rec); err != nil {
@@ -166,7 +166,7 @@ func TestExpiredDemoRejectsUnsafeDataDirectoryBeforeTeardown(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(root, "files")); err != nil {
 		t.Fatal(err)
 	}
-	rec := record{Site: Site{Slug: "example", Environment: "development", Status: "ready", Resources: DefaultAllocation("development")},
+	rec := record{Site: Site{Application: "meros", Slug: "example", Environment: "development", Status: "ready", Resources: DefaultAllocation("development")},
 		Project: "aeris-example-012345abcdef", Demo: &demoRecord{ProvisionDeadline: time.Now().Add(-time.Hour)}}
 	if err := m.writeRecord(rec); err != nil {
 		t.Fatal(err)
@@ -188,7 +188,7 @@ func TestExpiredDemoWaitsForActiveOperationsBeforeDestruction(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(m.root, "example"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	rec := record{Site: Site{Slug: "example", Environment: "development", Status: "stopped", Resources: DefaultAllocation("development")},
+	rec := record{Site: Site{Application: "meros", Slug: "example", Environment: "development", Status: "stopped", Resources: DefaultAllocation("development")},
 		Project: "aeris-example-012345abcdef", ConfirmedStopped: true, Demo: &demoRecord{ProvisionDeadline: time.Now().Add(-time.Hour)}}
 	if err := m.writeRecord(rec); err != nil {
 		t.Fatal(err)
@@ -214,7 +214,7 @@ func TestDemoExpiryStopsAndFencesUntilCleanup(t *testing.T) {
 	}
 	deadline := time.Now().Add(-time.Minute).UTC()
 	rec := record{
-		Site:           Site{Slug: "example", Environment: "development", Status: "ready"},
+		Site:           Site{Application: "meros", Slug: "example", Environment: "development", Status: "ready"},
 		Project:        "aeris-example-012345abcdef",
 		ManagedIngress: true,
 		Demo:           &demoRecord{ProvisionDeadline: deadline.Add(-time.Hour), ExpiresAt: &deadline},
@@ -281,7 +281,7 @@ func TestDemoExpiryDoesNotReleaseOperatorEmergency(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := record{
-		Site:    Site{Slug: "example", Environment: "development", Status: "ready"},
+		Site:    Site{Application: "meros", Slug: "example", Environment: "development", Status: "ready"},
 		Project: "aeris-example-012345abcdef",
 		Demo:    &demoRecord{ProvisionDeadline: time.Now().Add(-time.Hour)},
 	}
@@ -317,7 +317,7 @@ func TestDemoExpiryRetriesUnconfirmedStop(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := record{
-		Site:    Site{Slug: "example", Environment: "development", Status: "ready"},
+		Site:    Site{Application: "meros", Slug: "example", Environment: "development", Status: "ready"},
 		Project: "aeris-example-012345abcdef",
 		Demo:    &demoRecord{ProvisionDeadline: time.Now().Add(-time.Hour)},
 	}
@@ -347,7 +347,7 @@ func TestDemoExpiryRetainsFailedDeletionForRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := record{
-		Site:    Site{Slug: "example", Environment: "development", Status: "purge_failed"},
+		Site:    Site{Application: "meros", Slug: "example", Environment: "development", Status: "purge_failed"},
 		Project: "aeris-example-012345abcdef",
 		Demo:    &demoRecord{ProvisionDeadline: time.Now().Add(-time.Hour)},
 	}
@@ -375,7 +375,7 @@ func TestDemoExpiryRechecksDeadlineBeforeFencing(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := record{
-		Site:    Site{Slug: "example", Environment: "development", Status: "ready"},
+		Site:    Site{Application: "meros", Slug: "example", Environment: "development", Status: "ready"},
 		Project: "aeris-example-012345abcdef",
 		Demo:    &demoRecord{ProvisionDeadline: time.Now().Add(time.Hour)},
 	}
@@ -398,12 +398,7 @@ func TestDemoExpiryRechecksDeadlineBeforeFencing(t *testing.T) {
 }
 
 func TestDemoExpiryRunsAfterWorkerRestart(t *testing.T) {
-	root, templates := filepath.Join(t.TempDir(), "state"), t.TempDir()
-	for _, name := range []string{"compose.yaml", "compose.setup.yaml", "compose.dev.yaml", "Dockerfile", "setup.sh", "deny-git.conf"} {
-		if err := os.WriteFile(filepath.Join(templates, name), nil, 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
+	root, templates := filepath.Join(t.TempDir(), "state"), testTemplates(t)
 	runner := &demoExpiryRunner{emergencyRunner: emergencyRunner{running: true}}
 	m, err := newManager(context.Background(), root, templates, "docker", runner)
 	if err != nil {
@@ -422,7 +417,7 @@ func TestDemoExpiryRunsAfterWorkerRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := record{
-		Site:    Site{Slug: "example", Environment: "development", Status: "ready"},
+		Site:    Site{Application: "meros", Slug: "example", Environment: "development", Status: "ready"},
 		Project: "aeris-example-012345abcdef",
 		Demo:    &demoRecord{ProvisionDeadline: time.Now().Add(-time.Hour)},
 	}
@@ -459,7 +454,7 @@ func TestDemoExpiryRunsAfterWorkerRestart(t *testing.T) {
 
 func TestDemoMetadataUsesDevelopmentServicesWithDemoType(t *testing.T) {
 	m := newTestManager(t, &fakeRunner{})
-	rec := record{Site: Site{Environment: "development"}, Demo: &demoRecord{ProvisionDeadline: time.Now().Add(time.Hour)}}
+	rec := record{Site: Site{Application: "meros", Environment: "development"}, Demo: &demoRecord{ProvisionDeadline: time.Now().Add(time.Hour)}}
 	env := m.environment(rec, Request{})
 	for _, expected := range []string{"SITE_ENVIRONMENT=development", "AERIS_ENVIRONMENT_TYPE=demo", "COMPOSE_PROFILES=development"} {
 		if !contains(env, expected) {

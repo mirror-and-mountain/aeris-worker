@@ -27,10 +27,11 @@ const maxExtractedEntries = 1000000
 type Manifest struct {
 	Version         int       `json:"version"`
 	SiteSlug        string    `json:"site_slug"`
+	Application     string    `json:"application"`
 	ThemeSlug       string    `json:"theme_slug"`
 	Environment     string    `json:"environment"`
 	URL             string    `json:"url"`
-	TablePrefix     string    `json:"table_prefix"`
+	TablePrefix     string    `json:"table_prefix,omitempty"` // WordPress apps only
 	CreatedAt       time.Time `json:"created_at"`
 	RuntimeRecorded bool      `json:"runtime_recorded,omitempty"`
 	Runtime         *Runtime  `json:"runtime_release,omitempty"`
@@ -44,7 +45,7 @@ type Runtime struct {
 }
 
 func (m Manifest) valid() bool {
-	if m.Version != FormatVersion || m.SiteSlug == "" || m.ThemeSlug == "" || m.URL == "" || m.TablePrefix == "" || m.CreatedAt.IsZero() {
+	if m.Version != FormatVersion || m.SiteSlug == "" || m.Application == "" || m.ThemeSlug == "" || m.URL == "" || m.CreatedAt.IsZero() {
 		return false
 	}
 	if m.Environment != "development" && m.Environment != "staging" && m.Environment != "production" {

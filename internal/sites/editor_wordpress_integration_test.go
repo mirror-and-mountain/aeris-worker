@@ -25,7 +25,7 @@ func TestEditorDockerWordPress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	templates, err := filepath.Abs("../../deploy/wordpress")
+	templates, err := filepath.Abs("../../deploy")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +43,7 @@ func TestEditorDockerWordPress(t *testing.T) {
 		t.Fatal(err)
 	}
 	rec := record{
-		Site: Site{Slug: "editor-wordpress", ThemeSlug: "fixture-theme", Environment: "development",
+		Site: Site{Application: "meros", Slug: "editor-wordpress", ThemeSlug: "fixture-theme", Environment: "development",
 			Status: "ready", Resources: DefaultAllocation("development")},
 		Project: "aeris-editor-wordpress-" + suffix, DBPassword: "disposable-db-password",
 		RootPassword: "disposable-root-password",
@@ -71,7 +71,7 @@ func TestEditorDockerWordPress(t *testing.T) {
 	if err := m.writeRecord(rec); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.runLifecycleContext(ctx, rec, []string{"up", "-d", "--wait", "mariadb", "wordpress"}); err != nil {
+	if err := m.runLifecycleContext(ctx, rec, []string{"up", "-d", "--wait", databaseService, appService}); err != nil {
 		log, logErr := os.ReadFile(filepath.Join(m.root, rec.Slug, "lifecycle.log"))
 		t.Fatalf("start disposable WordPress services: %v; log: %s (%v)", err, log, logErr)
 	}
@@ -82,7 +82,7 @@ wp core install --path=/var/www/html/public --url=http://editor.example.test --t
 mkdir -p /var/www/html/public/wp-content/themes/fixture-theme
 `
 	var output strings.Builder
-	if err := m.runner.Run(ctx, m.engine, m.siteComposeArgs(rec, "exec", "-T", "wordpress", "sh", "-c", install), m.environment(rec, Request{}), &output); err != nil {
+	if err := m.runner.Run(ctx, m.engine, m.siteComposeArgs(rec, "exec", "-T", appService, "sh", "-c", install), m.environment(rec, Request{}), &output); err != nil {
 		t.Fatalf("install disposable WordPress: %v: %s", err, output.String())
 	}
 	editorDir := filepath.Join(m.root, rec.Slug, "editor")
@@ -107,9 +107,9 @@ mkdir -p /var/www/html/public/wp-content/themes/fixture-theme
 	checks := []struct {
 		name, script, want string
 	}{
-		{"theme directory", `cd "$EDITOR_THEME_PATH"; wp option get blogname`, "EditorFixture"},
+		{"theme directory", `cd "$EDITOR_WORKSPACE_PATH"; wp option get blogname`, "EditorFixture"},
 		{"explicit path", `cd "$HOME"; wp --path=/var/www/html/public option get blogname`, "EditorFixture"},
-		{"database export and import", `cd "$EDITOR_THEME_PATH"; wp db export "$HOME/fixture.sql" --quiet; grep -q 'CREATE TABLE' "$HOME/fixture.sql"; wp db import "$HOME/fixture.sql" --quiet; wp option get blogname`, "EditorFixture"},
+		{"database export and import", `cd "$EDITOR_WORKSPACE_PATH"; wp db export "$HOME/fixture.sql" --quiet; grep -q 'CREATE TABLE' "$HOME/fixture.sql"; wp db import "$HOME/fixture.sql" --quiet; wp option get blogname`, "EditorFixture"},
 	}
 	for _, check := range checks {
 		t.Run(check.name, func(t *testing.T) {

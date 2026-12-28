@@ -153,13 +153,13 @@ type ServiceLimit struct {
 
 // ResourceAllocation reserves the maximum simultaneous use of every service.
 type ResourceAllocation struct {
-	WordPress ServiceLimit `json:"wordpress"`
-	Database  ServiceLimit `json:"database"`
-	Setup     ServiceLimit `json:"setup"`
-	SSH       ServiceLimit `json:"ssh"`
-	Editor    ServiceLimit `json:"editor"`
-	TestDB    ServiceLimit `json:"test_db"`
-	DiskMB    int64        `json:"disk_mb"`
+	App      ServiceLimit `json:"app"`
+	Database ServiceLimit `json:"database"`
+	Setup    ServiceLimit `json:"setup"`
+	SSH      ServiceLimit `json:"ssh"`
+	Editor   ServiceLimit `json:"editor"`
+	TestDB   ServiceLimit `json:"test_db"`
+	DiskMB   int64        `json:"disk_mb"`
 }
 
 var dnsProxyResourceLimit = ServiceLimit{100, 64}
@@ -186,7 +186,7 @@ func (a *ResourceAllocation) UnmarshalJSON(data []byte) error {
 
 func DefaultAllocation(environment string) ResourceAllocation {
 	a := ResourceAllocation{
-		WordPress: ServiceLimit{500, 512}, Database: ServiceLimit{500, 512},
+		App: ServiceLimit{500, 512}, Database: ServiceLimit{500, 512},
 		Setup: ServiceLimit{500, 512}, SSH: ServiceLimit{250, 256},
 	}
 	if environment == "" || environment == "development" {
@@ -198,11 +198,31 @@ func DefaultAllocation(environment string) ResourceAllocation {
 	return a
 }
 
+// runtimeLimits returns the container limits applied to each Compose service,
+// keyed by the AERIS_<SERVICE> variable stem. Setup only runs during first
+// provisioning, before the application starts, so its reserved share is lent to
+// the application without changing the environment's reservation.
+func (a ResourceAllocation) runtimeLimits() map[string]ServiceLimit {
+	limits := map[string]ServiceLimit{
+		"APP": a.App, "DATABASE": a.Database, "SETUP": a.Setup,
+		"SSH": a.SSH, "EDITOR": a.Editor, "TEST_DB": a.TestDB,
+	}
+	for name, limit := range limits {
+		if limit == (ServiceLimit{}) {
+			limits[name] = ServiceLimit{10, 16}
+		}
+	}
+	if a.App != (ServiceLimit{}) && a.Setup != (ServiceLimit{}) {
+		limits["APP"] = ServiceLimit{a.App.CPUMillis + a.Setup.CPUMillis, a.App.MemoryMB + a.Setup.MemoryMB}
+	}
+	return limits
+}
+
 func (a ResourceAllocation) total(environment string) (ServiceLimit, error) {
 	if a.DiskMB < 0 || a.DiskMB > 1048576 {
 		return ServiceLimit{}, fmt.Errorf("%w: disk limit must be between 0 and 1048576 MiB", ErrInvalid)
 	}
-	limits := []ServiceLimit{a.WordPress, a.Database, a.Setup, a.SSH}
+	limits := []ServiceLimit{a.App, a.Database, a.Setup, a.SSH}
 	if environment == "" || environment == "development" {
 		limits = append(limits, a.Editor, a.TestDB)
 	} else if a.Editor != (ServiceLimit{}) || a.TestDB != (ServiceLimit{}) {

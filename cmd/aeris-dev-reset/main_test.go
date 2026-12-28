@@ -71,7 +71,7 @@ func TestResetChecksLockAndCloudflareBeforeChangingData(t *testing.T) {
 
 func TestResetPurgesChildrenBeforeRootAndClearsWorkerState(t *testing.T) {
 	root := testData(t)
-	templates, err := filepath.Abs("../../deploy/wordpress")
+	templates, err := filepath.Abs("../../deploy")
 	if err != nil {
 		t.Fatal(err)
 	}

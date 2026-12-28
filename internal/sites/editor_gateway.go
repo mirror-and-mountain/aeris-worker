@@ -442,7 +442,7 @@ func (g *editorGateway) bootstrap(w http.ResponseWriter, r *http.Request, slug, 
 	g.sessions[sha256.Sum256([]byte(session))] = grant
 	http.SetCookie(w, &http.Cookie{Name: "aeris_editor", Value: session, Path: prefix, HttpOnly: true,
 		Secure: origin.Scheme == "https", SameSite: http.SameSiteLaxMode, MaxAge: 3600, Expires: grant.expires})
-	http.Redirect(w, r, prefix+"?folder="+url.QueryEscape(themePath(rec)), http.StatusSeeOther)
+	http.Redirect(w, r, prefix+"?folder="+url.QueryEscape(codePath(rec)), http.StatusSeeOther)
 }
 
 type editorStream struct {

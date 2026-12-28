@@ -9,8 +9,9 @@ RUN CGO_ENABLED=0 go build -trimpath -o /out/aeris ./cmd/aeris
 FROM docker:29-cli
 RUN apk add --no-cache ca-certificates
 COPY --from=build /out/aeris /usr/local/bin/aeris
-COPY deploy/wordpress /opt/aeris/wordpress
+COPY deploy/shared /opt/aeris/templates/shared
+COPY deploy/apps /opt/aeris/templates/apps
 ENV AERIS_CONTAINER_ENGINE=docker \
-    AERIS_COMPOSE_DIR=/opt/aeris/wordpress
+    AERIS_TEMPLATES_DIR=/opt/aeris/templates
 ENTRYPOINT ["aeris"]
 CMD ["help"]

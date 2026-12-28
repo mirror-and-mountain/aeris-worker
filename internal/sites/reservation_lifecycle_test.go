@@ -104,7 +104,7 @@ type sidecarRunner struct{ *fakeRunner }
 
 func (r sidecarRunner) Run(ctx context.Context, engine string, args, env []string, out io.Writer) error {
 	if contains(args, "ps") {
-		_, err := io.WriteString(out, `[{"Service":"wordpress","State":"exited"},{"Service":"mariadb","State":"exited"},{"Service":"editor","State":"running"}]`)
+		_, err := io.WriteString(out, `[{"Service":"app","State":"exited"},{"Service":"database","State":"exited"},{"Service":"editor","State":"running"}]`)
 		return err
 	}
 	return r.fakeRunner.Run(ctx, engine, args, env, out)
@@ -133,7 +133,7 @@ func TestConcurrentRestartsKeepTheirExistingReservations(t *testing.T) {
 		if err := os.Mkdir(filepath.Join(m.root, slug), 0700); err != nil {
 			t.Fatal(err)
 		}
-		rec := record{Site: Site{Slug: slug, Environment: "staging", Status: "stopped", Resources: allocation}, Project: "aeris-" + slug + "-012345abcdef", ConfirmedStopped: true}
+		rec := record{Site: Site{Application: "meros", Slug: slug, Environment: "staging", Status: "stopped", Resources: allocation}, Project: "aeris-" + slug + "-012345abcdef", ConfirmedStopped: true}
 		if err := m.writeRecord(rec); err != nil {
 			t.Fatal(err)
 		}
@@ -155,7 +155,7 @@ func TestConcurrentRestartsKeepTheirExistingReservations(t *testing.T) {
 }
 
 func TestStoppedResizeEnforcesHostingSizeIdentity(t *testing.T) {
-	runner := &runtimeRunner{output: `[{"Service":"wordpress","State":"exited"},{"Service":"mariadb","State":"exited"}]`}
+	runner := &runtimeRunner{output: `[{"Service":"app","State":"exited"},{"Service":"database","State":"exited"}]`}
 	m := newTestManager(t, runner)
 	rec := environmentReservationFixture(t, m, "stopped")
 	rec.Environment = "production"
@@ -182,7 +182,7 @@ func TestStoppedResizeEnforcesHostingSizeIdentity(t *testing.T) {
 		t.Fatalf("changed size identity was not persisted: %#v %v", persisted, err)
 	}
 	changed := rec.Resources
-	changed.WordPress.MemoryMB++
+	changed.App.MemoryMB++
 	if _, err := m.UpdateResources(rec.Slug, changed); !errors.Is(err, ErrConflict) {
 		t.Fatalf("unclassified resize bypassed policy: %v", err)
 	}
@@ -191,7 +191,7 @@ func TestStoppedResizeEnforcesHostingSizeIdentity(t *testing.T) {
 func TestStoppedResizeUsesOnlyRetainedCredit(t *testing.T) {
 	for _, environment := range []string{"development", "production"} {
 		t.Run(environment, func(t *testing.T) {
-			runner := &runtimeRunner{output: `[{"Service":"wordpress","State":"exited"},{"Service":"mariadb","State":"exited"}]`}
+			runner := &runtimeRunner{output: `[{"Service":"app","State":"exited"},{"Service":"database","State":"exited"}]`}
 			m := newTestManager(t, runner)
 			rec := environmentReservationFixture(t, m, "stopped")
 			rec.Environment = environment
@@ -205,7 +205,7 @@ func TestStoppedResizeUsesOnlyRetainedCredit(t *testing.T) {
 			old, _ := rec.Resources.total(environment)
 			m.hostBudget = old
 			next := rec.Resources
-			next.WordPress.MemoryMB++
+			next.App.MemoryMB++
 			if _, err := m.UpdateResources(rec.Slug, next); !errors.Is(err, ErrConflict) {
 				t.Fatalf("over budget resize: %v", err)
 			}
@@ -229,7 +229,7 @@ func TestManagedDNSResizeReportsOverheadAndUsesExactCapacity(t *testing.T) {
 	for _, environment := range []string{"development", "production"} {
 		for _, managedDNS := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/dns=%t", environment, managedDNS), func(t *testing.T) {
-				runner := &runtimeRunner{output: `[{"Service":"wordpress","State":"exited"},{"Service":"mariadb","State":"exited"},{"Service":"dns-proxy","State":"exited"}]`}
+				runner := &runtimeRunner{output: `[{"Service":"app","State":"exited"},{"Service":"database","State":"exited"},{"Service":"dns-proxy","State":"exited"}]`}
 				m := newTestManager(t, runner)
 				rec := environmentReservationFixture(t, m, "stopped")
 				rec.Environment = environment
@@ -270,7 +270,7 @@ func TestManagedDNSResizeReportsOverheadAndUsesExactCapacity(t *testing.T) {
 }
 
 func TestCapacityRejectionsDoNotChangeStoppedRecord(t *testing.T) {
-	runner := &runtimeRunner{output: `[{"Service":"wordpress","State":"exited"},{"Service":"mariadb","State":"exited"}]`}
+	runner := &runtimeRunner{output: `[{"Service":"app","State":"exited"},{"Service":"database","State":"exited"}]`}
 	m := newTestManager(t, runner)
 	rec := environmentReservationFixture(t, m, "stopped")
 	rec.ConfirmedStopped = false
@@ -283,7 +283,7 @@ func TestCapacityRejectionsDoNotChangeStoppedRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	next := rec.Resources
-	next.WordPress.MemoryMB++
+	next.App.MemoryMB++
 	if _, err := m.UpdateResources(rec.Slug, next); !errors.Is(err, ErrInsufficientResources) {
 		t.Fatalf("resize admission: %v", err)
 	}

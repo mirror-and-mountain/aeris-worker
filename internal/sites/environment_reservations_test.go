@@ -28,12 +28,7 @@ func TestObsoleteSiteAndEnvironmentLimitsDoNotBlockStartupOrAdmission(t *testing
 	if err := os.WriteFile(filepath.Join(root, ".environment-limit.json"), []byte(`{"limit":0}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	templates := t.TempDir()
-	for _, file := range []string{"compose.yaml", "compose.setup.yaml", "compose.dev.yaml", "Dockerfile", "setup.sh", "deny-git.conf"} {
-		if err := os.WriteFile(filepath.Join(templates, file), nil, 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
+	templates := testTemplates(t)
 	m, err := newManager(context.Background(), root, templates, "podman", &fakeRunner{})
 	if err != nil {
 		t.Fatalf("obsolete limits affected startup: %v", err)

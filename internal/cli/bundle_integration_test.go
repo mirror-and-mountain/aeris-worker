@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/mirror-and-mountain/aeris-worker/internal/sites"
+	"github.com/mirror-and-mountain/aeris-worker/internal/stack"
 )
 
 func TestDockerImagesReadPrivateBundleTemplates(t *testing.T) {
@@ -35,10 +36,10 @@ func TestDockerImagesReadPrivateBundleTemplates(t *testing.T) {
 		t.Skip("set AERIS_DOCKER_PRIVATE_TEMPLATE_SMOKE=1 to build disposable images")
 	}
 	root := localTestDir(t)
-	contextDir := filepath.Join(root, "wordpress")
-	if err := copyTree(filepath.Join("..", "..", "deploy", "wordpress"), contextDir); err != nil {
+	if err := stack.Prepare(filepath.Join("..", "..", "deploy"), root); err != nil {
 		t.Fatal(err)
 	}
+	contextDir := stack.Dir(root, "meros")
 	if err := filepath.WalkDir(contextDir, func(path string, entry os.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -127,9 +128,7 @@ func TestPortalBundleInstallAndMutualTLSWorker(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeTestFile(t, filepath.Join(bundleRoot, "bundle.json"), string(bundleJSON), 0644)
-	if err := copyTree(filepath.Join(repository, "deploy", "wordpress"), filepath.Join(bundleRoot, "deploy", "wordpress")); err != nil {
-		t.Fatal(err)
-	}
+	writeTestTemplates(t, filepath.Join(bundleRoot, "deploy"))
 	caPEM, workerPEM, workerKeyPEM, portalPEM, portalKeyPEM := createSyntheticMutualTLS(t)
 	token := strings.Repeat("bundle-token-", 4)
 	for name, contents := range map[string][]byte{
@@ -182,8 +181,8 @@ func TestPortalBundleInstallAndMutualTLSWorker(t *testing.T) {
 	engineMarker := filepath.Join(root, "engine-was-invoked")
 	writeTestFile(t, filepath.Join(fakeEngineDir, "docker"), "#!/bin/sh\nif [ \"$1\" = info ]; then printf '%s\\n' '{\"NCPU\":16,\"MemTotal\":34359738368,\"MemoryLimit\":true,\"CpuCfsQuota\":true}'; else printf invoked > "+engineMarker+"; fi\n", 0755)
 	unit := sites.ServiceLimit{CPUMillis: 10, MemoryMB: 16}
-	production := sites.ResourceAllocation{WordPress: unit, Database: unit, Setup: unit, SSH: unit}
-	development := sites.ResourceAllocation{WordPress: unit, Database: unit, Setup: unit, SSH: unit,
+	production := sites.ResourceAllocation{App: unit, Database: unit, Setup: unit, SSH: unit}
+	development := sites.ResourceAllocation{App: unit, Database: unit, Setup: unit, SSH: unit,
 		Editor: unit, TestDB: unit}
 	policy, err := json.Marshal(sites.HostingSizePolicy{
 		"production": {
@@ -200,7 +199,7 @@ func TestPortalBundleInstallAndMutualTLSWorker(t *testing.T) {
 		"PATH=" + fakeEngineDir + ":/usr/bin:/bin",
 		"HOME=" + root,
 		"AERIS_DATA_DIR=" + paths.data,
-		"AERIS_COMPOSE_DIR=" + filepath.Join(paths.root, "deploy", "wordpress"),
+		"AERIS_TEMPLATES_DIR=" + installedTemplatesDir(paths.root),
 		"AERIS_CONTAINER_ENGINE=docker",
 		"AERIS_EDITOR_LISTEN=off",
 		"AERIS_API_TOKEN_FILE=" + filepath.Join(paths.credentials, "token"),

@@ -13,10 +13,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/mirror-and-mountain/aeris-worker/internal/apps"
 	"github.com/mirror-and-mountain/aeris-worker/internal/backup"
 	"github.com/mirror-and-mountain/aeris-worker/internal/networkguard"
 	"github.com/mirror-and-mountain/aeris-worker/internal/runtimerelease"
@@ -64,6 +66,7 @@ type RestoreReceipt struct {
 }
 
 type RestoreCreate struct {
+	Application            string              `json:"application"`
 	ThemeSlug              string              `json:"theme_slug"`
 	Environment            string              `json:"environment"`
 	SizeID                 string              `json:"size_id,omitempty"`
@@ -361,6 +364,9 @@ func (m *Manager) StartDemoRestore(slug string, request DemoRestoreRequest) (Res
 		len(request.Options.ResetTables) > 500 {
 		return RestoreStatus{}, fmt.Errorf("%w: invalid demo restore", ErrInvalid)
 	}
+	if err := requireCapability(req.Create.Application, apps.WordPressAdmin); err != nil {
+		return RestoreStatus{}, err
+	}
 	seen := make(map[string]bool)
 	for _, table := range request.Options.ResetTables {
 		if !databaseTableName.MatchString(table) || seen[table] {
@@ -497,6 +503,9 @@ func (m *Manager) reserveRestoreSite(slug string, c RestoreCreate, demo *demoRec
 	if !slugPattern.MatchString(c.ThemeSlug) || !validEnvironment(c.Environment) || strings.TrimSpace(c.Title) == "" || len(c.Title) > 160 || strings.ContainsAny(c.Title, "\x00\r\n") {
 		return record{}, ErrInvalid
 	}
+	if _, ok := apps.Lookup(c.Application); !ok {
+		return record{}, fmt.Errorf("%w: application must be one of %s", ErrInvalid, strings.Join(apps.IDs(), ", "))
+	}
 	if c.SizeID != "" && !hostingSizeIDPattern.MatchString(c.SizeID) {
 		return record{}, fmt.Errorf("%w: invalid hosting size ID", ErrInvalid)
 	}
@@ -537,6 +546,9 @@ func (m *Manager) reserveRestoreSite(slug string, c RestoreCreate, demo *demoRec
 			rootEnvironment = "development"
 		}
 		settledRoot := root.Status == "ready" || ((root.Status == "stopped" || root.Status == "removed") && root.ConfirmedStopped)
+		if root.Application != c.Application {
+			return record{}, fmt.Errorf("%w: environments of a site must use the same application", ErrConflict)
+		}
 		if !settledRoot || root.Demo != nil || root.SourceSiteSlug != "" || !validEnvironment(rootEnvironment) || rootEnvironment == c.Environment || theme != c.ThemeSlug || root.Slug == slug {
 			return record{}, fmt.Errorf("%w: destination root, environment or theme mismatch", ErrConflict)
 		}
@@ -576,7 +588,7 @@ func (m *Manager) reserveRestoreSite(slug string, c RestoreCreate, demo *demoRec
 	}
 	rec := record{
 		ResourceHoldID:  c.ResourceHoldID,
-		Site:            Site{Slug: slug, ThemeSlug: c.ThemeSlug, Environment: c.Environment, SizeID: c.SizeID, SourceSiteSlug: c.SourceSiteSlug, Title: c.Title, Port: port, URL: url, Status: "provisioning", Resources: *c.Resources},
+		Site:            Site{Slug: slug, Application: c.Application, ThemeSlug: c.ThemeSlug, Environment: c.Environment, SizeID: c.SizeID, SourceSiteSlug: c.SourceSiteSlug, Title: c.Title, Port: port, URL: url, Status: "provisioning", Resources: *c.Resources},
 		Project:         "aeris-" + slug + "-" + suffix,
 		DBPassword:      db,
 		RootPassword:    rootPassword,
@@ -849,7 +861,7 @@ func (m *Manager) validateRestoreIdentity(rec record, manifest backup.Manifest, 
 		theme = rec.Slug
 	}
 	sourceURL, urlErr := url.Parse(manifest.URL)
-	if manifest.ThemeSlug != theme || !slugPattern.MatchString(manifest.SiteSlug) || urlErr != nil ||
+	if manifest.Application != rec.Application || manifest.ThemeSlug != theme || !slugPattern.MatchString(manifest.SiteSlug) || urlErr != nil ||
 		(sourceURL.Scheme != "http" && sourceURL.Scheme != "https") || sourceURL.Host == "" ||
 		sourceURL.User != nil || sourceURL.RawQuery != "" || sourceURL.Fragment != "" || sourceURL.Path != "" {
 		return errors.New("backup site identity does not match destination")
@@ -869,12 +881,19 @@ func (m *Manager) validateRestoreIdentity(rec record, manifest backup.Manifest, 
 	return nil
 }
 
+// prepareRestoreFiles makes staged backup files safe to install into rec:
+// site-local infrastructure is dropped, the destination environment is kept
+// with the source application key, and WordPress apps get a fresh config.
 func (m *Manager) prepareRestoreFiles(ctx context.Context, rec record, stage string, manifest backup.Manifest) error {
+	definition, ok := apps.Lookup(rec.Application)
+	if !ok {
+		return fmt.Errorf("%w: unknown application", ErrInvalid)
+	}
 	files := filepath.Join(stage, "files")
-	public := filepath.Join(files, "public")
-	info, err := os.Lstat(public)
+	workspace := filepath.Join(files, filepath.FromSlash(definition.WorkspaceDir))
+	info, err := os.Lstat(workspace)
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return errors.New("backup has no real WordPress directory")
+		return errors.New("backup has no real site workspace directory")
 	}
 	key, err := parseSourceKey(filepath.Join(files, ".env"))
 	if err != nil {
@@ -897,24 +916,32 @@ func (m *Manager) prepareRestoreFiles(ctx context.Context, rec record, stage str
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	theme := recordTheme(rec)
 	// Source infrastructure and path-dependent settings must never be imported.
-	for _, name := range []string{".env", ".meros-git", ".meros-setup-lock", ".meros-sync", "wp-cli.yml", "wp-cli.local.yml", "public/wp-cli.yml", "public/wp-cli.local.yml", "public/wp-config.php"} {
+	for _, name := range append([]string{".env"}, definition.SiteLocalPaths(theme)...) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := os.RemoveAll(filepath.Join(files, name)); err != nil {
+		if err := os.RemoveAll(filepath.Join(files, filepath.FromSlash(name))); err != nil {
 			return err
 		}
 	}
-	theme := rec.ThemeSlug
-	if theme == "" {
-		theme = rec.Slug
-	}
-	themePath := filepath.Join(public, "wp-content", "themes", theme)
-	for _, path := range []string{filepath.Join(public, "wp-content"), filepath.Join(public, "wp-content", "themes"), themePath} {
-		info, err := os.Lstat(path)
+	code := files
+	for _, part := range strings.Split(definition.CodePath(theme), "/") {
+		if part == "" {
+			continue
+		}
+		code = filepath.Join(code, part)
+		info, err := os.Lstat(code)
 		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-			return errors.New("backup theme path must be a real directory")
+			return errors.New("backup code path must be a real directory")
+		}
+	}
+	// Unanchored code excludes are site-local markers at any depth.
+	markers := []string{".git"}
+	for _, exclude := range definition.CodeExcludes {
+		if !strings.HasPrefix(exclude, "/") {
+			markers = append(markers, exclude)
 		}
 	}
 	if err := filepath.WalkDir(files, func(path string, entry os.DirEntry, walkErr error) error {
@@ -928,7 +955,7 @@ func (m *Manager) prepareRestoreFiles(ctx context.Context, rec record, stage str
 			return nil
 		}
 		name := entry.Name()
-		if name == ".git" || name == ".meros-sync" || name == ".env" || strings.HasPrefix(name, ".env.") {
+		if slices.Contains(markers, name) || name == ".env" || (strings.HasPrefix(name, ".env.") && name != envExample) {
 			if err := os.RemoveAll(path); err != nil {
 				return err
 			}
@@ -940,14 +967,24 @@ func (m *Manager) prepareRestoreFiles(ctx context.Context, rec record, stage str
 	}); err != nil {
 		return err
 	}
-	if err := os.RemoveAll(filepath.Join(themePath, "bootstrap", "cache", "config.php")); err != nil {
-		return err
-	}
 	if err := os.WriteFile(filepath.Join(files, ".env"), replaceAppKey(destinationEnv, key), 0600); err != nil {
 		return err
 	}
+	if !definition.Supports(apps.WordPressCLI) {
+		return nil
+	}
+	if manifest.TablePrefix == "" {
+		return errors.New("WordPress backup has no table prefix")
+	}
+	return writeRestoredWordPressConfig(rec, workspace, manifest.TablePrefix)
+}
+
+// writeRestoredWordPressConfig writes wp-config.php for the destination
+// database with fresh salts.
+func writeRestoredWordPressConfig(rec record, public, tablePrefix string) error {
 	salts := make([]string, 8)
 	for i := range salts {
+		var err error
 		salts[i], err = randomHex(32)
 		if err != nil {
 			return err
@@ -957,13 +994,13 @@ func (m *Manager) prepareRestoreFiles(ctx context.Context, rec record, stage str
 	if strings.HasPrefix(rec.URL, "https://") {
 		config += `$_SERVER["HTTPS"] = "on";` + "\n"
 	}
-	for key, value := range map[string]string{"DB_NAME": "wordpress", "DB_USER": "wordpress", "DB_PASSWORD": rec.DBPassword, "DB_HOST": "mariadb", "DB_CHARSET": "utf8mb4", "DB_COLLATE": "utf8mb4_unicode_ci"} {
+	for key, value := range map[string]string{"DB_NAME": databaseName(rec), "DB_USER": databaseName(rec), "DB_PASSWORD": rec.DBPassword, "DB_HOST": databaseService, "DB_CHARSET": "utf8mb4", "DB_COLLATE": "utf8mb4_unicode_ci"} {
 		config += "define(" + strconv.Quote(key) + ", " + strconv.Quote(value) + ");\n"
 	}
 	for i, name := range []string{"AUTH_KEY", "SECURE_AUTH_KEY", "LOGGED_IN_KEY", "NONCE_KEY", "AUTH_SALT", "SECURE_AUTH_SALT", "LOGGED_IN_SALT", "NONCE_SALT"} {
 		config += "define(" + strconv.Quote(name) + ", " + strconv.Quote(salts[i]) + ");\n"
 	}
-	config += "$table_prefix = " + strconv.Quote(manifest.TablePrefix) + ";\n"
+	config += "$table_prefix = " + strconv.Quote(tablePrefix) + ";\n"
 	config += "define('WP_DEBUG', defined('AERIS_ENVIRONMENT_TYPE') && AERIS_ENVIRONMENT_TYPE === 'dev');\n"
 	config += "if (!defined('ABSPATH')) define('ABSPATH', __DIR__ . '/');\nrequire_once ABSPATH . 'wp-settings.php';\n"
 	return os.WriteFile(filepath.Join(public, "wp-config.php"), []byte(config), 0600)
@@ -1086,7 +1123,7 @@ func (m *Manager) applyRestore(ctx context.Context, rec record, j *restoreJourna
 	if err := m.restorePhase(ctx, j, "starting database"); err != nil {
 		return err
 	}
-	if err := m.runLifecycleContext(ctx, rec, []string{"up", "-d", "--wait", "mariadb"}); err != nil {
+	if err := m.runLifecycleContext(ctx, rec, []string{"up", "-d", "--wait", databaseService}); err != nil {
 		return err
 	}
 	log, err := os.OpenFile(filepath.Join(m.root, rec.Slug, "restore.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
@@ -1098,8 +1135,9 @@ func (m *Manager) applyRestore(ctx context.Context, rec record, j *restoreJourna
 		return err
 	}
 	rootScript := `export MYSQL_PWD="$MARIADB_ROOT_PASSWORD"; exec mariadb --skip-ssl --host=127.0.0.1 --user=root`
-	reset := "DROP DATABASE IF EXISTS `wordpress`; CREATE DATABASE `wordpress` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\n"
-	if err := m.restoreCommandContext(ctx, rec, []string{"exec", "-T", "mariadb", "sh", "-c", rootScript}, strings.NewReader(reset), log); err != nil {
+	database := databaseName(rec)
+	reset := "DROP DATABASE IF EXISTS `" + database + "`; CREATE DATABASE `" + database + "` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\n"
+	if err := m.restoreCommandContext(ctx, rec, []string{"exec", "-T", databaseService, "sh", "-c", rootScript}, strings.NewReader(reset), log); err != nil {
 		return fmt.Errorf("reset destination database: %w", err)
 	}
 	dump, err := os.Open(filepath.Join(stage, "database.sql"))
@@ -1107,7 +1145,7 @@ func (m *Manager) applyRestore(ctx context.Context, rec record, j *restoreJourna
 		return err
 	}
 	importScript := `export MYSQL_PWD="$MARIADB_PASSWORD"; exec mariadb --binary-mode --skip-ssl --host=127.0.0.1 --user="$MARIADB_USER" -- "$MARIADB_DATABASE"`
-	importErr := m.restoreCommandContext(ctx, rec, []string{"exec", "-T", "mariadb", "sh", "-c", importScript}, dump, log)
+	importErr := m.restoreCommandContext(ctx, rec, []string{"exec", "-T", databaseService, "sh", "-c", importScript}, dump, log)
 	if err := errors.Join(importErr, dump.Close()); err != nil {
 		return fmt.Errorf("import database: %w", err)
 	}
@@ -1140,19 +1178,9 @@ func (m *Manager) applyRestore(ctx context.Context, rec record, j *restoreJourna
 	if err := m.restoreCommandContext(ctx, rec, m.siteFilesOwnershipArgs(rec, "/var/www/html", true), nil, log); err != nil {
 		return fmt.Errorf("set restored file ownership: %w", err)
 	}
-	if err := m.restorePhase(ctx, j, "rewriting URLs"); err != nil {
-		return err
-	}
-	var commands [][]string
-	if manifest.URL != rec.URL {
-		commands = append(commands, []string{"search-replace", manifest.URL, rec.URL, "--all-tables-with-prefix", "--skip-columns=guid", "--precise"})
-	}
-	commands = append(commands, []string{"option", "update", "home", rec.URL}, []string{"option", "update", "siteurl", rec.URL})
-	for _, command := range commands {
-		args := []string{"run", "--rm", "--no-deps", "--env", "WP_CLI_CONFIG_PATH=/dev/null", "--entrypoint", "wp", "wordpress", "--path=/var/www/html/public", "--skip-plugins", "--skip-themes"}
-		args = append(args, command...)
-		if err := m.restoreCommandContext(ctx, rec, args, nil, log); err != nil {
-			return fmt.Errorf("rewrite WordPress URLs: %w", err)
+	if apps.Supports(rec.Application, apps.WordPressCLI) {
+		if err := m.rewriteRestoredWordPressURLs(ctx, j, rec, manifest, log); err != nil {
+			return err
 		}
 	}
 	if j.Request.Demo != nil {
@@ -1234,4 +1262,24 @@ func copyRestoreFiles(ctx context.Context, source, destination string) error {
 			return errors.New("invalid staged restore file")
 		}
 	})
+}
+
+// rewriteRestoredWordPressURLs points restored WordPress data at rec's URL.
+func (m *Manager) rewriteRestoredWordPressURLs(ctx context.Context, j *restoreJournal, rec record, manifest backup.Manifest, log io.Writer) error {
+	if err := m.restorePhase(ctx, j, "rewriting URLs"); err != nil {
+		return err
+	}
+	var commands [][]string
+	if manifest.URL != rec.URL {
+		commands = append(commands, []string{"search-replace", manifest.URL, rec.URL, "--all-tables-with-prefix", "--skip-columns=guid", "--precise"})
+	}
+	commands = append(commands, []string{"option", "update", "home", rec.URL}, []string{"option", "update", "siteurl", rec.URL})
+	for _, command := range commands {
+		args := []string{"run", "--rm", "--no-deps", "--env", "WP_CLI_CONFIG_PATH=/dev/null", "--entrypoint", "wp", appService, "--path=/var/www/html/public", "--skip-plugins", "--skip-themes"}
+		args = append(args, command...)
+		if err := m.restoreCommandContext(ctx, rec, args, nil, log); err != nil {
+			return fmt.Errorf("rewrite WordPress URLs: %w", err)
+		}
+	}
+	return nil
 }

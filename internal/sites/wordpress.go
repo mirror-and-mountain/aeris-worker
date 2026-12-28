@@ -8,9 +8,10 @@ import (
 	"fmt"
 	"io"
 	"net/mail"
-	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/mirror-and-mountain/aeris-worker/internal/apps"
 )
 
 var ErrWordPressUserExists = errors.New("WordPress username or email already exists")
@@ -36,6 +37,9 @@ func (m *Manager) CreateWordPressAdministrator(slug string, request WordPressAdm
 	if err != nil {
 		return err
 	}
+	if err := requireCapability(rec.Application, apps.WordPressAdmin); err != nil {
+		return err
+	}
 	if err := m.syncConflictLocked(rec); err != nil {
 		return err
 	}
@@ -56,9 +60,9 @@ if (username_exists($d["username"]) || email_exists($d["email"])) { echo '{"stat
 $id=wp_insert_user(["user_login"=>$d["username"],"user_email"=>$d["email"],"user_pass"=>$d["password"],"role"=>"administrator"]);
 if (is_wp_error($id)) { echo wp_json_encode(["status"=>in_array($id->get_error_code(),["existing_user_login","existing_user_email"],true) ? "exists" : "failed"]); return; }
 echo '{"status":"created"}';`
-	args := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.yaml"),
-		"exec", "-T", "wordpress", "wp", "--path=/var/www/html/public", "eval", code,
-		"--skip-plugins", "--skip-themes", "--no-color"}
+	args := append(m.composeArgs(rec, "compose.yaml"),
+		"exec", "-T", appService, "wp", "--path=/var/www/html/public", "eval", code,
+		"--skip-plugins", "--skip-themes", "--no-color")
 	ctx, cancel := context.WithTimeout(m.ctx, 30*time.Second)
 	defer cancel()
 	output := &boundedOutput{limit: 4096}
@@ -101,16 +105,19 @@ func (m *Manager) RefreshWordPressInformation(slug string) (Site, error) {
 	if err != nil {
 		return Site{}, err
 	}
+	if err := requireCapability(rec.Application, apps.WordPressCLI); err != nil {
+		return Site{}, err
+	}
 	if rec.Status != "ready" {
 		return Site{}, fmt.Errorf("%w: site must be running to refresh WordPress details", ErrConflict)
 	}
 
 	ctx, cancel := context.WithTimeout(m.ctx, 8*time.Second)
 	defer cancel()
-	args := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.yaml"),
-		"exec", "-T", "wordpress", "wp", "--path=/var/www/html/public", "eval",
+	args := append(m.composeArgs(rec, "compose.yaml"),
+		"exec", "-T", appService, "wp", "--path=/var/www/html/public", "eval",
 		`echo wp_json_encode(["title" => get_option("blogname"), "url" => get_option("home")]);`,
-		"--skip-plugins", "--skip-themes", "--no-color"}
+		"--skip-plugins", "--skip-themes", "--no-color")
 	output := &boundedOutput{limit: 4096}
 	if err := m.runner.Run(ctx, m.engine, args, m.environment(rec, Request{}), output); err != nil {
 		return Site{}, fmt.Errorf("read WordPress information: %w", err)

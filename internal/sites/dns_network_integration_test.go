@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/mirror-and-mountain/aeris-worker/internal/networkguard"
+	"github.com/mirror-and-mountain/aeris-worker/internal/stack"
 )
 
 func TestDockerManagedDNSDaemonRestart(t *testing.T) {
@@ -168,8 +169,8 @@ func TestDockerManagedDNSLegacyNetworkRecovery(t *testing.T) {
 	project := "aeris-" + slug + "-" + suffix
 	network := project + "-net"
 	volume := project + "-data"
-	wordpress := project + "-wordpress-1"
-	mariadb := project + "-mariadb-1"
+	wordpress := project + "-" + appService + "-1"
+	mariadb := project + "-" + databaseService + "-1"
 	proxy := project + "-dns-proxy-1"
 	bridge, err := networkguard.BridgeForProject(project)
 	if err != nil {
@@ -206,7 +207,7 @@ func TestDockerManagedDNSLegacyNetworkRecovery(t *testing.T) {
 	t.Setenv("AERIS_DNS_ENABLED", "true")
 	t.Setenv("AERIS_WORKER_BINARY", "/bin/true")
 	m.engine = "docker"
-	root := m.templates
+	root := stack.Dir(m.root, "meros")
 	if err := os.Chmod(root, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -268,8 +269,8 @@ volumes:
 			t.Fatalf("%s %v: %v: %s", name, args, err, output)
 		}
 	}
-	run("docker", "compose", "-p", project, "-f", base, "up", "-d", "wordpress")
-	run("docker", "compose", "-p", project, "-f", base, "up", "-d", "mariadb")
+	run("docker", "compose", "-p", project, "-f", base, "up", "-d", appService)
+	run("docker", "compose", "-p", project, "-f", base, "up", "-d", databaseService)
 	run("docker", "exec", wordpress, "sh", "-c", "echo retained > /data/marker")
 	address, err := ensureDNSNetwork(ctx, "docker", project, network, bridge, true, "")
 	if err != nil {
@@ -286,7 +287,7 @@ volumes:
 	if _, _, err := prepareDNSCompose(ctx, "docker", append(append([]string{}, args...), "up", "-d"), env); err == nil {
 		t.Fatal("legacy network was accepted for container startup")
 	}
-	rec := record{Site: Site{Slug: slug, Environment: "staging", Status: "ready", Resources: DefaultAllocation("staging")},
+	rec := record{Site: Site{Application: "meros", Slug: slug, Environment: "staging", Status: "ready", Resources: DefaultAllocation("staging")},
 		Project: project, NetworkBridge: bridge, DNSProxyEnabled: true}
 	if err := m.writeRecord(rec); err != nil {
 		t.Fatal(err)

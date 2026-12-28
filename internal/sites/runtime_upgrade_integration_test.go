@@ -46,8 +46,8 @@ func (r *runtimeSmokeRunner) environment(env []string) []string {
 		switch {
 		case strings.HasPrefix(value, "AERIS_RUNTIME_DOCKERFILE="):
 			result[i] = "AERIS_RUNTIME_DOCKERFILE=" + r.dockerfile
-		case strings.HasPrefix(value, "AERIS_WORDPRESS_IMAGE="):
-			result[i] = "AERIS_WORDPRESS_IMAGE=" + image
+		case strings.HasPrefix(value, "AERIS_APP_IMAGE="):
+			result[i] = "AERIS_APP_IMAGE=" + image
 		case strings.HasPrefix(value, "AERIS_SETUP_IMAGE=") && r.setupImage != "":
 			result[i] = "AERIS_SETUP_IMAGE=" + setupImage
 		}
@@ -56,7 +56,7 @@ func (r *runtimeSmokeRunner) environment(env []string) []string {
 }
 
 func (r *runtimeSmokeRunner) Run(ctx context.Context, engine string, args, env []string, out io.Writer) error {
-	if r.failTarget && contains(env, "AERIS_MARIADB_IMAGE="+r.targetDB) && contains(args, "--build") && contains(args, "up") {
+	if r.failTarget && contains(env, "AERIS_DATABASE_IMAGE="+r.targetDB) && contains(args, "--build") && contains(args, "up") {
 		return fmt.Errorf("simulated failure after the target database import")
 	}
 	return (commandRunner{}).Run(ctx, engine, args, r.environment(env), out)
@@ -140,7 +140,7 @@ func TestDockerRuntimeUpgradeSmoke(t *testing.T) {
 	if identityMode {
 		runner.image, runner.devImage, runner.perIdentityImages = "aeris-runtime-smoke-"+suffix, "aeris-runtime-dev-smoke-"+suffix, true
 	}
-	templates := filepath.Join("..", "..", "deploy", "wordpress")
+	templates := filepath.Join("..", "..", "deploy")
 	m, err := newManager(context.Background(), filepath.Join(workspace, "state"), templates, "docker", runner)
 	if err != nil {
 		t.Fatal(err)
@@ -169,26 +169,12 @@ func TestDockerRuntimeUpgradeSmoke(t *testing.T) {
 			}
 		}
 	})
-	templateNames := []string{"Dockerfile", "compose.yaml", "compose.dev.yaml", "compose.setup.yaml",
-		"compose.ssh.yaml", "compose.editor.yaml", "compose.sync.yaml", "compose.seed.yaml", "compose.ssh.sync.yaml",
-		"compose.dns.yaml", "compose.dns.base.yaml", "compose.dns.dev.yaml", "compose.dns.setup.yaml",
-		"compose.dns.ssh.yaml", "compose.dns.editor.yaml"}
+	releaseTemplates := testReleaseTemplates(t)
 	snapshot := func(character, version, series, database string) runtimerelease.Snapshot {
 		t.Helper()
 		fakeDigest := "sha256:" + strings.Repeat(character, 64)
-		manifest := runtimerelease.Manifest{SchemaVersion: 1, Version: version, SourceCommit: strings.Repeat("b", 40),
-			SiteUID: 33, SiteGID: 33, MariaDBSeries: series, Images: map[string]string{"mariadb": database}}
-		for _, name := range []string{"runtime", "development-tools", "setup", "ssh", "editor"} {
-			manifest.Images[name] = "ghcr.io/mirror-and-mountain/aeris-worker-" + name + "@" + fakeDigest
-		}
-		files := map[string]runtimerelease.File{}
-		for _, name := range templateNames {
-			data, err := os.ReadFile(filepath.Join(templates, name))
-			if err != nil {
-				t.Fatal(err)
-			}
-			files[name] = runtimerelease.File{Data: data, Mode: 0600}
-		}
+		manifest := testRuntimeManifest(character, version, series, database)
+		files := releaseTemplates
 		retained, err := runtimerelease.Retain(m.root, "ghcr.io/mirror-and-mountain/aeris-worker-release@"+fakeDigest,
 			runtimerelease.Bundle{Manifest: manifest, Templates: files})
 		if err != nil {
@@ -215,12 +201,8 @@ func TestDockerRuntimeUpgradeSmoke(t *testing.T) {
 			t.Fatal(err)
 		}
 		write(layerWriter, "runtime-release.json", manifest)
-		for _, name := range templateNames {
-			data, err := os.ReadFile(filepath.Join(templates, name))
-			if err != nil {
-				t.Fatal(err)
-			}
-			write(layerWriter, "templates/"+name, data)
+		for name, file := range releaseTemplates {
+			write(layerWriter, "templates/"+name, file.Data)
 		}
 		if err := layerWriter.Close(); err != nil {
 			t.Fatal(err)
@@ -237,7 +219,7 @@ func TestDockerRuntimeUpgradeSmoke(t *testing.T) {
 	runner.releaseReference, runner.releaseArchive = target.Reference, buildArchive()
 	allocation := DefaultAllocation("production")
 	m.mu.Lock()
-	rec, err := m.reserveRestoreSite("runtime-smoke", RestoreCreate{ThemeSlug: "theme", Environment: "production",
+	rec, err := m.reserveRestoreSite("runtime-smoke", RestoreCreate{Application: "meros", ThemeSlug: "theme", Environment: "production",
 		Title: "Runtime smoke", Resources: &allocation}, nil)
 	m.mu.Unlock()
 	if err != nil {
@@ -248,7 +230,7 @@ func TestDockerRuntimeUpgradeSmoke(t *testing.T) {
 	if err := m.writeRecord(rec); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.runLifecycleContext(m.ctx, rec, []string{"up", "-d", "--wait", "mariadb"}); err != nil {
+	if err := m.runLifecycleContext(m.ctx, rec, []string{"up", "-d", "--wait", databaseService}); err != nil {
 		t.Fatal(err)
 	}
 	var output bytes.Buffer
@@ -257,7 +239,7 @@ func TestDockerRuntimeUpgradeSmoke(t *testing.T) {
 		output.Reset()
 		if err := m.restoreCommand(rec, args, nil, &output); err != nil {
 			var logs bytes.Buffer
-			_ = m.restoreCommand(rec, []string{"logs", "--tail", "60", "wordpress"}, nil, &logs)
+			_ = m.restoreCommand(rec, []string{"logs", "--tail", "60", appService}, nil, &logs)
 			t.Logf("disposable WordPress logs: %s", logs.String())
 			t.Fatalf("disposable runtime command failed: %v: %s", err, output.String())
 		}
@@ -288,16 +270,16 @@ func TestDockerRuntimeUpgradeSmoke(t *testing.T) {
 	assertIdentity(rec)
 	wp := func(rec record, args ...string) string {
 		t.Helper()
-		base := []string{"run", "--rm", "--no-deps", "--entrypoint", "wp", "wordpress", "--path=/var/www/html/public", "--skip-plugins", "--skip-themes"}
+		base := []string{"run", "--rm", "--no-deps", "--entrypoint", "wp", appService, "--path=/var/www/html/public", "--skip-plugins", "--skip-themes"}
 		return run(rec, append(base, args...)...)
 	}
 	databaseVersion := func(rec record) string {
 		t.Helper()
-		return run(rec, "exec", "-T", "mariadb", "sh", "-c",
+		return run(rec, "exec", "-T", databaseService, "sh", "-c",
 			`export MYSQL_PWD="$MARIADB_PASSWORD"; exec mariadb --skip-ssl --host=127.0.0.1 --user="$MARIADB_USER" --batch --skip-column-names -e 'SELECT VERSION()'`)
 	}
 	wp(rec, "core", "download")
-	config := fmt.Sprintf("<?php\ndefine('DB_NAME', 'wordpress');\ndefine('DB_USER', 'wordpress');\ndefine('DB_PASSWORD', '%s');\ndefine('DB_HOST', 'mariadb');\ndefine('WP_DEBUG', false);\n$table_prefix = 'wp_';\n/* That's all, stop editing! Happy publishing. */\nif (!defined('ABSPATH')) define('ABSPATH', __DIR__ . '/');\nrequire_once ABSPATH . 'wp-settings.php';\n", rec.DBPassword)
+	config := fmt.Sprintf("<?php\ndefine('DB_NAME', 'wordpress');\ndefine('DB_USER', 'wordpress');\ndefine('DB_PASSWORD', '%s');\ndefine('DB_HOST', 'database');\ndefine('WP_DEBUG', false);\n$table_prefix = 'wp_';\n/* That's all, stop editing! Happy publishing. */\nif (!defined('ABSPATH')) define('ABSPATH', __DIR__ . '/');\nrequire_once ABSPATH . 'wp-settings.php';\n", rec.DBPassword)
 	if err := os.WriteFile(filepath.Join(m.root, rec.Slug, "files", "public", "wp-config.php"), []byte(config), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -311,10 +293,10 @@ func TestDockerRuntimeUpgradeSmoke(t *testing.T) {
 	if err := m.runLifecycleContext(m.ctx, rec, []string{"up", "-d", "--build"}); err != nil {
 		t.Fatal(err)
 	}
-	run(rec, "exec", "-T", "wordpress", "wp", "--path=/var/www/html/public", "--skip-plugins", "--skip-themes", "config", "get", "table_prefix", "--type=variable")
+	run(rec, "exec", "-T", appService, "wp", "--path=/var/www/html/public", "--skip-plugins", "--skip-themes", "config", "get", "table_prefix", "--type=variable")
 	if err := m.checkReady(context.Background(), rec); err != nil {
 		var logs bytes.Buffer
-		logErr := m.restoreCommand(rec, []string{"logs", "--tail", "60", "wordpress"}, nil, &logs)
+		logErr := m.restoreCommand(rec, []string{"logs", "--tail", "60", appService}, nil, &logs)
 		t.Fatalf("%v; WordPress logs (%v): %s", err, logErr, logs.String())
 	}
 	if version := databaseVersion(rec); !strings.HasPrefix(strings.TrimSpace(version), "10.11.") {
@@ -380,7 +362,7 @@ func TestDockerRuntimeUpgradeSmoke(t *testing.T) {
 		t.Fatalf("upgrade did not import the source database: %+v %+v %v %v", status, upgraded.Site, err, readErr)
 	}
 	assertIdentity(upgraded)
-	if err := exec.Command("docker", "volume", "inspect", rec.Project+"_mariadb_data").Run(); err != nil {
+	if err := exec.Command("docker", "volume", "inspect", rec.Project+"_database_data").Run(); err != nil {
 		t.Fatalf("original database volume was not retained: %v", err)
 	}
 }

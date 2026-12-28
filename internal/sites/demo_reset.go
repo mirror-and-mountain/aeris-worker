@@ -93,7 +93,7 @@ func (m *Manager) resetDemoData(ctx context.Context, rec record, tables []string
 		return errors.New("cannot encode demo reset request")
 	}
 	args := m.siteComposeArgs(rec, "run", "-T", "--rm", "--no-deps", "--env", "WP_CLI_CONFIG_PATH=/dev/null",
-		"--entrypoint", "wp", "wordpress", "--path=/var/www/html/public", "--skip-plugins",
+		"--entrypoint", "wp", appService, "--path=/var/www/html/public", "--skip-plugins",
 		"--skip-themes", "--no-color", "eval", demoResetProgram)
 	output := &boundedOutput{limit: 4096}
 	if err := runner.RunInputSplit(ctx, m.engine, args, m.environment(rec, Request{}), bytes.NewReader(input), output, io.Discard); err != nil {

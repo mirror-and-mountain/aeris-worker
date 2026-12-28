@@ -31,7 +31,7 @@ func TestManagedIngressRemainsBoundAcrossAddressChange(t *testing.T) {
 				}
 			}
 			runner.home, runner.siteURL = req.PublicURL, req.PublicURL
-			if _, err := m.UpdateWordPressAddress(req.Slug, req.PublicURL, "https://new.example.test"); err != nil {
+			if _, err := m.UpdateAddress(req.Slug, req.PublicURL, "https://new.example.test"); err != nil {
 				t.Fatal(err)
 			}
 			rec, err = m.readRecord(req.Slug)

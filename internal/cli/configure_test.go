@@ -225,7 +225,7 @@ func TestConfigureInstalledWorkerValidatesIdentityReservations(t *testing.T) {
 		Identity struct {
 			ID uint32 `json:"id"`
 		} `json:"site_identity"`
-	}{Site: sites.Site{Slug: "example", Environment: "development", Resources: sites.DefaultAllocation("development")}, Project: "example"}
+	}{Site: sites.Site{Application: "meros", Slug: "example", Environment: "development", Resources: sites.DefaultAllocation("development")}, Project: "example"}
 	rec.Identity.ID = 540000
 	data, err := json.Marshal(rec)
 	if err != nil {

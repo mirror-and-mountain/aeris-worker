@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/mirror-and-mountain/aeris-worker/internal/apps"
 )
 
 // UploadDistributedSyncBundleByID receives a bundle for the original destination selection.
@@ -48,6 +50,9 @@ func (m *Manager) StartDistributedSyncImport(slug string, req DistributedSyncFen
 	}
 	destination, err := m.lifecycleRecord(slug)
 	if err != nil {
+		return DistributedSyncExportStatus{}, err
+	}
+	if err := requireCapability(destination.Application, apps.PortalSync); err != nil {
 		return DistributedSyncExportStatus{}, err
 	}
 	root := groupRoot(destination)
@@ -170,7 +175,7 @@ func (m *Manager) applyDistributedSync(ctx context.Context, run *portalSyncRun, 
 	}
 	manifest, err := extractDistributedSyncBundle(ctx, file, work, RestoreExternalSource{
 		SiteSlug: run.op.SourceSlug, Environment: run.op.Source,
-	}, theme, run.op.Selection)
+	}, destination.Application, theme, run.op.Selection)
 	if err != nil {
 		return err
 	}

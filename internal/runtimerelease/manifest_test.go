@@ -4,18 +4,27 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/mirror-and-mountain/aeris-worker/internal/apps"
 )
 
 func testManifest(t *testing.T) string {
 	t.Helper()
 	digest := "sha256:" + strings.Repeat("a", 64)
 	manifest := Manifest{
-		SchemaVersion: 1, Version: "v1.2.3-beta.1", SourceCommit: strings.Repeat("b", 40),
+		SchemaVersion: SchemaVersion, Version: "v1.2.3-beta.1", SourceCommit: strings.Repeat("b", 40),
 		SiteUID: 33, SiteGID: 33, MariaDBSeries: "10.11",
-		Images: map[string]string{"mariadb": "docker.io/library/mariadb@" + digest},
+		Images:       map[string]string{"mariadb": "docker.io/library/mariadb@" + digest},
+		Applications: make(map[string]ApplicationImages),
 	}
-	for _, target := range []string{"runtime", "development-tools", "setup", "ssh", "editor"} {
-		manifest.Images[target] = imagePrefix + target + "@" + digest
+	for _, role := range SharedImages {
+		manifest.Images[role] = ImageName("", role) + "@" + digest
+	}
+	for _, app := range apps.IDs() {
+		manifest.Applications[app] = ApplicationImages{
+			Runtime: ImageName(app, "runtime") + "@" + digest,
+			Setup:   ImageName(app, "setup") + "@" + digest,
+		}
 	}
 	data, err := json.Marshal(manifest)
 	if err != nil {
@@ -37,11 +46,14 @@ func TestParseManifestRequiresImmutableMatchingRelease(t *testing.T) {
 		{"invalid prerelease", strings.Replace(valid, "v1.2.3-beta.1", "v1.2.3-01", 1), "v1.2.3-01"},
 		{"mutable runtime", strings.Replace(valid, "@sha256:"+strings.Repeat("a", 64), ":latest", 1), "v1.2.3-beta.1"},
 		{"foreign repository", strings.Replace(valid, imagePrefix, "ghcr.io/foreign/aeris-worker-", 1), "v1.2.3-beta.1"},
-		{"unknown key", strings.Replace(valid, `"schema_version":1`, `"unexpected":true,"schema_version":1`, 1), "v1.2.3-beta.1"},
-		{"duplicate key", strings.Replace(valid, `"schema_version":1`, `"schema_version":1,"schema_version":1`, 1), "v1.2.3-beta.1"},
+		{"unknown key", strings.Replace(valid, `"schema_version":2`, `"unexpected":true,"schema_version":2`, 1), "v1.2.3-beta.1"},
+		{"duplicate key", strings.Replace(valid, `"schema_version":2`, `"schema_version":2,"schema_version":2`, 1), "v1.2.3-beta.1"},
 		{"unversioned database", strings.Replace(valid, `"mariadb_series":"10.11"`, `"mariadb_series":"latest"`, 1), "v1.2.3-beta.1"},
 		{"invalid database image", strings.Replace(valid, "docker.io/library/mariadb@", "docker.io/library/mysql@", 1), "v1.2.3-beta.1"},
 		{"unexpected owner", strings.Replace(valid, `"site_uid":33`, `"site_uid":1000`, 1), "v1.2.3-beta.1"},
+		{"old schema", strings.Replace(valid, `"schema_version":2`, `"schema_version":1`, 1), "v1.2.3-beta.1"},
+		{"missing app", strings.Replace(valid, `"applications":{"laravel":`, `"applications":{"other":`, 1), "v1.2.3-beta.1"},
+		{"app image under wrong app", strings.Replace(valid, "aeris-worker-meros-runtime@", "aeris-worker-runtime@", 1), "v1.2.3-beta.1"},
 		{"trailing data", valid + `{}`, "v1.2.3-beta.1"},
 		{"too large", valid + strings.Repeat(" ", 65537), "v1.2.3-beta.1"},
 	} {

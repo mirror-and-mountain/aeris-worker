@@ -1,0 +1,64 @@
+services:
+  app:
+    runtime: ${AERIS_CONTAINER_RUNTIME:-runc}
+    cpus: ${AERIS_APP_CPUS:?Set AERIS_APP_CPUS}
+    mem_limit: ${AERIS_APP_MEMORY:?Set AERIS_APP_MEMORY}
+    image: ${AERIS_APP_IMAGE:?Set AERIS_APP_IMAGE}
+    build:
+      context: .
+      dockerfile: ${AERIS_RUNTIME_DOCKERFILE:-Dockerfile}
+      target: runtime
+      args:
+        WWW_UID: ${SITE_UID:-33}
+        WWW_GID: ${SITE_GID:-33}
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      AERIS_SITE_ENVIRONMENT: ${SITE_ENVIRONMENT:-development}
+      AERIS_MANAGED: "true"
+      AERIS_ENVIRONMENT_TYPE: ${AERIS_ENVIRONMENT_TYPE:-dev}
+      AERIS_DEMO_LIFETIME_SECONDS: ${AERIS_DEMO_LIFETIME_SECONDS:-}
+      AERIS_DEMO_STARTED_AT: ${AERIS_DEMO_STARTED_AT:-}
+      AERIS_DEMO_EXPIRES_AT: ${AERIS_DEMO_EXPIRES_AT:-}
+    depends_on:
+      database:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${HTTP_PORT:-8080}:8080"
+    volumes:
+      - type: bind
+        source: ${SITE_FILES_PATH:?Set SITE_FILES_PATH to the site-files directory}
+        target: /var/www/html
+
+  database:
+    runtime: ${AERIS_CONTAINER_RUNTIME:-runc}
+    cpus: ${AERIS_DATABASE_CPUS:?Set AERIS_DATABASE_CPUS}
+    mem_limit: ${AERIS_DATABASE_MEMORY:?Set AERIS_DATABASE_MEMORY}
+    image: ${AERIS_DATABASE_IMAGE:?Set AERIS_DATABASE_IMAGE}
+    restart: unless-stopped
+    environment:
+      MARIADB_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD:?Set MARIADB_ROOT_PASSWORD}
+      MARIADB_DATABASE: ${MARIADB_DATABASE:?Set MARIADB_DATABASE}
+      MARIADB_USER: ${MARIADB_USER:?Set MARIADB_USER}
+      MARIADB_PASSWORD: ${MARIADB_PASSWORD:?Set MARIADB_PASSWORD}
+    volumes:
+      - ${SITE_DB_STORAGE:-database_data}:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5m
+
+volumes:
+  database_data:
+
+networks:
+  default:
+    name: ${AERIS_NETWORK_NAME:?Set AERIS_NETWORK_NAME}
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: ${AERIS_NETWORK_BRIDGE:?Set AERIS_NETWORK_BRIDGE}

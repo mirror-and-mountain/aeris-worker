@@ -1,0 +1,7 @@
+#!/command/with-contenv sh
+# Runs the task scheduler; idles until the application exists.
+cd /var/www/html || exit 1
+if [ ! -f artisan ]; then
+    exec sleep infinity
+fi
+exec php artisan schedule:work

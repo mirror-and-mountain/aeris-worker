@@ -17,29 +17,41 @@ func TestRuntimeReleaseManifest(t *testing.T) {
 		t.Skip("jq is required to assemble the runtime release manifest")
 	}
 
-	script, err := filepath.Abs("../../deploy/wordpress/runtime-release-manifest.sh")
+	script, err := filepath.Abs("../../deploy/runtime-release-manifest.sh")
 	if err != nil {
 		t.Fatal(err)
 	}
 	digest := "sha256:" + strings.Repeat("a", 64)
-	targets := []string{"runtime", "development-tools", "setup", "ssh", "editor"}
+	type image struct{ application, role string }
+	images := []image{{"", "development-tools"}, {"", "ssh"}, {"", "editor"},
+		{"meros", "runtime"}, {"meros", "setup"}, {"laravel", "runtime"}, {"laravel", "setup"}}
+	name := func(i image) string {
+		if i.application == "" {
+			return i.role
+		}
+		return i.application + "-" + i.role
+	}
 	fixture := func(t *testing.T) string {
 		t.Helper()
 		dir := t.TempDir()
-		for _, target := range targets {
+		for _, i := range images {
 			versions := map[string]string{"php": "8.4.12", "wp_cli": "2.12.0", "composer": "2.8.12", "node": "22.19.0", "npm": "10.9.3"}
-			if target == "runtime" {
+			if i.role == "runtime" {
 				versions["node"], versions["npm"] = "unavailable", "unavailable"
 			}
+			if i.application == "laravel" {
+				versions["wp_cli"] = "unavailable"
+			}
 			data, err := json.Marshal(map[string]any{
-				"target":   target,
-				"image":    "ghcr.io/mirror-and-mountain/aeris-worker-" + target + "@" + digest,
-				"versions": map[string]any{"amd64": versions, "arm64": versions},
+				"role":        i.role,
+				"application": i.application,
+				"image":       "ghcr.io/mirror-and-mountain/aeris-worker-" + name(i) + "@" + digest,
+				"versions":    map[string]any{"amd64": versions, "arm64": versions},
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(dir, target+".json"), data, 0600); err != nil {
+			if err := os.WriteFile(filepath.Join(dir, name(i)+".json"), data, 0600); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -53,6 +65,7 @@ func TestRuntimeReleaseManifest(t *testing.T) {
 			"REPOSITORY=Mirror-And-Mountain/aeris-worker",
 			"MARIADB_DIGEST="+dbDigest,
 			"MARIADB_SERIES=10.11",
+			`APPLICATIONS=["meros","laravel"]`,
 		)
 		return cmd.CombinedOutput()
 	}
@@ -61,33 +74,30 @@ func TestRuntimeReleaseManifest(t *testing.T) {
 		if err != nil {
 			t.Fatalf("assemble manifest: %s (%v)", output, err)
 		}
-		var manifest struct {
-			SchemaVersion int               `json:"schema_version"`
-			Version       string            `json:"version"`
-			SourceCommit  string            `json:"source_commit"`
-			SiteUID       int               `json:"site_uid"`
-			SiteGID       int               `json:"site_gid"`
-			MariaDBSeries string            `json:"mariadb_series"`
-			Images        map[string]string `json:"images"`
-		}
+		var manifest runtimerelease.Manifest
 		if err := json.Unmarshal(output, &manifest); err != nil {
 			t.Fatalf("invalid JSON: %s (%v)", output, err)
 		}
-		if _, err := runtimerelease.Parse(bytes.NewReader(output), "v1.2.3-beta.1"); err != nil {
-			t.Fatalf("published manifest failed worker validation: %v", err)
+		data, err := json.Marshal(manifest)
+		if err != nil {
+			t.Fatal(err)
 		}
-		var parsed runtimerelease.Manifest
-		if err := json.Unmarshal(output, &parsed); err != nil || parsed.Versions["amd64"].Node != "22.19.0" {
-			t.Fatalf("component versions missing: %+v %v", parsed.Versions, err)
+		if _, err := runtimerelease.Parse(bytes.NewReader(data), "v1.2.3-beta.1"); err != nil {
+			t.Fatalf("published manifest failed worker validation: %v\n%s", err, output)
 		}
-		if manifest.SchemaVersion != 1 || manifest.Version != "v1.2.3-beta.1" ||
+		if manifest.SchemaVersion != runtimerelease.SchemaVersion || manifest.Version != "v1.2.3-beta.1" ||
 			manifest.SourceCommit != strings.Repeat("b", 40) || manifest.SiteUID != 33 || manifest.SiteGID != 33 || manifest.MariaDBSeries != "10.11" ||
-			len(manifest.Images) != 6 || manifest.Images["mariadb"] != "docker.io/library/mariadb@"+digest {
+			len(manifest.Images) != 4 || manifest.Images["mariadb"] != "docker.io/library/mariadb@"+digest ||
+			len(manifest.Applications) != 2 || manifest.Versions["amd64"].Node != "22.19.0" {
 			t.Fatalf("unexpected manifest: %+v", manifest)
 		}
-		for _, target := range targets {
-			if want := "ghcr.io/mirror-and-mountain/aeris-worker-" + target + "@" + digest; manifest.Images[target] != want {
-				t.Errorf("%s image = %q, want %q", target, manifest.Images[target], want)
+		for _, i := range images {
+			got := manifest.Images[i.role]
+			if i.application != "" {
+				got = manifest.Applications[i.application].Image(i.role)
+			}
+			if want := "ghcr.io/mirror-and-mountain/aeris-worker-" + name(i) + "@" + digest; got != want {
+				t.Errorf("%s image = %q, want %q", name(i), got, want)
 			}
 		}
 	})
@@ -98,12 +108,12 @@ func TestRuntimeReleaseManifest(t *testing.T) {
 		mutate  func(*testing.T, string)
 	}{
 		{"missing target", "v1.2.3", digest, func(t *testing.T, dir string) {
-			if err := os.Remove(filepath.Join(dir, "ssh.json")); err != nil {
+			if err := os.Remove(filepath.Join(dir, "laravel-setup.json")); err != nil {
 				t.Fatal(err)
 			}
 		}},
-		{"duplicate target", "v1.2.3", digest, func(t *testing.T, dir string) {
-			data, err := os.ReadFile(filepath.Join(dir, "runtime.json"))
+		{"duplicate image", "v1.2.3", digest, func(t *testing.T, dir string) {
+			data, err := os.ReadFile(filepath.Join(dir, "meros-runtime.json"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -112,13 +122,29 @@ func TestRuntimeReleaseManifest(t *testing.T) {
 			}
 		}},
 		{"foreign image", "v1.2.3", digest, func(t *testing.T, dir string) {
-			data := `{"target":"runtime","image":"ghcr.io/other/runtime@` + digest + `"}`
-			if err := os.WriteFile(filepath.Join(dir, "runtime.json"), []byte(data), 0600); err != nil {
+			data := `{"role":"runtime","application":"meros","image":"ghcr.io/other/meros-runtime@` + digest + `"}`
+			if err := os.WriteFile(filepath.Join(dir, "meros-runtime.json"), []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"app image published as shared", "v1.2.3", digest, func(t *testing.T, dir string) {
+			data := `{"role":"runtime","application":"","image":"ghcr.io/mirror-and-mountain/aeris-worker-runtime@` + digest + `"}`
+			if err := os.WriteFile(filepath.Join(dir, "meros-runtime.json"), []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"shared image without WP-CLI", "v1.2.3", digest, func(t *testing.T, dir string) {
+			path := filepath.Join(dir, "ssh.json")
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, bytes.ReplaceAll(data, []byte(`"2.12.0"`), []byte(`"unavailable"`)), 0600); err != nil {
 				t.Fatal(err)
 			}
 		}},
 		{"missing component versions", "v1.2.3", digest, func(t *testing.T, dir string) {
-			path := filepath.Join(dir, "runtime.json")
+			path := filepath.Join(dir, "meros-runtime.json")
 			data, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatal(err)
@@ -166,7 +192,7 @@ func TestRuntimeImageVersionCollection(t *testing.T) {
 	if _, err := exec.LookPath("jq"); err != nil {
 		t.Skip("jq is required to collect runtime component versions")
 	}
-	script, err := filepath.Abs("../../deploy/wordpress/runtime-image-versions.sh")
+	script, err := filepath.Abs("../../deploy/runtime-image-versions.sh")
 	if err != nil {
 		t.Fatal(err)
 	}

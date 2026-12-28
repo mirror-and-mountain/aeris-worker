@@ -299,3 +299,32 @@ func TestUptimeReadinessProbeUsesLocalPortAndDoesNotFollowRedirects(t *testing.T
 		t.Fatal("probe followed a redirect outside the owned runtime")
 	}
 }
+
+func TestSiteReadinessProbeAcceptsSlowResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(3500 * time.Millisecond)
+		w.WriteHeader(http.StatusMovedPermanently)
+	}))
+	defer server.Close()
+
+	port := server.Listener.Addr().(*net.TCPAddr).Port
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	if err := waitForSite(ctx, port); err != nil {
+		t.Fatalf("slow successful response should count as ready: %v", err)
+	}
+}
+
+func TestSiteReadinessProbeRespectsContextDeadline(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+
+	port := server.Listener.Addr().(*net.TCPAddr).Port
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if err := waitForSite(ctx, port); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("blocked probe should respect its context deadline: %v", err)
+	}
+}

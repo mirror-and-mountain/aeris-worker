@@ -45,7 +45,7 @@ func (r *backupRunner) RunSplit(_ context.Context, _ string, args, _ []string, o
 		defer r.mu.Unlock()
 		data := healthyRuntimeJSON
 		if r.stopped {
-			data = `[{"Service":"wordpress","State":"exited"},{"Service":"mariadb","State":"exited"}]`
+			data = `[{"Service":"app","State":"exited"},{"Service":"database","State":"exited"}]`
 		}
 		_, err := io.WriteString(output, data)
 		return err
@@ -115,8 +115,8 @@ func TestMigrationBackupKeepsWritersStopped(t *testing.T) {
 	rec, readErr := m.readRecord("example")
 	commands := strings.Join(runner.commands, "\n")
 	if err != nil || readErr != nil || status.State != "succeeded" || !status.KeepStopped || rec.Status != "stopped" ||
-		!strings.Contains(commands, "rm -s -f ssh") || !strings.Contains(commands, "stop wordpress") ||
-		strings.Contains(commands, "up -d --no-deps wordpress") || strings.Contains(commands, "test-db") || strings.Contains(commands, "--force-recreate ssh") {
+		!strings.Contains(commands, "rm -s -f ssh") || !strings.Contains(commands, "stop app") ||
+		strings.Contains(commands, "up -d --no-deps app") || strings.Contains(commands, "test-db") || strings.Contains(commands, "--force-recreate ssh") {
 		t.Fatalf("migration backup was not frozen: %#v %#v %s %v %v", status, rec, commands, err, readErr)
 	}
 	retry, err := m.StartBackupWithOptions("example", id, true)
@@ -151,7 +151,7 @@ func TestStoppedBackupTemporarilyReservesCapacity(t *testing.T) {
 	status, statusErr := m.ResourceStatus()
 	total, _ := rec.Resources.total("staging")
 	if err != nil || statusErr != nil || outcome.State != "succeeded" || status.Reserved != total ||
-		!strings.Contains(strings.Join(runner.commands, "\n"), "up -d --wait mariadb") ||
+		!strings.Contains(strings.Join(runner.commands, "\n"), "up -d --wait database") ||
 		strings.Contains(strings.Join(runner.commands, "\n"), "up -d --build") {
 		t.Fatalf("stopped backup: %#v %#v %v %v", outcome, status, err, statusErr)
 	}
@@ -167,7 +167,7 @@ func backupFixture(t *testing.T, runner *backupRunner) *Manager {
 	if err := os.WriteFile(filepath.Join(files, "wp-config.php"), []byte("site config"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	rec := record{Site: Site{Slug: "example", ThemeSlug: "theme", Environment: "production", URL: "https://example.test", Status: "ready", Resources: DefaultAllocation("production")}, Project: "aeris-example-012345abcdef"}
+	rec := record{Site: Site{Application: "meros", Slug: "example", ThemeSlug: "theme", Environment: "production", URL: "https://example.test", Status: "ready", Resources: DefaultAllocation("production")}, Project: "aeris-example-012345abcdef"}
 	if err := m.writeRecord(rec); err != nil {
 		t.Fatal(err)
 	}
@@ -217,9 +217,9 @@ func TestBackupPausesWritersExportsAndResumes(t *testing.T) {
 		t.Fatalf("dump = %q, %v", dump, err)
 	}
 	commands := strings.Join(runner.commands, "\n")
-	stop := strings.Index(commands, "stop wordpress")
+	stop := strings.Index(commands, "stop app")
 	export := strings.Index(commands, "mariadb-dump")
-	resume := strings.Index(commands, "up -d --no-deps wordpress")
+	resume := strings.Index(commands, "up -d --no-deps app")
 	if stop < 0 || export <= stop || resume <= export || strings.Contains(commands, "test-db") {
 		t.Fatalf("unexpected command order: %s", commands)
 	}
@@ -254,7 +254,7 @@ func TestBackupFailureResumesButRequiresInspection(t *testing.T) {
 	if err != nil || status.State != "failed" {
 		t.Fatalf("status: %#v, %v", status, err)
 	}
-	if !strings.Contains(strings.Join(runner.commands, "\n"), "up -d --no-deps wordpress") {
+	if !strings.Contains(strings.Join(runner.commands, "\n"), "up -d --no-deps app") {
 		t.Fatal("site services were not resumed after export failure")
 	}
 	site, err := m.Get("example")

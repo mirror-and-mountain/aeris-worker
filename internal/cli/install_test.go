@@ -302,9 +302,7 @@ func TestBundleResourceMetadataWithoutSizeAdvertising(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeTestFile(t, filepath.Join(root, "install.sh"), "#!/bin/sh\n", 0755)
-	for _, name := range []string{"compose.yaml", "compose.setup.yaml", "compose.dev.yaml", "Dockerfile", "setup.sh", "deny-git.conf"} {
-		writeTestFile(t, filepath.Join(root, "deploy", "wordpress", name), "fixture", 0644)
-	}
+	writeTestTemplates(t, filepath.Join(root, "deploy"))
 	ca, cert, key, _, _ := createSyntheticMutualTLS(t)
 	for name, contents := range map[string]string{
 		"ca.crt": string(ca), "worker.crt": string(cert), "worker.key": string(key), "token": strings.Repeat("x", 32),
@@ -575,17 +573,17 @@ func TestRenderUpdateServiceRunsIndependentlyAndRecoversAtBoot(t *testing.T) {
 
 func TestInstallationUpdateRestoresBinaryTemplatesAndConfig(t *testing.T) {
 	root := localTestDir(t)
-	wordpress := filepath.Join(root, "deploy", "wordpress")
-	if err := os.MkdirAll(wordpress, 0700); err != nil {
+	templates := installedTemplatesDir(root)
+	if err := os.MkdirAll(templates, 0700); err != nil {
 		t.Fatal(err)
 	}
 	writeTestFile(t, filepath.Join(root, "aeris"), "old binary", 0755)
-	writeTestFile(t, filepath.Join(wordpress, "compose.yaml"), "old template", 0644)
+	writeTestFile(t, filepath.Join(templates, "compose.yaml"), "old template", 0644)
 	oldConfig := `{"version":"v1.0.0","resources":{"cpu_millis":3500,"memory_mb":5120}}` + "\n"
 	writeTestFile(t, filepath.Join(root, "config.json"), oldConfig, 0644)
 
 	workspace := filepath.Join(root, ".update")
-	stagedTemplates := filepath.Join(workspace, "wordpress")
+	stagedTemplates := filepath.Join(workspace, "templates")
 	if err := os.MkdirAll(stagedTemplates, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -602,7 +600,7 @@ func TestInstallationUpdateRestoresBinaryTemplatesAndConfig(t *testing.T) {
 	if got, err := os.ReadFile(filepath.Join(root, "aeris")); err != nil || string(got) != "new binary" {
 		t.Fatalf("updated binary = %q, %v", got, err)
 	}
-	if got, err := os.ReadFile(filepath.Join(wordpress, "compose.yaml")); err != nil || string(got) != "new template" {
+	if got, err := os.ReadFile(filepath.Join(templates, "compose.yaml")); err != nil || string(got) != "new template" {
 		t.Fatalf("updated template = %q, %v", got, err)
 	}
 	updatedConfigData, err := os.ReadFile(filepath.Join(root, "config.json"))
@@ -626,7 +624,7 @@ func TestInstallationUpdateRestoresBinaryTemplatesAndConfig(t *testing.T) {
 	if got, err := os.ReadFile(filepath.Join(root, "aeris")); err != nil || string(got) != "old binary" {
 		t.Fatalf("restored binary = %q, %v", got, err)
 	}
-	if got, err := os.ReadFile(filepath.Join(wordpress, "compose.yaml")); err != nil || string(got) != "old template" {
+	if got, err := os.ReadFile(filepath.Join(templates, "compose.yaml")); err != nil || string(got) != "old template" {
 		t.Fatalf("restored template = %q, %v", got, err)
 	}
 	if got, err := os.ReadFile(filepath.Join(root, "config.json")); err != nil || string(got) != oldConfig {
@@ -656,16 +654,11 @@ func TestInstallExplicitlyReattachesAndPreservesPrivateAerisData(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(bundle, "credentials"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(bundle, "deploy", "wordpress"), 0700); err != nil {
-		t.Fatal(err)
-	}
 	writeTestFile(t, filepath.Join(bundle, "aeris"), "#!/bin/sh\nexit 0\n", 0755)
 	for _, name := range []string{"worker.crt", "worker.key", "ca.crt", "token"} {
 		writeTestFile(t, filepath.Join(bundle, "credentials", name), strings.Repeat("x", 40), 0600)
 	}
-	for _, name := range []string{"compose.yaml", "compose.setup.yaml", "compose.dev.yaml", "Dockerfile", "setup.sh", "deny-git.conf"} {
-		writeTestFile(t, filepath.Join(bundle, "deploy", "wordpress", name), "template", 0644)
-	}
+	writeTestTemplates(t, filepath.Join(bundle, "deploy"))
 	paths := installPaths{
 		root:          filepath.Join(root, "install", "aeris-worker"),
 		data:          filepath.Join(root, "preserved", "aeris-worker"),
@@ -721,16 +714,11 @@ func TestInstallBundleCopiesPrivateFilesWithoutHostCommands(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(bundle, "credentials"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(bundle, "deploy", "wordpress"), 0700); err != nil {
-		t.Fatal(err)
-	}
 	writeTestFile(t, filepath.Join(bundle, "aeris"), "#!/bin/sh\nexit 0\n", 0755)
 	for _, name := range []string{"worker.crt", "worker.key", "ca.crt", "token"} {
 		writeTestFile(t, filepath.Join(bundle, "credentials", name), strings.Repeat("x", 40), 0644)
 	}
-	for _, name := range []string{"compose.yaml", "compose.setup.yaml", "compose.dev.yaml", "Dockerfile", "setup.sh", "deny-git.conf"} {
-		writeTestFile(t, filepath.Join(bundle, "deploy", "wordpress", name), "template", 0644)
-	}
+	writeTestTemplates(t, filepath.Join(bundle, "deploy"))
 	paths := installPaths{
 		root:          filepath.Join(root, "install", "aeris-worker"),
 		data:          filepath.Join(root, "data", "aeris-worker"),
@@ -760,7 +748,7 @@ func TestInstallBundleCopiesPrivateFilesWithoutHostCommands(t *testing.T) {
 		filepath.Join(paths.root, "aeris"),
 		filepath.Join(paths.credentials, "worker.key"),
 		filepath.Join(paths.root, "config.json"),
-		filepath.Join(paths.root, "deploy", "wordpress", "compose.yaml"),
+		filepath.Join(installedTemplatesDir(paths.root), "shared", "compose.yaml"),
 		paths.service,
 		paths.updateService,
 		paths.binLink,
@@ -1066,6 +1054,14 @@ func writeTestFile(t *testing.T, path, value string, mode os.FileMode) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(path, []byte(value), mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// writeTestTemplates copies the repository's environment templates into dir.
+func writeTestTemplates(t *testing.T, dir string) {
+	t.Helper()
+	if err := copyTemplates(filepath.Join("..", "..", "deploy"), dir); err != nil {
 		t.Fatal(err)
 	}
 }

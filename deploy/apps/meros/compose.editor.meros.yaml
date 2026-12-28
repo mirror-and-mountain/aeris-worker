@@ -1,0 +1,4 @@
+services:
+  editor:
+    environment:
+      MEROS_ENVIRONMENT: ${SITE_ENVIRONMENT:?Set SITE_ENVIRONMENT}

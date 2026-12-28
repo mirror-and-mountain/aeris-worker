@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/mirror-and-mountain/aeris-worker/internal/apps"
 )
 
 var (
@@ -290,6 +292,9 @@ func (m *Manager) EnvironmentTables(rootSlug, environment string) ([]string, err
 	if err != nil {
 		return nil, err
 	}
+	if err := requireCapability(root.Application, apps.PortalSync); err != nil {
+		return nil, err
+	}
 	if root.SourceSiteSlug != "" {
 		return nil, fmt.Errorf("%w: root site required", ErrInvalid)
 	}
@@ -317,6 +322,9 @@ func (m *Manager) SiteTables(slug string) ([]string, error) {
 	defer m.mu.Unlock()
 	rec, err := m.lifecycleRecord(slug)
 	if err != nil {
+		return nil, err
+	}
+	if err := requireCapability(rec.Application, apps.PortalSync); err != nil {
 		return nil, err
 	}
 	root, err := m.lifecycleRecord(groupRoot(rec))
@@ -380,7 +388,7 @@ func (m *Manager) environmentMembersLocked(root record) (map[string]record, erro
 }
 
 func (m *Manager) environmentTables(rec record) ([]string, error) {
-	args := m.siteComposeArgs(rec, "exec", "-T", "wordpress", "wp", "--path=/var/www/html/public", "db", "tables", "--all-tables-with-prefix", "--format=csv")
+	args := m.siteComposeArgs(rec, "exec", "-T", appService, "wp", "--path=/var/www/html/public", "db", "tables", "--all-tables-with-prefix", "--format=csv")
 	output := &boundedOutput{limit: 64 << 10}
 	if err := m.runner.Run(m.ctx, m.engine, args, m.environment(rec, Request{}), output); err != nil {
 		return nil, fmt.Errorf("list environment database tables: %w", err)
@@ -532,6 +540,9 @@ func (m *Manager) StartEnvironmentSync(rootSlug string, req EnvironmentSyncReque
 	}
 	root, err := m.lifecycleRecord(rootSlug)
 	if err != nil {
+		return EnvironmentSyncStatus{}, err
+	}
+	if err := requireCapability(root.Application, apps.PortalSync); err != nil {
 		return EnvironmentSyncStatus{}, err
 	}
 	if root.SourceSiteSlug != "" {
@@ -772,7 +783,7 @@ func (m *Manager) verifyMatchingTablePrefixes(ctx context.Context, source, desti
 }
 
 func (m *Manager) siteTablePrefix(ctx context.Context, rec record) (string, error) {
-	args := m.siteComposeArgs(rec, "exec", "-T", "wordpress", "wp", "--path=/var/www/html/public", "config", "get", "table_prefix", "--type=variable")
+	args := m.siteComposeArgs(rec, "exec", "-T", appService, "wp", "--path=/var/www/html/public", "config", "get", "table_prefix", "--type=variable")
 	output := &boundedOutput{limit: 1024}
 	if err := m.runner.Run(ctx, m.engine, args, m.environment(rec, Request{}), output); err != nil {
 		return "", fmt.Errorf("inspect WordPress table prefix: %w", err)
@@ -795,7 +806,7 @@ func (m *Manager) exportSyncDatabase(ctx context.Context, source record, selecti
 		return err
 	}
 	script := `export MYSQL_PWD="$MARIADB_PASSWORD"; if [ "$#" -gt 0 ]; then exec mariadb-dump --skip-ssl --host=127.0.0.1 --user="$MARIADB_USER" --single-transaction --tables -- "$MARIADB_DATABASE" "$@"; else exec mariadb-dump --skip-ssl --host=127.0.0.1 --user="$MARIADB_USER" --single-transaction --routines --triggers --events -- "$MARIADB_DATABASE"; fi`
-	args := m.siteComposeArgs(source, "exec", "-T", "mariadb", "sh", "-c", script, "aeris-sync-dump")
+	args := m.siteComposeArgs(source, "exec", "-T", databaseService, "sh", "-c", script, "aeris-sync-dump")
 	args = append(args, selection.Tables...)
 	runner, ok := m.runner.(splitRunner)
 	if !ok {
@@ -822,14 +833,15 @@ func (m *Manager) importSyncDatabase(ctx context.Context, destination record, se
 	}
 	defer log.Close()
 	if selection.Database {
-		reset := "DROP DATABASE IF EXISTS `wordpress`; CREATE DATABASE `wordpress` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\n"
+		database := databaseName(destination)
+		reset := "DROP DATABASE IF EXISTS `" + database + "`; CREATE DATABASE `" + database + "` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\n"
 		rootScript := `export MYSQL_PWD="$MARIADB_ROOT_PASSWORD"; exec mariadb --skip-ssl --host=127.0.0.1 --user=root`
-		if err := m.runSyncInput(ctx, destination, []string{"exec", "-T", "mariadb", "sh", "-c", rootScript}, strings.NewReader(reset), log); err != nil {
+		if err := m.runSyncInput(ctx, destination, []string{"exec", "-T", databaseService, "sh", "-c", rootScript}, strings.NewReader(reset), log); err != nil {
 			return fmt.Errorf("reset destination database: %w", err)
 		}
 	}
 	importScript := `export MYSQL_PWD="$MARIADB_PASSWORD"; exec mariadb --binary-mode --skip-ssl --host=127.0.0.1 --user="$MARIADB_USER" -- "$MARIADB_DATABASE"`
-	if err := m.runSyncInput(ctx, destination, []string{"exec", "-T", "mariadb", "sh", "-c", importScript}, dump, log); err != nil {
+	if err := m.runSyncInput(ctx, destination, []string{"exec", "-T", databaseService, "sh", "-c", importScript}, dump, log); err != nil {
 		return fmt.Errorf("import selected destination database: %w", err)
 	}
 	return nil
@@ -851,7 +863,7 @@ func (m *Manager) rewriteSyncURLs(ctx context.Context, source, destination recor
 	}
 	defer log.Close()
 	if source.URL != destination.URL {
-		args := []string{"run", "--rm", "--no-deps", "--env", "WP_CLI_CONFIG_PATH=/dev/null", "--entrypoint", "wp", "wordpress",
+		args := []string{"run", "--rm", "--no-deps", "--env", "WP_CLI_CONFIG_PATH=/dev/null", "--entrypoint", "wp", appService,
 			"--path=/var/www/html/public", "--skip-plugins", "--skip-themes", "search-replace", source.URL, destination.URL, "--skip-columns=guid", "--precise"}
 		if selection.Database {
 			args = append(args, "--all-tables-with-prefix")
@@ -863,7 +875,7 @@ func (m *Manager) rewriteSyncURLs(ctx context.Context, source, destination recor
 		}
 	}
 	for _, option := range []string{"home", "siteurl"} {
-		args := []string{"run", "--rm", "--no-deps", "--env", "WP_CLI_CONFIG_PATH=/dev/null", "--entrypoint", "wp", "wordpress",
+		args := []string{"run", "--rm", "--no-deps", "--env", "WP_CLI_CONFIG_PATH=/dev/null", "--entrypoint", "wp", appService,
 			"--path=/var/www/html/public", "--skip-plugins", "--skip-themes", "option", "update", option, destination.URL}
 		if err := m.runSyncCommand(ctx, destination, args, log); err != nil {
 			return fmt.Errorf("preserve destination WordPress URL: %w", err)
@@ -877,10 +889,7 @@ func (m *Manager) runSyncCommand(ctx context.Context, rec record, args []string,
 }
 
 func (m *Manager) siteComposeArgs(rec record, args ...string) []string {
-	base := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.yaml"), "-f", filepath.Join(m.runtimeTemplates(rec), "compose.dev.yaml")}
-	if rec.SyncNetwork != "" {
-		base = append(base, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.sync.yaml"))
-	}
+	base := m.composeArgs(rec, siteLayers(rec)...)
 	return append(base, args...)
 }
 

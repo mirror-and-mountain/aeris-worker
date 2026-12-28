@@ -25,7 +25,7 @@ func TestRuntimeUpgradeRequiresTheExactFreshDatabaseMount(t *testing.T) {
 	runner := &upgradeComposeRunner{}
 	m := newTestManager(t, runner)
 	digest := "docker.io/library/mariadb@sha256:" + strings.Repeat("a", 64)
-	rec := record{Site: Site{Slug: "example"}, DatabaseDirectory: "database-runtime-" + strings.Repeat("a", 32),
+	rec := record{Site: Site{Application: "meros", Slug: "example"}, DatabaseDirectory: "database-runtime-" + strings.Repeat("a", 32),
 		Runtime: &runtimeBinding{Release: runtimerelease.Snapshot{Manifest: runtimerelease.Manifest{Images: map[string]string{"mariadb": digest}}}}}
 	directory := filepath.Join(m.root, rec.Slug, rec.DatabaseDirectory)
 	resolver := filepath.Join(m.root, rec.Slug, "dns.resolv.conf")
@@ -54,7 +54,7 @@ func TestRuntimeUpgradeRequiresTheExactFreshDatabaseMount(t *testing.T) {
 	} {
 		t.Run(spec.name, func(t *testing.T) {
 			rec.DNSProxyEnabled = spec.dns
-			config := map[string]any{"services": map[string]any{"mariadb": map[string]any{"image": spec.image, "volumes": spec.mounts}}}
+			config := map[string]any{"services": map[string]any{databaseService: map[string]any{"image": spec.image, "volumes": spec.mounts}}}
 			var err error
 			runner.config, err = json.Marshal(config)
 			if err != nil {
@@ -69,7 +69,7 @@ func TestRuntimeUpgradeRequiresTheExactFreshDatabaseMount(t *testing.T) {
 	rec.DNSProxyEnabled = false
 	rec.DatabaseDirectory = "database"
 	var err error
-	runner.config, err = json.Marshal(map[string]any{"services": map[string]any{"mariadb": map[string]any{
+	runner.config, err = json.Marshal(map[string]any{"services": map[string]any{databaseService: map[string]any{
 		"image": digest, "volumes": []map[string]string{{"type": "bind", "source": filepath.Join(m.root, rec.Slug, "database"), "target": "/var/lib/mysql"}},
 	}}})
 	if err != nil {

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/mirror-and-mountain/aeris-worker/internal/networkguard"
+	"github.com/mirror-and-mountain/aeris-worker/internal/stack"
 )
 
 func nativeFixture(t *testing.T) (*Manager, *idleEditorRunner, record) {
@@ -21,13 +22,6 @@ func nativeFixture(t *testing.T) (*Manager, *idleEditorRunner, record) {
 	<-m.editorIdleDone
 	<-m.nativeHeartbeatDone
 	m.sshBind, m.sshPublicHost = "0.0.0.0", "ssh-origin.example.test"
-	template, err := os.ReadFile(filepath.Join("..", "..", "deploy", "wordpress", "compose.native-ssh.yaml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(m.templates, "compose.native-ssh.yaml"), template, 0600); err != nil {
-		t.Fatal(err)
-	}
 	rec := editorFixture(t, m)
 	return m, runner, rec
 }
@@ -205,12 +199,12 @@ func TestDevelopmentSSHConfigurationAndMount(t *testing.T) {
 	if _, err := m.ConfigureDevelopmentSSH(rec.Slug, SSHRequest{PublicKeys: []string{testPublicKey(t)}}); !errors.Is(err, ErrConflict) {
 		t.Fatalf("symlinked document root accepted: %v", err)
 	}
-	content, err := os.ReadFile(filepath.Join("..", "..", "deploy", "wordpress", "compose.native-ssh.yaml"))
+	content, err := os.ReadFile(filepath.Join("..", "..", "deploy", "shared", "compose.native-ssh.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	text := string(content)
-	for _, required := range []string{"${SITE_FILES_PATH:?Set SITE_FILES_PATH}/public", "target: /var/www/html/public", "mem_limit: ${AERIS_SSH_MEMORY", "/run/aeris-worker-heartbeat"} {
+	for _, required := range []string{"source: ${SITE_WORKSPACE_PATH:?Set SITE_WORKSPACE_PATH}", "target: ${SITE_WORKSPACE_TARGET:?Set SITE_WORKSPACE_TARGET}", "mem_limit: ${AERIS_SSH_MEMORY", "/run/aeris-worker-heartbeat"} {
 		if !strings.Contains(text, required) {
 			t.Fatalf("native compose missing %s", required)
 		}
@@ -225,7 +219,7 @@ func TestDevelopmentSSHMissingTemplateStillAllowsDisable(t *testing.T) {
 	if _, err := m.ConfigureDevelopmentSSH(rec.Slug, SSHRequest{PublicKeys: []string{testPublicKey(t)}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(filepath.Join(m.templates, "compose.native-ssh.yaml")); err != nil {
+	if err := os.Remove(filepath.Join(stack.Dir(m.root, "meros"), "compose.native-ssh.yaml")); err != nil {
 		t.Fatal(err)
 	}
 	status, err := m.DevelopmentSSHStatus(rec.Slug)
@@ -238,12 +232,7 @@ func TestDevelopmentSSHMissingTemplateStillAllowsDisable(t *testing.T) {
 }
 
 func TestEditingStateRecoveredOnManagerRestart(t *testing.T) {
-	root, templates := filepath.Join(t.TempDir(), "state"), t.TempDir()
-	for _, name := range []string{"compose.yaml", "compose.setup.yaml", "compose.dev.yaml", "Dockerfile", "setup.sh", "deny-git.conf"} {
-		if err := os.WriteFile(filepath.Join(templates, name), nil, 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
+	root, templates := filepath.Join(t.TempDir(), "state"), testTemplates(t)
 	runner := &sshRunner{running: true}
 	m, err := newManager(context.Background(), root, templates, "podman", runner)
 	if err != nil {

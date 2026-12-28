@@ -20,22 +20,8 @@ import (
 func demoTestRuntime(t *testing.T, m *Manager, character string) runtimerelease.Snapshot {
 	t.Helper()
 	digest := "sha256:" + strings.Repeat(character, 64)
-	manifest := runtimerelease.Manifest{SchemaVersion: 1, Version: "v1.0.0", SourceCommit: strings.Repeat("b", 40),
-		SiteUID: 33, SiteGID: 33, MariaDBSeries: "10.11", Images: map[string]string{"mariadb": "docker.io/library/mariadb@" + digest}}
-	for _, name := range []string{"runtime", "development-tools", "setup", "ssh", "editor"} {
-		manifest.Images[name] = "ghcr.io/mirror-and-mountain/aeris-worker-" + name + "@" + digest
-	}
-	templates := map[string]runtimerelease.File{}
-	for _, name := range []string{"Dockerfile", "compose.yaml", "compose.dev.yaml", "compose.setup.yaml",
-		"compose.ssh.yaml", "compose.editor.yaml", "compose.sync.yaml", "compose.seed.yaml", "compose.ssh.sync.yaml",
-		"compose.dns.yaml", "compose.dns.base.yaml", "compose.dns.dev.yaml", "compose.dns.setup.yaml",
-		"compose.dns.ssh.yaml", "compose.dns.editor.yaml"} {
-		content, err := os.ReadFile(filepath.Join("..", "..", "deploy", "wordpress", name))
-		if err != nil {
-			t.Fatal(err)
-		}
-		templates[name] = runtimerelease.File{Data: content, Mode: 0600}
-	}
+	manifest := testRuntimeManifest(character, "v1.0.0", "10.11", "")
+	templates := testReleaseTemplates(t)
 	snapshot, err := runtimerelease.Retain(m.root, "ghcr.io/mirror-and-mountain/aeris-worker-release@"+digest,
 		runtimerelease.Bundle{Manifest: manifest, Templates: templates})
 	if err != nil {
@@ -64,7 +50,7 @@ func TestDemoRestoreUsesRuntimeRecordedInBackup(t *testing.T) {
 			req.Size, req.SHA256 = int64(len(bundle)), hex.EncodeToString(sum[:])
 			uploadFixture(t, m, bundle, req)
 			allocation := DefaultAllocation("development")
-			req.Create = &RestoreCreate{ThemeSlug: "theme", Environment: "development", Title: "Demo",
+			req.Create = &RestoreCreate{Application: "meros", ThemeSlug: "theme", Environment: "development", Title: "Demo",
 				PublicURL: "https://demo.example.test", ManagedIngress: true, Resources: &allocation}
 			req.ExternalSource = &RestoreExternalSource{SiteSlug: "example", Environment: "production"}
 			request := DemoRestoreRequest{Restore: req, Options: DemoRestoreOptions{LifetimeSeconds: 3600},
@@ -86,7 +72,7 @@ func TestDemoRestoreUsesRuntimeRecordedInBackup(t *testing.T) {
 					t.Fatalf("invalid source runtime was accepted: %#v", status)
 				}
 				for _, command := range runner.commands {
-					if strings.Contains(command, "up -d --wait mariadb") {
+					if strings.Contains(command, "up -d --wait "+databaseService) {
 						t.Fatal("database started before source runtime verification")
 					}
 				}
@@ -122,7 +108,7 @@ func TestDemoRestoreResetsBeforeStartingAndDoesNotPersistPassword(t *testing.T) 
 			}
 			uploadFixture(t, m, bundle, req)
 			allocation := DefaultAllocation("development")
-			req.Create = &RestoreCreate{ThemeSlug: "theme", Environment: "development", Title: "Demo",
+			req.Create = &RestoreCreate{Application: "meros", ThemeSlug: "theme", Environment: "development", Title: "Demo",
 				PublicURL: "https://demo.example.test", ManagedIngress: true, Resources: &allocation}
 			req.ExternalSource = &RestoreExternalSource{SiteSlug: "example", Environment: "production"}
 			password := "demo-secret-password-123"
@@ -225,7 +211,7 @@ func TestCanceledDemoUploadFencesLateCredentialSubmission(t *testing.T) {
 		t.Fatalf("cancel uploaded demo bundle: active=%v err=%v", active, err)
 	}
 	allocation := DefaultAllocation("development")
-	req.Create = &RestoreCreate{ThemeSlug: "theme", Environment: "development", Title: "Demo",
+	req.Create = &RestoreCreate{Application: "meros", ThemeSlug: "theme", Environment: "development", Title: "Demo",
 		PublicURL: "https://demo.example.test", ManagedIngress: true, Resources: &allocation}
 	req.ExternalSource = &RestoreExternalSource{SiteSlug: "example", Environment: "production"}
 	_, err := m.StartDemoRestore("demo-canceled", DemoRestoreRequest{Restore: req, Options: DemoRestoreOptions{LifetimeSeconds: 3600},
@@ -264,14 +250,15 @@ func TestActiveDemoRejectsMutationsAndGroupRestores(t *testing.T) {
 	allocation := DefaultAllocation("development")
 	m.mu.Lock()
 	_, err = m.reserveRestoreSite("demo-child", RestoreCreate{
-		ThemeSlug: "theme", Environment: "development", SourceSiteSlug: rec.Slug,
+		Application: "meros",
+		ThemeSlug:   "theme", Environment: "development", SourceSiteSlug: rec.Slug,
 		Title: "Child", Resources: &allocation,
 	}, nil)
 	m.mu.Unlock()
 	if !errors.Is(err, ErrConflict) {
 		t.Fatalf("demo accepted as restore group root: %v", err)
 	}
-	_, err = m.Create(Request{Slug: "demo-child", ThemeSource: "site", SourceSiteSlug: rec.Slug,
+	_, err = m.Create(Request{Application: "meros", Slug: "demo-child", Source: "site", SourceSiteSlug: rec.Slug,
 		Environment: "development", Title: "Child", AutoPort: true, Resources: &allocation,
 		AdminUser: "admin", AdminEmail: "admin@example.test", AdminPassword: "test-password-123"})
 	if !errors.Is(err, ErrConflict) {
@@ -299,7 +286,7 @@ func TestDemoRestoreRejectsDropInBeforeRunningWordPress(t *testing.T) {
 	req.Size, req.SHA256 = int64(updated.Len()), hex.EncodeToString(digest[:])
 	uploadFixture(t, m, updated.Bytes(), req)
 	allocation := DefaultAllocation("development")
-	req.Create = &RestoreCreate{ThemeSlug: "theme", Environment: "development", Title: "Demo",
+	req.Create = &RestoreCreate{Application: "meros", ThemeSlug: "theme", Environment: "development", Title: "Demo",
 		PublicURL: "https://demo.example.test", ManagedIngress: true, Resources: &allocation}
 	req.ExternalSource = &RestoreExternalSource{SiteSlug: "example", Environment: "production"}
 	_, err = m.StartDemoRestore("demo-cached", DemoRestoreRequest{Restore: req, Options: DemoRestoreOptions{LifetimeSeconds: 3600},

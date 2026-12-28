@@ -11,6 +11,9 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/mirror-and-mountain/aeris-worker/internal/apps"
+	"github.com/mirror-and-mountain/aeris-worker/internal/stack"
 )
 
 type developmentSSHRecord struct {
@@ -80,8 +83,8 @@ func (m *Manager) nativeSSHConfigured() bool {
 	return validEditorSSHHost(host)
 }
 
-func (m *Manager) nativeSSHTemplateAvailable() bool {
-	info, err := os.Lstat(filepath.Join(m.templates, "compose.native-ssh.yaml"))
+func (m *Manager) nativeSSHTemplateAvailable(rec record) bool {
+	info, err := os.Lstat(filepath.Join(stack.Dir(m.root, rec.Application), "compose.native-ssh.yaml"))
 	return err == nil && info.Mode().IsRegular()
 }
 
@@ -90,7 +93,8 @@ func (m *Manager) validateNativeDocroot(rec record) error {
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(root, rec.Slug, "files", "public")
+	definition, _ := apps.Lookup(rec.Application)
+	path := filepath.Join(root, rec.Slug, "files", filepath.FromSlash(definition.WorkspaceDir))
 	actual, err := filepath.EvalSymlinks(path)
 	info, statErr := os.Stat(path)
 	if err != nil || actual != path || statErr != nil || !info.IsDir() {
@@ -111,7 +115,7 @@ func (m *Manager) DevelopmentSSHStatus(slug string) (DevelopmentSSHStatus, error
 
 func (m *Manager) developmentSSHStatusLocked(rec record) DevelopmentSSHStatus {
 	status := DevelopmentSSHStatus{
-		SSHStatus: SSHStatus{Enabled: nativeSSHOpen(rec), Port: rec.SSH.Port, Username: "www-data", Path: "/var/www/html/public",
+		SSHStatus: SSHStatus{Enabled: nativeSSHOpen(rec), Port: rec.SSH.Port, Username: "www-data", Path: workspacePath(rec),
 			HostKey: rec.SSH.HostKey, Fingerprints: []string{}},
 		Hostname: m.sshPublicHost, IdleTimeoutSeconds: int(editorIdleTimeout / time.Second),
 		IdleWarningSeconds: int(editorIdleWarning / time.Second),
@@ -134,7 +138,7 @@ func (m *Manager) developmentSSHStatusLocked(rec record) DevelopmentSSHStatus {
 		reason = "The managed worker SSH firewall is unavailable."
 	case !m.nativeSSHConfigured():
 		reason = "Configure an externally reachable SSH bind address and public host."
-	case !m.nativeSSHTemplateAvailable():
+	case !m.nativeSSHTemplateAvailable(rec):
 		reason = "The worker's native SSH runtime configuration is unavailable."
 	case m.environmentAccessLocked(rec) != nil:
 		reason = "A healthy environment with no active operation or recovery is required."
@@ -177,7 +181,7 @@ func (m *Manager) ConfigureDevelopmentSSH(slug string, req SSHRequest) (Developm
 	if !m.nativeSSHConfigured() {
 		return DevelopmentSSHStatus{}, fmt.Errorf("%w: externally reachable SSH bind and public host are required", ErrConflict)
 	}
-	if !m.nativeSSHTemplateAvailable() {
+	if !m.nativeSSHTemplateAvailable(rec) {
 		return DevelopmentSSHStatus{}, fmt.Errorf("%w: native SSH runtime configuration is unavailable", ErrConflict)
 	}
 	if err := m.environmentAccessLocked(rec); err != nil {

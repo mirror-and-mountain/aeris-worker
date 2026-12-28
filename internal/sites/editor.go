@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mirror-and-mountain/aeris-worker/internal/apps"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -85,24 +86,18 @@ func editorOpen(rec record) bool {
 	return rec.Editor.State != "" && rec.Editor.State != "stopped"
 }
 
-func themePath(rec record) string {
-	theme := rec.ThemeSlug
-	if theme == "" {
-		theme = rec.Slug
-	}
-	return "/var/www/html/public/wp-content/themes/" + theme
-}
-
-func (m *Manager) validateEditorTheme(rec record) error {
+// validateEditorCode requires the app's code directory to be a real directory.
+func (m *Manager) validateEditorCode(rec record) error {
 	root, err := filepath.EvalSymlinks(m.root)
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(root, rec.Slug, "files", "public", "wp-content", "themes", filepath.Base(themePath(rec)))
+	definition, _ := apps.Lookup(rec.Application)
+	path := filepath.Join(root, rec.Slug, "files", filepath.FromSlash(definition.CodePath(recordTheme(rec))))
 	actual, err := filepath.EvalSymlinks(path)
 	info, statErr := os.Stat(path)
 	if err != nil || actual != path || statErr != nil || !info.IsDir() {
-		return fmt.Errorf("%w: a real, existing development theme directory is required", ErrConflict)
+		return fmt.Errorf("%w: a real, existing development code directory is required", ErrConflict)
 	}
 	return nil
 }
@@ -194,7 +189,7 @@ func (m *Manager) ThemeEditorStatus(slug string) (ThemeEditorStatus, error) {
 }
 
 func (m *Manager) editorStatusLocked(rec record) ThemeEditorStatus {
-	status := ThemeEditorStatus{State: rec.Editor.State, ThemePath: themePath(rec), SSHHost: m.sshPublicHost}
+	status := ThemeEditorStatus{State: rec.Editor.State, ThemePath: codePath(rec), SSHHost: m.sshPublicHost}
 	m.editorIdleStatusLocked(rec.Slug, &status, time.Now())
 	if status.State == "" {
 		status.State = "stopped"
@@ -301,7 +296,7 @@ func (m *Manager) StartThemeEditor(slug string) (ThemeEditorStatus, error) {
 		}
 	}
 	// Refuse symlinked theme paths before opening the development workspace.
-	if err := m.validateEditorTheme(rec); err != nil {
+	if err := m.validateEditorCode(rec); err != nil {
 		return ThemeEditorStatus{}, err
 	}
 	generation := rec.Editor.Generation
@@ -510,7 +505,7 @@ func (m *Manager) ThemeEditorDesktop(slug string, req ThemeEditorDesktopRequest)
 		if err := m.syncConflictLocked(rec); err != nil {
 			return ThemeEditorStatus{}, err
 		}
-		if err := m.validateEditorTheme(rec); err != nil {
+		if err := m.validateEditorCode(rec); err != nil {
 			return ThemeEditorStatus{}, err
 		}
 		generation, err := randomHex(32)
@@ -626,12 +621,12 @@ func (m *Manager) ThemeEditorBrowser(slug string) (ThemeEditorBrowserSession, er
 }
 
 func (m *Manager) runEditor(ctx context.Context, rec record, operation []string, output io.Writer) error {
-	args := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.editor.yaml"), "--profile", "editor"}
+	args := append(m.composeArgs(rec, "compose.editor.yaml"), "--profile", "editor")
 	args = append(args, operation...)
 	dir := filepath.Join(m.root, rec.Slug, "editor")
 	env := append(m.environment(rec, Request{}),
 		"EDITOR_PORT="+strconv.Itoa(rec.Editor.Port),
-		"EDITOR_THEME_PATH="+themePath(rec),
+		"EDITOR_WORKSPACE_PATH="+codePath(rec),
 		"EDITOR_PASSWORD_PATH="+filepath.Join(dir, "password"))
 	return m.runner.Run(ctx, m.engine, args, env, output)
 }

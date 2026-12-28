@@ -1,0 +1,19 @@
+services:
+  test-db:
+    runtime: ${AERIS_CONTAINER_RUNTIME:-runc}
+    cpus: ${AERIS_TEST_DB_CPUS:?Set AERIS_TEST_DB_CPUS}
+    mem_limit: ${AERIS_TEST_DB_MEMORY:?Set AERIS_TEST_DB_MEMORY}
+    image: ${AERIS_DATABASE_IMAGE:?Set AERIS_DATABASE_IMAGE}
+    profiles: ["development"]
+    environment:
+      MARIADB_DATABASE: tests
+      MARIADB_ALLOW_EMPTY_ROOT_PASSWORD: "1"
+    restart: unless-stopped
+    tmpfs:
+      - /var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5m

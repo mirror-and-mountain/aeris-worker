@@ -20,12 +20,12 @@ var slugPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,40}$`)
 
 func main() {
 	data := flag.String("data-dir", "", "development worker data directory")
-	templates := flag.String("compose-dir", "", "worker Compose templates")
+	templates := flag.String("templates-dir", "", "worker environment template source (shared/ and apps/)")
 	check := flag.Bool("check", false, "check whether the worker can be reset")
 	force := flag.Bool("force", false, "allow removal of retained local Cloudflare connector state")
 	flag.Parse()
 	if flag.NArg() != 0 || *data == "" || *templates == "" {
-		fmt.Fprintln(os.Stderr, "Usage: aeris-dev-reset --data-dir PATH --compose-dir PATH [--check] [--force]")
+		fmt.Fprintln(os.Stderr, "Usage: aeris-dev-reset --data-dir PATH --templates-dir PATH [--check] [--force]")
 		os.Exit(2)
 	}
 	if err := reset(*data, *templates, *check, *force); err != nil {

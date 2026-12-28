@@ -10,7 +10,7 @@ import (
 	"testing"
 )
 
-const healthyRuntimeJSON = `[{"Service":"wordpress","State":"running","Health":""},{"Service":"mariadb","State":"running","Health":"healthy"},{"Service":"test-db","State":"running","Health":"healthy"}]`
+const healthyRuntimeJSON = `[{"Service":"app","State":"running","Health":""},{"Service":"database","State":"running","Health":"healthy"},{"Service":"test-db","State":"running","Health":"healthy"}]`
 
 type runtimeRunner struct {
 	output string
@@ -38,14 +38,14 @@ func TestRuntimeStatusObservesContainersInsteadOfSavedReady(t *testing.T) {
 		name, output, want string
 	}{
 		{"running", healthyRuntimeJSON, "ready"},
-		{"stopped", `[{"Service":"wordpress","State":"exited"},{"Service":"mariadb","State":"exited"},{"Service":"test-db","State":"exited"}]`, "stopped"},
+		{"stopped", `[{"Service":"app","State":"exited"},{"Service":"database","State":"exited"},{"Service":"test-db","State":"exited"}]`, "stopped"},
 		{"removed", `[]`, "removed"},
 		{"empty", "", "removed"},
-		{"partial", `[{"Service":"wordpress","State":"running"},{"Service":"mariadb","State":"exited"}]`, "failed"},
+		{"partial", `[{"Service":"app","State":"running"},{"Service":"database","State":"exited"}]`, "failed"},
 		{"unhealthy", strings.Replace(healthyRuntimeJSON, `"healthy"`, `"unhealthy"`, 1), "failed"},
 		{"starting", strings.Replace(healthyRuntimeJSON, `"healthy"`, `"starting"`, 1), "failed"},
 		{"paused", strings.Replace(healthyRuntimeJSON, `"running"`, `"paused"`, 1), "failed"},
-		{"ndjson", "{\"Service\":\"wordpress\",\"State\":\"running\"}\n{\"Service\":\"mariadb\",\"State\":\"running\",\"Health\":\"healthy\"}\n{\"Service\":\"test-db\",\"State\":\"running\"}\n", "ready"},
+		{"ndjson", "{\"Service\":\"app\",\"State\":\"running\"}\n{\"Service\":\"database\",\"State\":\"running\",\"Health\":\"healthy\"}\n{\"Service\":\"test-db\",\"State\":\"running\"}\n", "ready"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -79,7 +79,7 @@ func TestRuntimeStatusObservesContainersInsteadOfSavedReady(t *testing.T) {
 func TestRuntimeStatusDoesNotRequireDevelopmentToolsOutsideDevelopment(t *testing.T) {
 	for _, environment := range []string{"staging", "production"} {
 		t.Run(environment, func(t *testing.T) {
-			runner := &runtimeRunner{output: `[{"Service":"wordpress","State":"running"},{"Service":"mariadb","State":"running","Health":"healthy"}]`}
+			runner := &runtimeRunner{output: `[{"Service":"app","State":"running"},{"Service":"database","State":"running","Health":"healthy"}]`}
 			m := newTestManager(t, runner)
 			rec := runtimeFixture(t, m, "ready")
 			rec.Environment = environment
@@ -124,7 +124,7 @@ func TestRuntimeStatusRequiresManagedDNS(t *testing.T) {
 }
 
 func TestRuntimeStatusPersistsNonDNSFailuresDuringDNSOutage(t *testing.T) {
-	output := `[{"Service":"wordpress","State":"exited"},{"Service":"mariadb","State":"running","Health":"healthy"},{"Service":"test-db","State":"running"}]`
+	output := `[{"Service":"app","State":"exited"},{"Service":"database","State":"running","Health":"healthy"},{"Service":"test-db","State":"running"}]`
 	m := newTestManager(t, &runtimeRunner{output: output})
 	rec := runtimeFixture(t, m, "ready")
 	rec.DNSProxyEnabled = true
@@ -146,7 +146,7 @@ func TestRuntimeStatusRecoversObservedFailure(t *testing.T) {
 	}{
 		{"healthy", healthyRuntimeJSON, "ready"},
 		{"still unhealthy", strings.Replace(healthyRuntimeJSON, `"healthy"`, `"starting"`, 1), "failed"},
-		{"stopped", `[{"Service":"wordpress","State":"exited"},{"Service":"mariadb","State":"exited"},{"Service":"test-db","State":"exited"}]`, "stopped"},
+		{"stopped", `[{"Service":"app","State":"exited"},{"Service":"database","State":"exited"},{"Service":"test-db","State":"exited"}]`, "stopped"},
 		{"removed", `[]`, "removed"},
 	}
 	for _, tt := range tests {
@@ -252,7 +252,7 @@ func TestRuntimeStatusPreservesPendingAndFailedOperations(t *testing.T) {
 }
 
 func TestRuntimeStatusDoesNotInventSuccessWhenInspectionFails(t *testing.T) {
-	for _, output := range []string{"invalid JSON", `[{"Service":"wordpress"}]`} {
+	for _, output := range []string{"invalid JSON", `[{"Service":"app"}]`} {
 		runner := &runtimeRunner{output: output}
 		m := newTestManager(t, runner)
 		rec := runtimeFixture(t, m, "ready")
@@ -282,7 +282,7 @@ func TestRuntimeStatusDetectsExternallyStartedSite(t *testing.T) {
 
 func runtimeFixture(t *testing.T, m *Manager, state string) record {
 	t.Helper()
-	rec := record{Site: Site{Slug: "example-site", Status: state}, Project: "aeris-example-site-012345abcdef"}
+	rec := record{Site: Site{Application: "meros", Slug: "example-site", Status: state}, Project: "aeris-example-site-012345abcdef"}
 	if err := os.MkdirAll(filepath.Join(m.root, rec.Slug), 0700); err != nil {
 		t.Fatal(err)
 	}

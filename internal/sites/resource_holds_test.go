@@ -74,7 +74,7 @@ func TestResourceHoldReservesSubsetAndIsConsumedWithoutDoubleCharging(t *testing
 	child := req
 	child.Slug, child.SourceSiteSlug, child.Environment, child.Resources = "example-production", req.Slug, "production", &production
 	child.ThemeSlug, child.AutoPort, child.Port = req.Slug, true, 0
-	child.ThemeSource = "site"
+	child.Source = "site"
 	theme := filepath.Join(m.root, req.Slug, "files", "public", "wp-content", "themes", req.Slug)
 	if err := os.MkdirAll(theme, 0700); err != nil {
 		t.Fatal(err)
@@ -377,7 +377,7 @@ func TestEnvironmentTypeLimitRejectsNewRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.mu.Lock()
-	_, err = m.reserveRestoreSite("restore", RestoreCreate{ThemeSlug: "theme", Environment: "production",
+	_, err = m.reserveRestoreSite("restore", RestoreCreate{Application: "meros", ThemeSlug: "theme", Environment: "production",
 		Title: "Restore", Resources: &allocation}, nil)
 	m.mu.Unlock()
 	if !errors.Is(err, ErrEnvironmentLimit) {
@@ -393,7 +393,7 @@ func TestRestoreCannotClaimSlugReservedByCapacityHold(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	create := RestoreCreate{ThemeSlug: "theme", Environment: "production", Title: "Restore", Resources: &allocation}
+	create := RestoreCreate{Application: "meros", ThemeSlug: "theme", Environment: "production", Title: "Restore", Resources: &allocation}
 	m.mu.Lock()
 	_, err = m.reserveRestoreSite("reserved", create, nil)
 	m.mu.Unlock()
@@ -425,7 +425,7 @@ func TestRestoreConsumesOnlyItsMatchingCapacityHold(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	create := RestoreCreate{ThemeSlug: "theme", Environment: "production", Title: "Restore",
+	create := RestoreCreate{Application: "meros", ThemeSlug: "theme", Environment: "production", Title: "Restore",
 		SizeID: "other", ResourceHoldID: hold.ID, Resources: &allocation}
 	m.mu.Lock()
 	_, err = m.reserveRestoreSite("restore", create, nil)
@@ -479,7 +479,7 @@ func TestRestoreRejectsExpiredCapacityHold(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.mu.Lock()
-	_, err = m.reserveRestoreSite("restore", RestoreCreate{ThemeSlug: "theme", Environment: "production",
+	_, err = m.reserveRestoreSite("restore", RestoreCreate{Application: "meros", ThemeSlug: "theme", Environment: "production",
 		Title: "Restore", ResourceHoldID: hold.ID, Resources: &allocation}, nil)
 	m.mu.Unlock()
 	if !errors.Is(err, ErrConflict) {
@@ -536,7 +536,7 @@ func TestHeldHostingSizeIdentityIsBoundAndPersisted(t *testing.T) {
 func TestRestorePersistsHostingSizeIdentity(t *testing.T) {
 	m := newTestManager(t, &fakeRunner{})
 	allocation := DefaultAllocation("production")
-	create := RestoreCreate{ThemeSlug: "theme", Environment: "production",
+	create := RestoreCreate{Application: "meros", ThemeSlug: "theme", Environment: "production",
 		SizeID: "basic", Title: "Restore", Resources: &allocation}
 	m.mu.Lock()
 	rec, err := m.reserveRestoreSite("restore", create, nil)
@@ -604,14 +604,14 @@ func TestHostingSizePolicyRejectsUnclassifiedAndMismatchedRequests(t *testing.T)
 		}
 	}
 	mismatch := *req.Resources
-	mismatch.WordPress.MemoryMB++
+	mismatch.App.MemoryMB++
 	req.SizeID, req.Resources = "basic", &mismatch
 	if _, err := m.Create(req); !errors.Is(err, ErrConflict) {
 		t.Fatalf("accepted mismatched size allocation: %v", err)
 	}
 	allocation := DefaultAllocation("development")
 	m.mu.Lock()
-	_, err := m.reserveRestoreSite("restore", RestoreCreate{ThemeSlug: "theme", Environment: "development",
+	_, err := m.reserveRestoreSite("restore", RestoreCreate{Application: "meros", ThemeSlug: "theme", Environment: "development",
 		Title: "Restore", Resources: &allocation}, nil)
 	m.mu.Unlock()
 	if !errors.Is(err, ErrConflict) {

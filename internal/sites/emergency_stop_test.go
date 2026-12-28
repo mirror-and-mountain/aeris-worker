@@ -60,7 +60,7 @@ func TestEmergencyStopRejectsMismatchedContainerOwnership(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(m.root, "example"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.writeRecord(record{Site: Site{Slug: "example", Environment: "production", Status: "ready"}, Project: "aeris-example-012345abcdef"}); err != nil {
+	if err := m.writeRecord(record{Site: Site{Application: "meros", Slug: "example", Environment: "production", Status: "ready"}, Project: "aeris-example-012345abcdef"}); err != nil {
 		t.Fatal(err)
 	}
 	if err := m.EmergencyStop("example", "example"); err == nil {
@@ -80,7 +80,7 @@ func TestEmergencyReleaseCancelsUnacceptedRuntimeRequestDurably(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(m.root, "example"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	rec := record{Site: Site{Slug: "example", Environment: "production", Status: "ready"}, Project: "aeris-example-012345abcdef"}
+	rec := record{Site: Site{Application: "meros", Slug: "example", Environment: "production", Status: "ready"}, Project: "aeris-example-012345abcdef"}
 	if err := m.writeRecord(rec); err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +128,7 @@ func TestEmergencyReleaseDoesNotCancelAcceptedOrCorruptRuntimeJournal(t *testing
 	if err := os.Mkdir(filepath.Join(m.root, "example"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	rec := record{Site: Site{Slug: "example", Environment: "production", Status: "ready"}, Project: "aeris-example-012345abcdef"}
+	rec := record{Site: Site{Application: "meros", Slug: "example", Environment: "production", Status: "ready"}, Project: "aeris-example-012345abcdef"}
 	if err := m.writeRecord(rec); err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +159,7 @@ func TestEmergencyStopDoesNotDependOnRetainedRuntimeFiles(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(m.root, "example"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	rec := record{Site: Site{Slug: "example", Environment: "production", Status: "ready"},
+	rec := record{Site: Site{Application: "meros", Slug: "example", Environment: "production", Status: "ready"},
 		Project: "aeris-example-012345abcdef", Runtime: &runtimeBinding{SiteUID: "33", SiteGID: "33"}}
 	if err := m.writeRecord(rec); err != nil {
 		t.Fatal(err)
@@ -189,7 +189,7 @@ func TestEmergencyStopDoesNotDependOnIdentityRegistry(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			rec := record{Site: Site{Slug: "example", Environment: "production", Status: "ready"},
+			rec := record{Site: Site{Application: "meros", Slug: "example", Environment: "production", Status: "ready"},
 				Project: "aeris-example-012345abcdef", Identity: &siteIdentity{ID: 540000}}
 			if err := m.writeRecord(rec); err != nil {
 				t.Fatal(err)
@@ -230,7 +230,7 @@ func TestEmergencyStopSignalsBeforeBusyOperationReleasesMutex(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := m.writeRecord(record{Site: Site{Slug: "example", Environment: "production", Status: "ready"}, Project: "aeris-example-012345abcdef"}); err != nil {
+	if err := m.writeRecord(record{Site: Site{Application: "meros", Slug: "example", Environment: "production", Status: "ready"}, Project: "aeris-example-012345abcdef"}); err != nil {
 		t.Fatal(err)
 	}
 	op, err := m.emergency.begin(context.Background(), "example")
@@ -272,7 +272,7 @@ func TestEmergencyInspectionReleaseAndGenerationFence(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(m.root, "example"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	rec := record{Site: Site{Slug: "example", Environment: "production", Status: "ready"}, Project: "aeris-example-012345abcdef"}
+	rec := record{Site: Site{Application: "meros", Slug: "example", Environment: "production", Status: "ready"}, Project: "aeris-example-012345abcdef"}
 	if err := m.writeRecord(rec); err != nil {
 		t.Fatal(err)
 	}
@@ -328,7 +328,7 @@ func TestEmergencyInspectionRejectsActiveOperation(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(m.root, "example"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.writeRecord(record{Site: Site{Slug: "example", Environment: "production", Status: "failed"}, Project: "aeris-example-012345abcdef"}); err != nil {
+	if err := m.writeRecord(record{Site: Site{Application: "meros", Slug: "example", Environment: "production", Status: "failed"}, Project: "aeris-example-012345abcdef"}); err != nil {
 		t.Fatal(err)
 	}
 	op, err := m.emergency.begin(context.Background(), "example")

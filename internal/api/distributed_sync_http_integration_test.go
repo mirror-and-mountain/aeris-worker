@@ -34,7 +34,7 @@ esac
 	t.Setenv("AERIS_SITE_HEALTH_MODE", "container")
 	t.Setenv("AERIS_HOST_CPU_MILLIS", "100000")
 	t.Setenv("AERIS_HOST_MEMORY_MB", "100000")
-	templates, err := filepath.Abs("../../deploy/wordpress")
+	templates, err := filepath.Abs("../../deploy")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +63,7 @@ esac
 			}
 		}
 		record := map[string]any{
-			"slug": slug, "theme_slug": "theme", "environment": environment, "status": "ready",
+			"slug": slug, "application": "meros", "theme_slug": "theme", "environment": environment, "status": "ready",
 			"url": "https://" + slug + ".example.test", "port": 18080,
 			"resources": sites.DefaultAllocation(environment), "project": "aeris-" + slug + "-123456abcdef",
 			"db_password": "test-db-password", "root_password": "test-root-password",
@@ -229,20 +229,21 @@ esac
 	allocation := sites.DefaultAllocation("production")
 	var fresh sites.Site
 	post(destination, "/v1/sites", sites.Request{
-		Slug: "fresh", ThemeSlug: "theme", Environment: "production", Title: "Fresh", AutoPort: true,
+		Application: "meros",
+		Slug:        "fresh", ThemeSlug: "theme", Environment: "production", Title: "Fresh", AutoPort: true,
 		AdminUser: "admin", AdminEmail: "admin@example.test", AdminPassword: "fresh-password-123",
-		ThemeSource: "seed", ThemeSeed: &sites.ThemeSeedRequest{OperationID: id, Size: status.Size,
+		Source: "seed", ThemeSeed: &sites.ThemeSeedRequest{OperationID: id, Size: status.Size,
 			SHA256: status.SHA256, Source: sites.RestoreExternalSource{SiteSlug: source.slug, Environment: "staging"}},
 		Resources: &allocation,
 	}, &fresh)
 	if fresh.Slug != "fresh" || fresh.SourceSiteSlug != "" || fresh.ThemeSlug != "theme" {
 		t.Fatalf("fresh standalone site: %#v", fresh)
 	}
-	marker, err = os.ReadFile(filepath.Join(destination.root, "fresh", "seed-theme", "marker.txt"))
+	marker, err = os.ReadFile(filepath.Join(destination.root, "fresh", "setup-source", "marker.txt"))
 	if err != nil || string(marker) != "source theme" {
 		t.Fatalf("fresh seed theme = %q, %v", marker, err)
 	}
-	if _, err := os.Lstat(filepath.Join(destination.root, "fresh", "seed-theme", ".env")); !os.IsNotExist(err) {
+	if _, err := os.Lstat(filepath.Join(destination.root, "fresh", "setup-source", ".env")); !os.IsNotExist(err) {
 		t.Fatalf("fresh seed copied excluded environment file: %v", err)
 	}
 	metadata, err := os.ReadFile(filepath.Join(destination.root, "fresh", "site.json"))

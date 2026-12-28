@@ -21,15 +21,18 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/mirror-and-mountain/aeris-worker/internal/api"
+	"github.com/mirror-and-mountain/aeris-worker/internal/apps"
 	"github.com/mirror-and-mountain/aeris-worker/internal/connectors"
 	"github.com/mirror-and-mountain/aeris-worker/internal/networkguard"
 	"github.com/mirror-and-mountain/aeris-worker/internal/sites"
+	"github.com/mirror-and-mountain/aeris-worker/internal/stack"
 )
 
 const (
@@ -856,15 +859,8 @@ func validateBundle(bundleDir string) (installationConfig, error) {
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return installationConfig{}, errors.New("bundle must contain a real deploy directory")
 	}
-	templateDir := filepath.Join(deployDir, "wordpress")
-	info, err = os.Lstat(templateDir)
-	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return installationConfig{}, errors.New("bundle must contain a real deploy/wordpress directory")
-	}
-	for _, name := range []string{"compose.yaml", "compose.setup.yaml", "compose.dev.yaml", "Dockerfile", "setup.sh", "deny-git.conf"} {
-		if err := requireRegular(filepath.Join(templateDir, name), false); err != nil {
-			return installationConfig{}, fmt.Errorf("invalid deploy/wordpress template: %w", err)
-		}
+	if err := validateTemplateSource(deployDir); err != nil {
+		return installationConfig{}, fmt.Errorf("invalid bundle templates: %w", err)
 	}
 	credentials := filepath.Join(root, "credentials")
 	info, err = os.Lstat(credentials)
@@ -1087,7 +1083,7 @@ func installBundle(bundleDir string, paths installPaths, config installationConf
 			return err
 		}
 	}
-	if err := copyTree(filepath.Join(bundleRoot, "deploy", "wordpress"), filepath.Join(paths.root, "deploy", "wordpress")); err != nil {
+	if err := copyTemplates(filepath.Join(bundleRoot, "deploy"), installedTemplatesDir(paths.root)); err != nil {
 		return err
 	}
 	if !config.ReuseData {
@@ -1219,6 +1215,50 @@ func copyRegularFile(source, destination string, mode os.FileMode) error {
 	}
 	if err := os.Chmod(destination, mode); err != nil {
 		return fmt.Errorf("set permissions on %s: %w", filepath.Base(destination), err)
+	}
+	return nil
+}
+
+// installedTemplatesDir returns the environment template source of an installation.
+func installedTemplatesDir(root string) string {
+	return filepath.Join(root, "templates")
+}
+
+// validateTemplateSource checks that dir holds shared and per-app templates
+// that assemble for every app this worker supports.
+func validateTemplateSource(dir string) error {
+	for _, name := range []string{stack.SharedDir, stack.AppsDir} {
+		info, err := os.Lstat(filepath.Join(dir, name))
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%s must be a real directory", name)
+		}
+	}
+	files, err := stack.Load(dir)
+	if err != nil {
+		return err
+	}
+	if err := stack.Validate(files); err != nil {
+		return err
+	}
+	available := stack.Apps(files)
+	for _, id := range apps.IDs() {
+		if !slices.Contains(available, id) {
+			return fmt.Errorf("templates are missing app %s", id)
+		}
+	}
+	return nil
+}
+
+// copyTemplates copies the shared and per-app template trees from source into
+// a new destination directory.
+func copyTemplates(source, destination string) error {
+	if err := validateTemplateSource(source); err != nil {
+		return err
+	}
+	for _, name := range []string{stack.SharedDir, stack.AppsDir} {
+		if err := copyTree(filepath.Join(source, name), filepath.Join(destination, name)); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -1521,7 +1561,7 @@ func serveInstalled(ctx context.Context, args []string, stdout, stderr io.Writer
 	values := map[string]string{
 		"AERIS_DATA_DIR":         config.DataDir,
 		"AERIS_INSTALL_DIR":      config.InstallDir,
-		"AERIS_COMPOSE_DIR":      filepath.Join(paths.root, "deploy", "wordpress"),
+		"AERIS_TEMPLATES_DIR":    installedTemplatesDir(paths.root),
 		"AERIS_CONTAINER_ENGINE": config.Engine,
 		"AERIS_API_TOKEN_FILE":   filepath.Join(config.CredentialsDir, "token"),
 		"AERIS_TLS_CERT":         filepath.Join(config.CredentialsDir, "worker.crt"),
@@ -1824,7 +1864,7 @@ func runUpdate(ctx context.Context, args []string, input io.Reader, stdout, stde
 		fmt.Fprintln(stderr, "Error: stop the active worker process before updating.")
 		return 1
 	}
-	fmt.Fprintf(stdout, "Build Aeris %s and its matching WordPress templates from %s. Configuration, credentials and site data will be preserved.\n", tag, sourceRepository)
+	fmt.Fprintf(stdout, "Build Aeris %s and its matching environment templates from %s. Configuration, credentials and site data will be preserved.\n", tag, sourceRepository)
 	if !confirm(input, stdout, "Type 'update "+tag+"' to continue: ", "update "+tag) {
 		fmt.Fprintln(stderr, "Update cancelled.")
 		return 1
@@ -2099,13 +2139,9 @@ func buildTaggedRelease(ctx context.Context, root, tag string, config installati
 	if err := os.Chmod(binaryPath, 0755); err != nil {
 		return nil, fmt.Errorf("make update executable: %w", err)
 	}
-	templatePath := filepath.Join(source, "deploy", "wordpress")
-	if err := requireRegular(filepath.Join(templatePath, "compose.yaml"), false); err != nil {
-		return nil, fmt.Errorf("tagged source has incomplete WordPress templates: %w", err)
-	}
-	stagedTemplates := filepath.Join(work, "wordpress")
-	if err := copyTree(templatePath, stagedTemplates); err != nil {
-		return nil, fmt.Errorf("stage tagged WordPress templates: %w", err)
+	stagedTemplates := filepath.Join(work, "templates")
+	if err := copyTemplates(filepath.Join(source, "deploy"), stagedTemplates); err != nil {
+		return nil, fmt.Errorf("stage tagged environment templates: %w", err)
 	}
 	update, err := replaceInstallationArtifacts(root, work, binaryPath, stagedTemplates, config)
 	if err != nil {
@@ -2135,12 +2171,12 @@ type installationUpdate struct {
 
 func replaceInstallationArtifacts(root, workspace, stagedBinary, stagedTemplates string, config installationConfig) (*installationUpdate, error) {
 	targetBinary := filepath.Join(root, "aeris")
-	targetTemplates := filepath.Join(root, "deploy", "wordpress")
+	targetTemplates := installedTemplatesDir(root)
 	if err := requireRegular(targetBinary, true); err != nil {
 		return nil, fmt.Errorf("inspect installed executable: %w", err)
 	}
 	if err := applicationDirectory(targetTemplates); err != nil {
-		return nil, fmt.Errorf("inspect installed WordPress templates: %w", err)
+		return nil, fmt.Errorf("inspect installed environment templates: %w", err)
 	}
 	if err := requireRegular(filepath.Join(root, "config.json"), false); err != nil {
 		return nil, fmt.Errorf("inspect installation config: %w", err)
@@ -2149,7 +2185,7 @@ func replaceInstallationArtifacts(root, workspace, stagedBinary, stagedTemplates
 		return nil, fmt.Errorf("inspect staged executable: %w", err)
 	}
 	if err := applicationDirectory(stagedTemplates); err != nil {
-		return nil, fmt.Errorf("inspect staged WordPress templates: %w", err)
+		return nil, fmt.Errorf("inspect staged environment templates: %w", err)
 	}
 	if err := filepath.WalkDir(stagedTemplates, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -2164,11 +2200,11 @@ func replaceInstallationArtifacts(root, workspace, stagedBinary, stagedTemplates
 		}
 		return nil
 	}); err != nil {
-		return nil, fmt.Errorf("validate staged WordPress templates: %w", err)
+		return nil, fmt.Errorf("validate staged environment templates: %w", err)
 	}
 
 	oldBinary := filepath.Join(workspace, "previous-aeris")
-	oldTemplates := filepath.Join(workspace, "previous-wordpress")
+	oldTemplates := filepath.Join(workspace, "previous-templates")
 	oldConfig := filepath.Join(workspace, "previous-config.json")
 	configPath := filepath.Join(root, "config.json")
 	configData, err := os.ReadFile(configPath)
@@ -2208,7 +2244,7 @@ func replaceInstallationArtifacts(root, workspace, stagedBinary, stagedTemplates
 	}
 	movedBinary = true
 	if err := os.Rename(targetTemplates, oldTemplates); err != nil {
-		return rollback(fmt.Errorf("stage previous WordPress templates for rollback: %w", err))
+		return rollback(fmt.Errorf("stage previous environment templates for rollback: %w", err))
 	}
 	movedTemplates = true
 	if err := os.Rename(stagedBinary, targetBinary); err != nil {
@@ -2216,7 +2252,7 @@ func replaceInstallationArtifacts(root, workspace, stagedBinary, stagedTemplates
 	}
 	installedBinary = true
 	if err := os.Rename(stagedTemplates, targetTemplates); err != nil {
-		return rollback(fmt.Errorf("install updated WordPress templates: %w", err))
+		return rollback(fmt.Errorf("install updated environment templates: %w", err))
 	}
 	installedTemplates = true
 	if err := replaceInstallationConfig(root, config); err != nil {
@@ -2233,7 +2269,7 @@ func (update *installationUpdate) Rollback() error {
 		return errors.New("no installation update to roll back")
 	}
 	targetBinary := filepath.Join(update.root, "aeris")
-	targetTemplates := filepath.Join(update.root, "deploy", "wordpress")
+	targetTemplates := installedTemplatesDir(update.root)
 	var rollbackErr error
 	if err := os.RemoveAll(targetTemplates); err != nil {
 		rollbackErr = errors.Join(rollbackErr, err)
@@ -2347,7 +2383,7 @@ func runDecommission(ctx context.Context, args []string, input io.Reader, stdout
 		fmt.Fprintf(stderr, "Error reserving worker data during decommission: %v\n", err)
 		return 1
 	}
-	running, err := sites.InspectRunningManagedSitesLocked(ctx, config.DataDir, filepath.Join(paths.root, "deploy", "wordpress"), config.Engine, maintenanceLock)
+	running, err := sites.InspectRunningManagedSitesLocked(ctx, config.DataDir, installedTemplatesDir(paths.root), config.Engine, maintenanceLock)
 	if err != nil {
 		_ = maintenanceLock.Close()
 		fmt.Fprintf(stderr, "Error checking managed sites: %v\n", err)
@@ -2359,7 +2395,7 @@ func runDecommission(ctx context.Context, args []string, input io.Reader, stdout
 	for _, slug := range running {
 		fmt.Fprintf(stdout, "Managed site %s has running containers.\n", slug)
 	}
-	manager, err := sites.NewManagerWithWorkerDataLock(ctx, config.DataDir, filepath.Join(paths.root, "deploy", "wordpress"), config.Engine, maintenanceLock)
+	manager, err := sites.NewManagerWithWorkerDataLock(ctx, config.DataDir, installedTemplatesDir(paths.root), config.Engine, maintenanceLock)
 	if err != nil {
 		_ = maintenanceLock.Close()
 		fmt.Fprintf(stderr, "Error opening managed site records: %v\n", err)
@@ -2506,7 +2542,7 @@ func runUninstall(ctx context.Context, args []string, input io.Reader, stdout, s
 		return 1
 	}
 	defer maintenanceLock.Close()
-	running, err := sites.InspectRunningManagedSitesLocked(ctx, config.DataDir, filepath.Join(paths.root, "deploy", "wordpress"), config.Engine, maintenanceLock)
+	running, err := sites.InspectRunningManagedSitesLocked(ctx, config.DataDir, installedTemplatesDir(paths.root), config.Engine, maintenanceLock)
 	if err != nil {
 		fmt.Fprintf(stderr, "Error checking managed sites: %v\n", err)
 		return 1

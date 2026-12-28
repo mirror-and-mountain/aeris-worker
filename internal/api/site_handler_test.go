@@ -27,7 +27,7 @@ type hostingSizeSites struct {
 
 func (s *hostingSizeSites) UpdateHostingSize(slug, sizeID string, allocation sites.ResourceAllocation) (sites.Site, error) {
 	s.slug, s.sizeID, s.allocation = slug, sizeID, allocation
-	return sites.Site{Slug: slug, SizeID: sizeID, Resources: allocation}, nil
+	return sites.Site{Application: "meros", Slug: slug, SizeID: sizeID, Resources: allocation}, nil
 }
 
 func TestHostingSizeEndpointRequiresValidRequestAndAuthorization(t *testing.T) {
@@ -132,15 +132,15 @@ func (*fakeSites) CancelEnvironmentSync(_ string, id string, req sites.Environme
 
 func (s *fakeSites) Create(request sites.Request) (sites.Site, error) {
 	s.received = request
-	return sites.Site{Slug: request.Slug, Status: "provisioning"}, nil
+	return sites.Site{Application: "meros", Slug: request.Slug, Status: "provisioning"}, nil
 }
 
 func (*fakeSites) Get(slug string) (sites.Site, error) {
-	return sites.Site{Slug: slug, Status: "ready"}, nil
+	return sites.Site{Application: "meros", Slug: slug, Status: "ready"}, nil
 }
 
 func (*fakeSites) RefreshWordPressInformation(slug string) (sites.Site, error) {
-	return sites.Site{Slug: slug, Title: "WordPress title", Status: "ready"}, nil
+	return sites.Site{Application: "meros", Slug: slug, Title: "WordPress title", Status: "ready"}, nil
 }
 
 func (*fakeSites) CreateWordPressAdministrator(_ string, req sites.WordPressAdministratorRequest) error {
@@ -158,7 +158,7 @@ func (*fakeSites) List() ([]sites.Site, error) {
 }
 
 func (*fakeSites) Operate(slug, action string) (sites.Site, error) {
-	return sites.Site{Slug: slug, Status: action}, nil
+	return sites.Site{Application: "meros", Slug: slug, Status: action}, nil
 }
 
 func (*fakeSites) Purge(slug, confirmation string) error {
@@ -188,8 +188,8 @@ func (*fakeSites) ReleaseManagedIngress(_ string, _ string, confirmed bool) erro
 	return nil
 }
 
-func (*fakeSites) UpdateWordPressAddress(slug, _, newURL string) (sites.Site, error) {
-	return sites.Site{Slug: slug, URL: newURL}, nil
+func (*fakeSites) UpdateAddress(slug, _, newURL string) (sites.Site, error) {
+	return sites.Site{Application: "meros", Slug: slug, URL: newURL}, nil
 }
 
 func TestSiteCreationRequiresAuthenticationAndValidJSON(t *testing.T) {

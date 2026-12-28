@@ -31,17 +31,17 @@ func TestSameWorkerThemeCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	child := validRequest(t)
-	child.Slug, child.ThemeSource, child.SourceSiteSlug, child.Environment = "stage", "site", root.Slug, "development"
+	child.Slug, child.Source, child.SourceSiteSlug, child.Environment = "stage", "site", root.Slug, "development"
 	if _, err := m.Create(child); err != nil {
 		t.Fatal(err)
 	}
 	m.jobs.Wait()
 	for _, name := range []string{".env", ".git", "link"} {
-		if _, err := os.Lstat(filepath.Join(m.root, child.Slug, "seed-theme", name)); !errors.Is(err, os.ErrNotExist) {
+		if _, err := os.Lstat(filepath.Join(m.root, child.Slug, "setup-source", name)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("private or linked source copied: %s (%v)", name, err)
 		}
 	}
-	if data, err := os.ReadFile(filepath.Join(m.root, child.Slug, "seed-theme", "style.css")); err != nil || string(data) != "theme" {
+	if data, err := os.ReadFile(filepath.Join(m.root, child.Slug, "setup-source", "style.css")); err != nil || string(data) != "theme" {
 		t.Fatalf("theme copy = %q, %v", data, err)
 	}
 	if err := m.Purge(root.Slug, root.Slug); !errors.Is(err, ErrConflict) {

@@ -38,7 +38,7 @@ func (r *restoreRunner) Run(_ context.Context, _ string, args, env []string, out
 		return errors.New("secret command failure")
 	}
 	if contains(args, "ps") {
-		_, err := io.WriteString(output, `[{"Service":"wordpress","State":"exited"},{"Service":"mariadb","State":"exited"}]`)
+		_, err := io.WriteString(output, `[{"Service":"app","State":"exited"},{"Service":"database","State":"exited"}]`)
 		return err
 	}
 	return nil
@@ -104,7 +104,7 @@ func restoreArchiveWithRuntime(t *testing.T, slug, theme, env string, runtime *b
 		t.Fatal(err)
 	}
 	var result bytes.Buffer
-	manifest := backup.Manifest{Version: backup.FormatVersion, SiteSlug: slug, ThemeSlug: theme, Environment: env, URL: "https://source.example", TablePrefix: "custom_", CreatedAt: time.Now().UTC(), RuntimeRecorded: recorded, Runtime: runtime}
+	manifest := backup.Manifest{Application: "meros", Version: backup.FormatVersion, SiteSlug: slug, ThemeSlug: theme, Environment: env, URL: "https://source.example", TablePrefix: "custom_", CreatedAt: time.Now().UTC(), RuntimeRecorded: recorded, Runtime: runtime}
 	if err := backup.Write(&result, files, db, manifest); err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +121,7 @@ func restoreFixture(t *testing.T, runner *restoreRunner) (*Manager, []byte, Rest
 	if err := os.WriteFile(filepath.Join(files, ".env"), []byte("APP_KEY=old\nDESTINATION_SETTING=keep\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	rec := record{Site: Site{Slug: "example", ThemeSlug: "theme", Environment: "staging", URL: "https://destination.example", Status: "ready", Resources: DefaultAllocation("staging")}, Project: "aeris-example-012345abcdef", DBPassword: "destinationdb", RootPassword: "destinationroot"}
+	rec := record{Site: Site{Application: "meros", Slug: "example", ThemeSlug: "theme", Environment: "staging", URL: "https://destination.example", Status: "ready", Resources: DefaultAllocation("staging")}, Project: "aeris-example-012345abcdef", DBPassword: "destinationdb", RootPassword: "destinationroot"}
 	if err := m.writeRecord(rec); err != nil {
 		t.Fatal(err)
 	}
@@ -311,7 +311,7 @@ echo json_encode([AERIS_MANAGED, AERIS_ENVIRONMENT_TYPE, WP_DEBUG, getenv('AERIS
 	if err := os.WriteFile(probe, []byte(code), 0600); err != nil {
 		t.Fatal(err)
 	}
-	bootstrap, err := filepath.Abs("../../deploy/wordpress/managed-environment.php")
+	bootstrap, err := filepath.Abs("../../deploy/shared/managed-environment.php")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,7 +352,7 @@ func TestDemoPHPCountdownMetadata(t *testing.T) {
 	if err != nil {
 		t.Skip("PHP is required to exercise the runtime bootstrap")
 	}
-	bootstrap, err := filepath.Abs("../../deploy/wordpress/managed-environment.php")
+	bootstrap, err := filepath.Abs("../../deploy/shared/managed-environment.php")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -540,7 +540,7 @@ func TestRestoreCreatesCloneSiblingWithFreshIdentity(t *testing.T) {
 	digest := sha256.Sum256(bundle)
 	req.Size, req.SHA256 = int64(len(bundle)), hex.EncodeToString(digest[:])
 	allocation := DefaultAllocation("development")
-	req.Create = &RestoreCreate{ThemeSlug: "theme", Environment: "development", SourceSiteSlug: "example", Title: "Clone", Resources: &allocation}
+	req.Create = &RestoreCreate{Application: "meros", ThemeSlug: "theme", Environment: "development", SourceSiteSlug: "example", Title: "Clone", Resources: &allocation}
 	uploadFixture(t, m, bundle, req)
 	if _, err := m.StartRestore("example-prod", req); err != nil {
 		t.Fatal(err)
@@ -568,7 +568,7 @@ func TestRestoreCreatesCloneSiblingWithFreshIdentity(t *testing.T) {
 		t.Fatalf("duplicate environment accepted: %v", err)
 	}
 	stage := DefaultAllocation("staging")
-	other.Create = &RestoreCreate{ThemeSlug: "wrong-theme", Environment: "staging", SourceSiteSlug: "example", Title: "Other", Resources: &stage}
+	other.Create = &RestoreCreate{Application: "meros", ThemeSlug: "wrong-theme", Environment: "staging", SourceSiteSlug: "example", Title: "Other", Resources: &stage}
 	if _, err := m.StartRestore("other-stage", other); !errors.Is(err, ErrConflict) {
 		t.Fatalf("different theme accepted: %v", err)
 	}
@@ -591,7 +591,7 @@ func TestRestoreStoppedChildUnderStoppedRoot(t *testing.T) {
 	digest := sha256.Sum256(bundle)
 	req.Size, req.SHA256 = int64(len(bundle)), hex.EncodeToString(digest[:])
 	allocation := DefaultAllocation("development")
-	req.Create = &RestoreCreate{ThemeSlug: "theme", Environment: "development", SourceSiteSlug: root.Slug, Title: "Clone", Resources: &allocation, RestoreStopped: true}
+	req.Create = &RestoreCreate{Application: "meros", ThemeSlug: "theme", Environment: "development", SourceSiteSlug: root.Slug, Title: "Clone", Resources: &allocation, RestoreStopped: true}
 	uploadFixture(t, m, bundle, req)
 	if _, err := m.StartRestore("example-dev", req); err != nil {
 		t.Fatal(err)
@@ -619,7 +619,7 @@ func TestRestorePreservesSeparateManagedIngressHostname(t *testing.T) {
 	digest := sha256.Sum256(bundle)
 	req.Size, req.SHA256 = int64(len(bundle)), hex.EncodeToString(digest[:])
 	allocation := DefaultAllocation("development")
-	req.Create = &RestoreCreate{ThemeSlug: "theme", Environment: "development", SourceSiteSlug: "example",
+	req.Create = &RestoreCreate{Application: "meros", ThemeSlug: "theme", Environment: "development", SourceSiteSlug: "example",
 		Title: "Staging", PublicURL: "https://custom.example.test", ManagedIngress: true, ManagedIngressHostname: "vanity.example.test", Resources: &allocation}
 	uploadFixture(t, m, bundle, req)
 	if _, err := m.StartRestore("example-stage", req); err != nil {
@@ -637,9 +637,9 @@ func TestRestorePreservesSeparateManagedIngressHostname(t *testing.T) {
 		t.Fatalf("vanity ingress could not be released: %v", err)
 	}
 	for _, invalid := range []RestoreCreate{
-		{ThemeSlug: "theme", Environment: "development", Title: "Test", PublicURL: "https://custom.example.test", ManagedIngressHostname: "vanity.example.test"},
-		{ThemeSlug: "theme", Environment: "development", Title: "Test", PublicURL: "https://custom.example.test", ManagedIngress: true, ManagedIngressHostname: "https://vanity.example.test"},
-		{ThemeSlug: "theme", Environment: "development", Title: "Test", PublicURL: "https://custom.example.test", ManagedIngress: true, ManagedIngressHostname: "VANITY.example.test"},
+		{Application: "meros", ThemeSlug: "theme", Environment: "development", Title: "Test", PublicURL: "https://custom.example.test", ManagedIngressHostname: "vanity.example.test"},
+		{Application: "meros", ThemeSlug: "theme", Environment: "development", Title: "Test", PublicURL: "https://custom.example.test", ManagedIngress: true, ManagedIngressHostname: "https://vanity.example.test"},
+		{Application: "meros", ThemeSlug: "theme", Environment: "development", Title: "Test", PublicURL: "https://custom.example.test", ManagedIngress: true, ManagedIngressHostname: "VANITY.example.test"},
 	} {
 		if _, err := m.reserveRestoreSite("invalid", invalid, nil); !errors.Is(err, ErrInvalid) {
 			t.Fatalf("invalid managed ingress accepted: %#v %v", invalid, err)

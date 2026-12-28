@@ -26,13 +26,13 @@ type runtimeUpgradeRunner struct {
 func (r *runtimeUpgradeRunner) Run(_ context.Context, _ string, args, _ []string, out io.Writer) error {
 	command := strings.Join(args, " ")
 	r.commands = append(r.commands, command)
-	if contains(args, "build") && contains(args, "wordpress") {
+	if contains(args, "build") && contains(args, appService) {
 		if r.failRuntimeBuild {
 			return errors.New("runtime image build failed")
 		}
 		r.builtRuntime = true
 	}
-	if r.managedDNS && contains(args, "up") && contains(args, "--wait") && contains(args, "mariadb") && !r.builtRuntime {
+	if r.managedDNS && contains(args, "up") && contains(args, "--wait") && contains(args, databaseService) && !r.builtRuntime {
 		return errors.New("DNS proxy runtime image is unavailable")
 	}
 	if strings.Contains(command, "config get table_prefix") {
@@ -62,7 +62,7 @@ func (r *runtimeUpgradeRunner) RunSplit(_ context.Context, _ string, args, env [
 			mounts = append(mounts, map[string]any{"type": "bind", "source": filepath.Join(filepath.Dir(values["SITE_FILES_PATH"]), "dns.resolv.conf"), "target": "/etc/resolv.conf", "read_only": true})
 		}
 		return json.NewEncoder(out).Encode(map[string]any{"services": map[string]any{
-			"mariadb": map[string]any{"image": values["AERIS_MARIADB_IMAGE"], "volumes": mounts},
+			databaseService: map[string]any{"image": values["AERIS_DATABASE_IMAGE"], "volumes": mounts},
 		}})
 	}
 	_, err := io.WriteString(out, "CREATE TABLE custom_posts (id INT);")
@@ -98,7 +98,7 @@ func runtimeUpgradeFixture(t *testing.T, r *runtimeUpgradeRunner) (*Manager, rec
 	}
 	source, target := demoTestRuntime(t, m, "a"), demoTestRuntime(t, m, "c")
 	id := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
-	rec := record{Site: Site{Slug: "example", ThemeSlug: "theme", Environment: "production",
+	rec := record{Site: Site{Application: "meros", Slug: "example", ThemeSlug: "theme", Environment: "production",
 		URL: "https://example.test", Status: "operating", Resources: DefaultAllocation("production")},
 		Project: "aeris-example-012345abcdef", Runtime: &runtimeBinding{Release: source, SiteUID: "33", SiteGID: "33"},
 		RuntimeUpgradeID: id, Operation: "runtime-upgrade"}
@@ -152,7 +152,7 @@ func TestRuntimeUpgradeImportsIntoFreshDatabaseAndFencesFailures(t *testing.T) {
 			commands := strings.Join(runner.commands, "\n")
 			if spec.success {
 				if status.State != "succeeded" || current.RuntimeUpgradeID != "" || current.DatabaseDirectory != journal.DatabaseDirectory ||
-					!strings.Contains(runner.imported, "custom_posts") || !strings.Contains(commands, "up -d --wait mariadb") {
+					!strings.Contains(runner.imported, "custom_posts") || !strings.Contains(commands, "up -d --wait "+databaseService) {
 					t.Fatalf("upgrade did not finish: %+v %+v %s", status, current.Site, commands)
 				}
 			} else {
@@ -162,7 +162,7 @@ func TestRuntimeUpgradeImportsIntoFreshDatabaseAndFencesFailures(t *testing.T) {
 				if err := m.DeleteBackup(rec.Slug, journal.BackupID); !errors.Is(err, ErrConflict) {
 					t.Fatalf("safety backup was not retained: %v", err)
 				}
-				if (spec.badMount || spec.failBuild) && strings.Contains(commands, "up -d --wait mariadb") {
+				if (spec.badMount || spec.failBuild) && strings.Contains(commands, "up -d --wait "+databaseService) {
 					t.Fatal("database started before its mount and runtime image were ready")
 				}
 			}
@@ -217,7 +217,7 @@ func TestRuntimeUpgradeRecoveryBuildFailureKeepsFence(t *testing.T) {
 	status, err := m.RuntimeUpgrade(rec.Slug, j.OperationID)
 	current, readErr := m.readRecord(rec.Slug)
 	if err != nil || readErr != nil || status.State != "failed" || current.RuntimeUpgradeID != j.OperationID ||
-		current.Status != "failed" || runner.imported != "" || strings.Contains(strings.Join(runner.commands, "\n"), "up -d --wait mariadb") {
+		current.Status != "failed" || runner.imported != "" || strings.Contains(strings.Join(runner.commands, "\n"), "up -d --wait "+databaseService) {
 		t.Fatalf("recovery build failure was not fenced: %+v %+v %v %v", status, current.Site, err, readErr)
 	}
 }
@@ -360,7 +360,7 @@ func TestRuntimeUpgradeStartupAndRecoveryWithDamagedTargetSnapshot(t *testing.T)
 	runner := &runtimeUpgradeRunner{failImport: true}
 	m, rec, j := runtimeUpgradeFixture(t, runner)
 	m.runRuntimeUpgrade(context.Background(), rec, j)
-	template := filepath.Join(runtimerelease.TemplatesPath(m.root, j.Target), "compose.yaml")
+	template := filepath.Join(runtimerelease.TemplatesPath(m.root, j.Target, "meros"), "compose.yaml")
 	if err := os.WriteFile(template, []byte("damaged"), 0600); err != nil {
 		t.Fatal(err)
 	}

@@ -1,0 +1,4 @@
+services:
+  test-db:
+    environment:
+      MARIADB_DATABASE: meros_tests

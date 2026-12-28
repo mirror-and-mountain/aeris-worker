@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/mirror-and-mountain/aeris-worker/internal/apps"
 	"github.com/mirror-and-mountain/aeris-worker/internal/backup"
 )
 
@@ -325,7 +326,7 @@ func (m *Manager) backupPhase(ctx context.Context, op *BackupStatus, phase strin
 func (m *Manager) runBackup(ctx context.Context, rec record, op BackupStatus, wasStopped bool) {
 	var err error
 	if wasStopped {
-		err = m.runLifecycleContext(ctx, rec, []string{"up", "-d", "--wait", "mariadb"})
+		err = m.runLifecycleContext(ctx, rec, []string{"up", "-d", "--wait", databaseService})
 	}
 	if err == nil {
 		err = m.createBackup(ctx, rec, &op, wasStopped)
@@ -445,20 +446,12 @@ func (m *Manager) createBackup(ctx context.Context, rec record, op *BackupStatus
 	if err := m.backupPhase(ctx, op, "preparing"); err != nil {
 		return err
 	}
-	prefix := &boundedOutput{limit: 1024}
-	if wasStopped {
-		args := m.siteComposeArgs(rec, "run", "--rm", "--no-deps", "-T", "--entrypoint", "wp", "wordpress", "--path=/var/www/html/public", "--skip-plugins", "--skip-themes", "config", "get", "table_prefix", "--type=variable")
-		if err := m.runner.Run(ctx, m.engine, args, m.environment(rec, Request{}), prefix); err != nil {
-			return fmt.Errorf("read stopped site configuration: %w", err)
-		}
-	} else {
-		if err := m.runAddressWPContext(ctx, rec, []string{"config", "get", "table_prefix", "--type=variable"}, prefix); err != nil {
+	tablePrefix := ""
+	if apps.Supports(rec.Application, apps.WordPressCLI) {
+		var err error
+		if tablePrefix, err = m.backupTablePrefix(ctx, rec, wasStopped); err != nil {
 			return err
 		}
-	}
-	tablePrefix := strings.TrimSpace(prefix.buffer.String())
-	if tablePrefix == "" || strings.Trim(tablePrefix, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != "" {
-		return errors.New("invalid WordPress database table prefix")
 	}
 	if err := m.backupPhase(ctx, op, "pausing"); err != nil {
 		return err
@@ -513,7 +506,7 @@ func (m *Manager) createBackup(ctx context.Context, rec record, op *BackupStatus
 		return errors.Join(err, db.Close())
 	}
 	script := `export MYSQL_PWD="$MARIADB_PASSWORD"; exec mariadb-dump --skip-ssl --host=127.0.0.1 --user="$MARIADB_USER" --single-transaction --routines --triggers --events -- "$MARIADB_DATABASE"`
-	args := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.yaml"), "exec", "-T", "mariadb", "sh", "-c", script}
+	args := append(m.composeArgs(rec, "compose.yaml"), "exec", "-T", databaseService, "sh", "-c", script)
 	runErr := m.runner.(splitRunner).RunSplit(ctx, m.engine, args, m.environment(rec, Request{}), db, log)
 	closeErr := errors.Join(db.Close(), log.Close())
 	if err := errors.Join(runErr, closeErr); err != nil {
@@ -535,7 +528,7 @@ func (m *Manager) createBackup(ctx context.Context, rec record, op *BackupStatus
 	if theme == "" {
 		theme = rec.Slug
 	}
-	manifest := backup.Manifest{Version: backup.FormatVersion, SiteSlug: rec.Slug, ThemeSlug: theme, Environment: env, URL: rec.URL, TablePrefix: tablePrefix, CreatedAt: time.Now().UTC(), RuntimeRecorded: true}
+	manifest := backup.Manifest{Version: backup.FormatVersion, SiteSlug: rec.Slug, Application: rec.Application, ThemeSlug: theme, Environment: env, URL: rec.URL, TablePrefix: tablePrefix, CreatedAt: time.Now().UTC(), RuntimeRecorded: true}
 	if rec.Runtime != nil {
 		manifest.Runtime = &backup.Runtime{Release: rec.Runtime.Release, SiteUID: rec.Runtime.SiteUID, SiteGID: rec.Runtime.SiteGID}
 	}
@@ -548,4 +541,24 @@ func (m *Manager) createBackup(ctx context.Context, rec record, op *BackupStatus
 	}
 	op.Size, op.SHA256 = info.Size(), hex.EncodeToString(hash.Sum(nil))
 	return m.backupPhase(ctx, op, "resuming")
+}
+
+// backupTablePrefix reads the WordPress table prefix recorded in backup manifests.
+func (m *Manager) backupTablePrefix(ctx context.Context, rec record, wasStopped bool) (string, error) {
+	prefix := &boundedOutput{limit: 1024}
+	if wasStopped {
+		args := m.siteComposeArgs(rec, "run", "--rm", "--no-deps", "-T", "--entrypoint", "wp", appService, "--path=/var/www/html/public", "--skip-plugins", "--skip-themes", "config", "get", "table_prefix", "--type=variable")
+		if err := m.runner.Run(ctx, m.engine, args, m.environment(rec, Request{}), prefix); err != nil {
+			return "", fmt.Errorf("read stopped site configuration: %w", err)
+		}
+	} else {
+		if err := m.runAddressWPContext(ctx, rec, []string{"config", "get", "table_prefix", "--type=variable"}, prefix); err != nil {
+			return "", err
+		}
+	}
+	tablePrefix := strings.TrimSpace(prefix.buffer.String())
+	if tablePrefix == "" || strings.Trim(tablePrefix, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != "" {
+		return "", errors.New("invalid WordPress database table prefix")
+	}
+	return tablePrefix, nil
 }

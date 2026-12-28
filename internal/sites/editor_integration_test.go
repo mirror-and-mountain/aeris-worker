@@ -73,7 +73,7 @@ func TestEditorDockerTransport(t *testing.T) {
 	}
 	defer os.RemoveAll(dir)
 	root, _ := filepath.Abs(filepath.Join(dir, "worker"))
-	templates, _ := filepath.Abs("../../deploy/wordpress")
+	templates, _ := filepath.Abs("../../deploy")
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
 	defer cancel()
 	suffix, err := randomHex(6)
@@ -89,7 +89,7 @@ func TestEditorDockerTransport(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	rec := record{Site: Site{Slug: "editor-check", ThemeSlug: "fixture-theme", Environment: "development", Status: "ready", Resources: DefaultAllocation("development")},
+	rec := record{Site: Site{Application: "meros", Slug: "editor-check", ThemeSlug: "fixture-theme", Environment: "development", Status: "ready", Resources: DefaultAllocation("development")},
 		Project: "aeris-editor-check-" + suffix}
 	m.hostBudget, _ = rec.Resources.total(rec.Environment)
 	rec.DBPassword, rec.RootPassword = "disposable-database-password", "disposable-root-password"
@@ -191,7 +191,7 @@ if (result.status !== 0 || result.stdout !== "terminal-ready") {
 	if !strings.Contains(extensions.String(), "mirror-and-mountain.aeris-editor-idle") {
 		t.Fatalf("browser editor did not discover idle warning extension: %s", extensions.String())
 	}
-	writeScript := `printf 'edited-through-editor\n' > "$EDITOR_THEME_PATH/fixture.txt"; printf 'site-edited-through-editor\n' > /var/www/html/site-fixture.txt; printf 'persisted-browser-home\n' > "$HOME/editor-home-fixture"`
+	writeScript := `printf 'edited-through-editor\n' > "$EDITOR_WORKSPACE_PATH/fixture.txt"; printf 'site-edited-through-editor\n' > /var/www/html/site-fixture.txt; printf 'persisted-browser-home\n' > "$HOME/editor-home-fixture"`
 	if err := m.runEditor(ctx, latest, []string{"exec", "-T", "--user", "www-data", "editor", "sh", "-c", writeScript}, io.Discard); err != nil {
 		t.Fatalf("edit live theme as nonroot editor user: %v", err)
 	}

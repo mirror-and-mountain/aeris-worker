@@ -8,13 +8,18 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/mirror-and-mountain/aeris-worker/internal/apps"
 )
 
 type splitRunner interface {
 	RunSplit(context.Context, string, []string, []string, io.Writer, io.Writer) error
 }
 
-func (m *Manager) UpdateWordPressAddress(slug, expectedCurrentURL, newURL string) (Site, error) {
+// UpdateAddress moves a ready site to a new public origin. WordPress sites
+// rewrite stored URLs; other apps read the origin from the container
+// environment, so their runtime is recreated instead.
+func (m *Manager) UpdateAddress(slug, expectedCurrentURL, newURL string) (Site, error) {
 	if !validPublicURL(newURL) || expectedCurrentURL == "" {
 		return Site{}, fmt.Errorf("%w: a public HTTPS origin and worker public URL opt-in are required", ErrInvalid)
 	}
@@ -32,6 +37,9 @@ func (m *Manager) UpdateWordPressAddress(slug, expectedCurrentURL, newURL string
 	}
 	if rec.URL != expectedCurrentURL && !(rec.URL == newURL && rec.PreviousURL == expectedCurrentURL) {
 		return Site{}, fmt.Errorf("%w: site URL no longer matches expected_url", ErrConflict)
+	}
+	if !apps.Supports(rec.Application, apps.WordPressCLI) {
+		return m.updateEnvironmentAddressLocked(rec, newURL)
 	}
 	home, err := m.readWPOption(rec, "home")
 	if err != nil {
@@ -71,7 +79,7 @@ func (m *Manager) UpdateWordPressAddress(slug, expectedCurrentURL, newURL string
 	}
 	if strings.HasPrefix(oldURL, "http://") {
 		code := `$p="/var/www/html/public/wp-config.php"; $s=file_get_contents($p); if ($s===false || !str_starts_with($s,"<?php")) exit(1); $m='$_SERVER["HTTPS"] = "on";'; if (!str_contains($s,$m)) { $s="<?php\n".$m."\n".substr($s,5); if (file_put_contents($p,$s,LOCK_EX)!==strlen($s)) exit(1); }`
-		args := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.yaml"), "exec", "-T", "wordpress", "php", "-r", code}
+		args := append(m.composeArgs(rec, "compose.yaml"), "exec", "-T", appService, "php", "-r", code)
 		if err := m.runner.Run(m.ctx, m.engine, args, m.environment(rec, Request{}), io.Discard); err != nil {
 			return Site{}, m.addressFailure(rec, err)
 		}
@@ -101,6 +109,43 @@ func (m *Manager) UpdateWordPressAddress(slug, expectedCurrentURL, newURL string
 	return m.siteWithReservationLocked(rec)
 }
 
+// updateEnvironmentAddressLocked moves an app that reads its origin from
+// SITE_URL by recording the new URL and recreating the containers that use it.
+// The caller must hold m.mu.
+func (m *Manager) updateEnvironmentAddressLocked(rec record, newURL string) (Site, error) {
+	if rec.URL == newURL {
+		return m.siteWithReservationLocked(rec)
+	}
+	if rec.ManagedIngress && rec.ManagedIngressHostname == "" {
+		hostname, err := managedIngressHostname(rec)
+		if err != nil {
+			return Site{}, fmt.Errorf("%w: cannot determine the managed ingress hostname", ErrConflict)
+		}
+		rec.ManagedIngressHostname = hostname
+	}
+	rec.URL, rec.PreviousURL = newURL, rec.URL
+	rec.Status, rec.Operation, rec.Error = "operating", "address", ""
+	if err := m.writeRecord(rec); err != nil {
+		return Site{}, err
+	}
+	if err := m.runLifecycle(rec, runtimeServices(rec, "up", "-d", "--no-deps")); err != nil {
+		return Site{}, m.addressFailure(rec, err)
+	}
+	if err := m.checkReady(m.ctx, rec); err != nil {
+		return Site{}, m.addressFailure(rec, err)
+	}
+	if rec.SSH.State == "enabled" {
+		if err := m.startSSHContext(m.ctx, rec); err != nil {
+			return Site{}, m.addressFailure(rec, err)
+		}
+	}
+	rec.Status, rec.Operation = "ready", ""
+	if err := m.writeRecord(rec); err != nil {
+		return Site{}, errors.Join(ErrAddressPartial, err)
+	}
+	return m.siteWithReservationLocked(rec)
+}
+
 func (m *Manager) readWPOption(rec record, option string) (string, error) {
 	output := &boundedOutput{limit: 4096}
 	if err := m.runAddressWP(rec, []string{"option", "get", option}, output); err != nil {
@@ -114,7 +159,7 @@ func (m *Manager) runAddressWP(rec record, command []string, output io.Writer) e
 }
 
 func (m *Manager) runAddressWPContext(ctx context.Context, rec record, command []string, output io.Writer) error {
-	args := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.yaml"), "exec", "-T", "wordpress", "wp", "--path=/var/www/html/public", "--skip-plugins", "--skip-themes"}
+	args := append(m.composeArgs(rec, "compose.yaml"), "exec", "-T", appService, "wp", "--path=/var/www/html/public", "--skip-plugins", "--skip-themes")
 	args = append(args, command...)
 	if err := m.runner.Run(ctx, m.engine, args, m.environment(rec, Request{}), output); err != nil {
 		return fmt.Errorf("WordPress address command failed: %w", err)
@@ -145,7 +190,7 @@ func (m *Manager) backupAddressDatabase(rec record) error {
 		return err
 	}
 	script := `export MYSQL_PWD="$MARIADB_PASSWORD"; exec mariadb-dump --skip-ssl --host=127.0.0.1 --user="$MARIADB_USER" --single-transaction --routines --triggers -- "$MARIADB_DATABASE"`
-	args := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.yaml"), "exec", "-T", "mariadb", "sh", "-c", script}
+	args := append(m.composeArgs(rec, "compose.yaml"), "exec", "-T", databaseService, "sh", "-c", script)
 	runErr := runner.RunSplit(m.ctx, m.engine, args, m.environment(rec, Request{}), backup, log)
 	info, statErr := backup.Stat()
 	if statErr == nil && info.Size() == 0 {
@@ -176,7 +221,7 @@ func (m *Manager) backupAddressConfig(rec record) error {
 		backup.Close()
 		return err
 	}
-	args := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.yaml"), "exec", "-T", "wordpress", "cat", "/var/www/html/public/wp-config.php"}
+	args := append(m.composeArgs(rec, "compose.yaml"), "exec", "-T", appService, "cat", "/var/www/html/public/wp-config.php")
 	runErr := runner.RunSplit(m.ctx, m.engine, args, m.environment(rec, Request{}), backup, log)
 	syncErr := backup.Sync()
 	closeErr := backup.Close()

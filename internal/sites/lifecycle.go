@@ -12,6 +12,9 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/mirror-and-mountain/aeris-worker/internal/apps"
+	"github.com/mirror-and-mountain/aeris-worker/internal/stack"
 )
 
 // Operate starts, stops or removes a site's containers without deleting its data.
@@ -367,9 +370,9 @@ func (m *Manager) runLifecycle(rec record, operation []string) error {
 }
 
 func runtimeServices(rec record, args ...string) []string {
-	args = append(args, "wordpress")
+	args = append(args, appService)
 	if rec.Environment == "" || rec.Environment == "development" {
-		args = append(args, "test-db")
+		args = append(args, testDatabaseService)
 	}
 	return args
 }
@@ -382,10 +385,7 @@ func (m *Manager) runLifecycleContext(ctx context.Context, rec record, operation
 	if err != nil {
 		return fmt.Errorf("open lifecycle log: %w", err)
 	}
-	args := []string{"compose", "-p", rec.Project, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.yaml"), "-f", filepath.Join(m.runtimeTemplates(rec), "compose.dev.yaml")}
-	if rec.SyncNetwork != "" {
-		args = append(args, "-f", filepath.Join(m.runtimeTemplates(rec), "compose.sync.yaml"))
-	}
+	args := m.composeArgs(rec, siteLayers(rec)...)
 	args = append(args, operation...)
 	runErr := m.runner.Run(ctx, m.engine, args, m.environment(rec, Request{}), output)
 	closeErr := output.Close()
@@ -538,7 +538,7 @@ func ValidateWorkerDataDirectory(root string) error {
 			}
 			continue
 		}
-		if entry.Name() == ".restores" || entry.Name() == ".emergency-intents" || entry.Name() == ".runtime-releases" {
+		if entry.Name() == ".restores" || entry.Name() == ".emergency-intents" || entry.Name() == ".runtime-releases" || entry.Name() == stack.AssembledDir {
 			if !entryInfo.IsDir() || entryInfo.Mode()&os.ModeSymlink != 0 || entryInfo.Mode().Perm()&0077 != 0 {
 				return errors.New("worker state directory must be private and real")
 			}
@@ -574,10 +574,11 @@ func ValidateWorkerDataDirectory(root string) error {
 }
 
 // InspectRunningManagedSitesLocked requires a lock from AcquireWorkerDataLock
-// and keeps it held across all read-only Compose inspections.
+// and keeps it held while it refreshes the assembled environment templates and
+// runs read-only Compose inspections.
 func InspectRunningManagedSitesLocked(ctx context.Context, root, templates, engine string, lock *WorkerDataLock) ([]string, error) {
 	if root == "" || templates == "" || (engine != "podman" && engine != "docker") {
-		return nil, errors.New("set AERIS_DATA_DIR, AERIS_COMPOSE_DIR and a supported AERIS_CONTAINER_ENGINE")
+		return nil, errors.New("set AERIS_DATA_DIR, AERIS_TEMPLATES_DIR and a supported AERIS_CONTAINER_ENGINE")
 	}
 	root, err := filepath.Abs(root)
 	if err != nil {
@@ -595,6 +596,9 @@ func InspectRunningManagedSitesLocked(ctx context.Context, root, templates, engi
 	}
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 {
 		return nil, errors.New("data directory must be a private real directory")
+	}
+	if err := stack.Prepare(templates, root); err != nil {
+		return nil, fmt.Errorf("prepare environment templates: %w", err)
 	}
 	entries, err := os.ReadDir(root)
 	if err != nil {
@@ -632,10 +636,10 @@ func InspectRunningManagedSitesLocked(ctx context.Context, root, templates, engi
 		if rec.SyncNetwork != "" && !ownedSyncNetwork(rec.SyncNetwork, rec.Project, rec.SyncAlias) {
 			return nil, fmt.Errorf("site %s has invalid sync network metadata", entry.Name())
 		}
-		args := []string{"compose", "-p", rec.Project, "-f", filepath.Join(templates, "compose.yaml"), "-f", filepath.Join(templates, "compose.dev.yaml")}
-		if rec.SyncNetwork != "" {
-			args = append(args, "-f", filepath.Join(templates, "compose.sync.yaml"))
+		if _, ok := apps.Lookup(rec.Application); !ok {
+			return nil, fmt.Errorf("site %s has an unknown application", entry.Name())
 		}
+		args := append([]string{"compose", "-p", rec.Project}, stack.ComposeFiles(stack.Dir(root, rec.Application), rec.Application, siteLayers(rec)...)...)
 		args = append(args, "ps", "-q", "--status", "running")
 		var output bytes.Buffer
 		envManager := &Manager{root: root, siteUID: "33", siteGID: "33"}

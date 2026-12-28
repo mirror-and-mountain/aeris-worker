@@ -12,23 +12,18 @@ import (
 	"io"
 	"path"
 	"strings"
+
+	"github.com/mirror-and-mountain/aeris-worker/internal/stack"
 )
 
 const maxArchiveSize = 32 << 20
 const maxBundleSize = 8 << 20
 
-var requiredTemplates = []string{"Dockerfile", "compose.yaml", "compose.dev.yaml", "compose.setup.yaml",
-	"compose.ssh.yaml", "compose.editor.yaml", "compose.sync.yaml", "compose.seed.yaml", "compose.ssh.sync.yaml",
-	"compose.dns.yaml", "compose.dns.base.yaml", "compose.dns.dev.yaml", "compose.dns.setup.yaml",
-	"compose.dns.ssh.yaml", "compose.dns.editor.yaml"}
-
 // File is one retained regular template file from a release image.
-type File struct {
-	Data []byte
-	Mode int64
-}
+type File = stack.File
 
-// Bundle contains a validated release manifest and its associated templates.
+// Bundle contains a validated release manifest and its source-layout templates
+// (shared/ and apps/<id>/, as in the worker repository's deploy directory).
 type Bundle struct {
 	Manifest  Manifest
 	Templates map[string]File
@@ -204,9 +199,16 @@ func validateBundle(bundle Bundle) error {
 			}
 		}
 	}
-	for _, name := range requiredTemplates {
-		if _, ok := bundle.Templates[name]; !ok {
-			return fmt.Errorf("runtime bundle is missing %s", name)
+	if err := stack.Validate(bundle.Templates); err != nil {
+		return fmt.Errorf("runtime bundle templates are invalid: %w", err)
+	}
+	present := stack.Apps(bundle.Templates)
+	if len(present) != len(bundle.Manifest.Applications) {
+		return errors.New("runtime bundle templates do not match its applications")
+	}
+	for _, id := range present {
+		if _, ok := bundle.Manifest.Applications[id]; !ok {
+			return fmt.Errorf("runtime bundle has templates for undeclared application %s", id)
 		}
 	}
 	return nil

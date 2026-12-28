@@ -26,7 +26,7 @@ func TestDockerNativeEnvironmentSyncSmoke(t *testing.T) {
 		t.Setenv("AERIS_SITE_ID_START", "540300")
 		t.Setenv("AERIS_SITE_ID_END", "540301")
 	}
-	templates, err := filepath.Abs("../../deploy/wordpress")
+	templates, err := filepath.Abs("../../deploy")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +114,7 @@ func TestDockerNativeEnvironmentSyncSmoke(t *testing.T) {
 			t.Fatal(err)
 		}
 		rec := record{
-			Site:    Site{Slug: spec.slug, ThemeSlug: "theme", Environment: spec.environment, SourceSiteSlug: spec.parent, URL: spec.siteURL, Status: "ready", Resources: DefaultAllocation(spec.environment)},
+			Site:    Site{Application: "meros", Slug: spec.slug, ThemeSlug: "theme", Environment: spec.environment, SourceSiteSlug: spec.parent, URL: spec.siteURL, Status: "ready", Resources: DefaultAllocation(spec.environment)},
 			Project: "aeris-" + spec.slug + "-" + suffix, DBPassword: "disposable-db-password", RootPassword: "disposable-root-password",
 		}
 		if identityMode {
@@ -139,7 +139,7 @@ func TestDockerNativeEnvironmentSyncSmoke(t *testing.T) {
 				t.Fatalf("prepare identity-owned site files: %v", err)
 			}
 		}
-		if err := m.runLifecycle(rec, []string{"up", "-d", "--wait", "mariadb", "wordpress"}); err != nil {
+		if err := m.runLifecycle(rec, []string{"up", "-d", "--wait", databaseService, appService}); err != nil {
 			t.Fatalf("start disposable database and WordPress services: %v", err)
 		}
 		script := `set -eu
@@ -147,18 +147,18 @@ wp core download --path=/var/www/html/public --quiet
 wp config create --path=/var/www/html/public --dbname=wordpress --dbuser=wordpress --dbpass=disposable-db-password --dbhost=mariadb --quiet
 wp core install --path=/var/www/html/public --url="$1" --title=Smoke --admin_user=smoke --admin_email=smoke@example.test --admin_password=disposable-admin-password --skip-email --quiet
 `
-		args := m.siteComposeArgs(rec, "exec", "-T", "wordpress", "sh", "-c", script, "native-sync-install", rec.URL)
+		args := m.siteComposeArgs(rec, "exec", "-T", appService, "sh", "-c", script, "native-sync-install", rec.URL)
 		var output strings.Builder
 		if err := m.runner.Run(ctx, m.engine, args, m.environment(rec, Request{}), &output); err != nil {
 			t.Fatalf("install disposable WordPress site: %v: %s", err, output.String())
 		}
-		args = m.siteComposeArgs(rec, "exec", "-T", "wordpress", "sh", "-c", "test ! -e /run/meros-sync/id")
+		args = m.siteComposeArgs(rec, "exec", "-T", appService, "sh", "-c", "test ! -e /run/meros-sync/id")
 		if err := m.runner.Run(ctx, m.engine, args, m.environment(rec, Request{}), nil); err != nil {
 			t.Fatalf("unexpected sync identity in %s: %v", rec.Slug, err)
 		}
 	}
 	source := records[1]
-	sourceArgs := m.siteComposeArgs(source, "exec", "-T", "wordpress", "wp", "--path=/var/www/html/public", "eval",
+	sourceArgs := m.siteComposeArgs(source, "exec", "-T", appService, "wp", "--path=/var/www/html/public", "eval",
 		`update_option("sync_serialized", ["url" => "http://smoke-stage.example.test"]);`)
 	if err := m.runner.Run(ctx, m.engine, sourceArgs, m.environment(source, Request{}), nil); err != nil {
 		t.Fatalf("seed serialized source option: %v", err)
@@ -181,13 +181,13 @@ wp core install --path=/var/www/html/public --url="$1" --title=Smoke --admin_use
 		if err != nil || current.SyncNetwork != "" {
 			t.Fatalf("unexpected sync network in %s: %q %v", rec.Slug, current.SyncNetwork, err)
 		}
-		args := m.siteComposeArgs(current, "exec", "-T", "wordpress", "sh", "-c", "test ! -e /run/meros-sync/id")
+		args := m.siteComposeArgs(current, "exec", "-T", appService, "sh", "-c", "test ! -e /run/meros-sync/id")
 		if err := m.runner.Run(ctx, m.engine, args, m.environment(current, Request{}), nil); err != nil {
 			t.Fatalf("sync provisioned an identity in %s: %v", rec.Slug, err)
 		}
 	}
 	target := records[0]
-	args := m.siteComposeArgs(target, "exec", "-T", "wordpress", "wp", "--path=/var/www/html/public", "option", "get", "sync_serialized", "--format=json")
+	args := m.siteComposeArgs(target, "exec", "-T", appService, "wp", "--path=/var/www/html/public", "option", "get", "sync_serialized", "--format=json")
 	var output strings.Builder
 	if err := m.runner.Run(ctx, m.engine, args, m.environment(target, Request{}), &output); err != nil {
 		t.Fatalf("read destination serialized option: %v", err)
@@ -198,7 +198,7 @@ wp core install --path=/var/www/html/public --url="$1" --title=Smoke --admin_use
 	}
 	wp := func(rec record, arguments ...string) string {
 		t.Helper()
-		base := []string{"exec", "-T", "wordpress", "wp", "--path=/var/www/html/public"}
+		base := []string{"exec", "-T", appService, "wp", "--path=/var/www/html/public"}
 		var result strings.Builder
 		if err := m.runner.Run(ctx, m.engine, m.siteComposeArgs(rec, append(base, arguments...)...), m.environment(rec, Request{}), &result); err != nil {
 			t.Fatalf("run disposable WordPress command: %v: %s", err, result.String())

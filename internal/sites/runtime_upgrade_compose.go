@@ -33,7 +33,7 @@ func (m *Manager) verifyUpgradeCompose(ctx context.Context, rec record) error {
 	if err := json.Unmarshal(output.buffer.Bytes(), &config); err != nil {
 		return errors.New("runtime upgrade Compose configuration is invalid")
 	}
-	database, exists := config.Services["mariadb"]
+	database, exists := config.Services[databaseService]
 	if !exists || database.Image != rec.Runtime.Release.Manifest.Images["mariadb"] {
 		return errors.New("runtime upgrade Compose configuration selects a different MariaDB image")
 	}

@@ -19,7 +19,7 @@ func TestDockerDistributedEnvironmentSyncSmoke(t *testing.T) {
 	t.Setenv("AERIS_SITE_GID", "33")
 	t.Setenv("AERIS_HOST_CPU_MILLIS", "6500")
 	t.Setenv("AERIS_HOST_MEMORY_MB", "6500")
-	templates, err := filepath.Abs("../../deploy/wordpress")
+	templates, err := filepath.Abs("../../deploy")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,7 +73,7 @@ func TestDockerDistributedEnvironmentSyncSmoke(t *testing.T) {
 			t.Fatal(err)
 		}
 		rec := record{
-			Site: Site{Slug: spec.slug, ThemeSlug: "theme", Environment: spec.environment, Status: "ready",
+			Site: Site{Application: "meros", Slug: spec.slug, ThemeSlug: "theme", Environment: spec.environment, Status: "ready",
 				URL: "http://" + spec.slug + ".example.test", Resources: DefaultAllocation(spec.environment)},
 			Project: "aeris-" + spec.slug + "-" + suffix, DBPassword: "disposable-db-password", RootPassword: "disposable-root-password",
 		}
@@ -91,7 +91,7 @@ func TestDockerDistributedEnvironmentSyncSmoke(t *testing.T) {
 			t.Fatal(err)
 		}
 		endpoints = append(endpoints, endpoint{m, rec})
-		if err := m.runLifecycle(rec, []string{"up", "-d", "--wait", "mariadb", "wordpress"}); err != nil {
+		if err := m.runLifecycle(rec, []string{"up", "-d", "--wait", databaseService, appService}); err != nil {
 			log, _ := os.ReadFile(filepath.Join(m.root, rec.Slug, "lifecycle.log"))
 			t.Fatalf("start disposable services: %v\n%s", err, log)
 		}
@@ -101,7 +101,7 @@ wp config create --path=/var/www/html/public --dbname=wordpress --dbuser=wordpre
 wp core install --path=/var/www/html/public --url="$1" --title=Smoke --admin_user=smoke --admin_email=smoke@example.test --admin_password=disposable-admin-password --skip-email --quiet
 `
 		var output strings.Builder
-		if err := m.runner.Run(ctx, m.engine, m.siteComposeArgs(rec, "exec", "-T", "wordpress", "sh", "-c", script, "distributed-sync-install", rec.URL), m.environment(rec, Request{}), &output); err != nil {
+		if err := m.runner.Run(ctx, m.engine, m.siteComposeArgs(rec, "exec", "-T", appService, "sh", "-c", script, "distributed-sync-install", rec.URL), m.environment(rec, Request{}), &output); err != nil {
 			t.Fatalf("install disposable WordPress site: %v: %s", err, output.String())
 		}
 		theme := filepath.Join(public, "wp-content", "themes", "theme")
@@ -115,7 +115,7 @@ wp core install --path=/var/www/html/public --url="$1" --title=Smoke --admin_use
 	source, destination := endpoints[0], endpoints[1]
 	wp := func(ep endpoint, arguments ...string) string {
 		t.Helper()
-		args := append([]string{"exec", "-T", "wordpress", "wp", "--path=/var/www/html/public"}, arguments...)
+		args := append([]string{"exec", "-T", appService, "wp", "--path=/var/www/html/public"}, arguments...)
 		var output strings.Builder
 		if err := ep.manager.runner.Run(ctx, ep.manager.engine, ep.manager.siteComposeArgs(ep.rec, args...), ep.manager.environment(ep.rec, Request{}), &output); err != nil {
 			t.Fatalf("run disposable WordPress command: %v: %s", err, output.String())

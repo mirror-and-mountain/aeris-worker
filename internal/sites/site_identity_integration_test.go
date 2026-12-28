@@ -68,7 +68,7 @@ func TestDockerIdentityCreateSmoke(t *testing.T) {
 	workspace := t.TempDir()
 	dockerfile := filepath.Join(workspace, "Dockerfile")
 	setup := "USER root\nARG WWW_UID\nARG WWW_GID\nRUN docker-php-serversideup-set-id www-data ${WWW_UID}:${WWW_GID} && docker-php-serversideup-set-file-permissions --owner ${WWW_UID}:${WWW_GID}\nUSER www-data\n"
-	content := fmt.Sprintf("FROM %s AS runtime\n%sFROM %s AS development-tools\n%sFROM development-tools AS setup\nCOPY --chown=www-data:www-data --chmod=755 setup.sh /usr/local/bin/aeris-site-setup\nWORKDIR /var/www/html\nENTRYPOINT [\"sh\", \"/usr/local/bin/aeris-site-setup\"]\n", runtimeBase, setup, devBase, setup)
+	content := fmt.Sprintf("FROM %s AS runtime\n%sFROM %s AS development-tools\n%sFROM development-tools AS setup\nCOPY --chown=www-data:www-data --chmod=755 meros-setup.sh /usr/local/bin/aeris-site-setup\nWORKDIR /var/www/html\nENTRYPOINT [\"sh\", \"/usr/local/bin/aeris-site-setup\"]\n", runtimeBase, setup, devBase, setup)
 	if err := os.WriteFile(dockerfile, []byte(content), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +144,7 @@ func TestDockerIdentityCreateSmoke(t *testing.T) {
 		}
 		selectedRunner = &sandboxSmokeRunner{runtimeSmokeRunner: runner, overlay: overlay, setupOverlay: setupOverlay}
 	}
-	templates, err := filepath.Abs("../../deploy/wordpress")
+	templates, err := filepath.Abs("../../deploy")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,7 +227,7 @@ func TestDockerIdentityCreateSmoke(t *testing.T) {
 	}
 	id := strconv.FormatUint(uint64(rec.Identity.ID), 10)
 	var output strings.Builder
-	if err := m.runSyncCommand(m.ctx, rec, []string{"exec", "-T", "wordpress", "sh", "-c",
+	if err := m.runSyncCommand(m.ctx, rec, []string{"exec", "-T", appService, "sh", "-c",
 		`test "$(id -u)" = "$1" && test "$(id -g)" = "$1" && wp --path=/var/www/html/public core is-installed`,
 		"identity-create", id}, &output); err != nil {
 		t.Fatalf("running WordPress did not use its identity: %v: %s", err, output.String())
@@ -245,13 +245,13 @@ func TestDockerIdentityCreateSmoke(t *testing.T) {
 		}
 		sandboxDNS = strings.TrimSpace(string(address))
 		var resolverOutput strings.Builder
-		if err := m.runSyncCommand(m.ctx, rec, []string{"exec", "-T", "wordpress", "cat", "/etc/resolv.conf"}, &resolverOutput); err != nil ||
+		if err := m.runSyncCommand(m.ctx, rec, []string{"exec", "-T", appService, "cat", "/etc/resolv.conf"}, &resolverOutput); err != nil ||
 			!strings.Contains(resolverOutput.String(), "nameserver "+sandboxDNS) {
 			t.Fatalf("WordPress did not receive the managed DNS resolver: %v: %s", err, resolverOutput.String())
 		}
 	}
 	if os.Getenv("AERIS_TEST_GVISOR_DNS") == "1" || managedDNS {
-		for _, service := range []string{"wordpress", "mariadb"} {
+		for _, service := range []string{appService, databaseService} {
 			output.Reset()
 			if err := m.runSyncCommand(m.ctx, rec, []string{"ps", "-q", service}, &output); err != nil {
 				t.Fatalf("inspect %s container: %v", service, err)
@@ -274,7 +274,7 @@ func TestDockerIdentityCreateSmoke(t *testing.T) {
 			}
 		}
 		query := `$q=pack("nnnnnn",0x1234,0x0100,1,0,0,0);foreach(explode(".",$argv[1]) as $label){$q.=chr(strlen($label)).$label;}$q.="\0".pack("nn",1,1);$s=stream_socket_client($argv[2]."://".$argv[3].":53",$errno,$error,5);if(!$s){fwrite(STDERR,$error);exit(1);}stream_set_timeout($s,5);if($argv[2]==="tcp"){fwrite($s,pack("n",strlen($q)).$q);$h=stream_get_contents($s,2);if(strlen($h)!==2){exit(2);}$length=unpack("n",$h)[1];$r=stream_get_contents($s,$length);}else{fwrite($s,$q);$r=fread($s,65535);}if(strlen($r)<12){exit(3);}$h=unpack("nid/nflags/nqd/nan/nns/nar",$r);if($h["id"]!==0x1234||($h["flags"]&0x800f)!==0x8000||$h["an"]<1){fwrite(STDERR,bin2hex($r));exit(4);}`
-		for _, name := range []string{"mariadb", "api.wordpress.org"} {
+		for _, name := range []string{databaseService, "api.wordpress.org"} {
 			for _, protocol := range []string{"udp", "tcp"} {
 				addresses := []string{sandboxDNS}
 				if sandboxDNS6 != "" {
@@ -282,7 +282,7 @@ func TestDockerIdentityCreateSmoke(t *testing.T) {
 				}
 				for _, address := range addresses {
 					output.Reset()
-					if err := m.runSyncCommand(m.ctx, rec, []string{"exec", "-T", "wordpress", "php", "-r", query, name, protocol, address}, &output); err != nil {
+					if err := m.runSyncCommand(m.ctx, rec, []string{"exec", "-T", appService, "php", "-r", query, name, protocol, address}, &output); err != nil {
 						t.Fatalf("sandbox DNS %s lookup for %s via %s failed: %v: %s", protocol, name, address, err, output.String())
 					}
 				}

@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/mirror-and-mountain/aeris-worker/internal/stack"
 )
 
 func TestThemeSeedCreatesFreshStandaloneEnvironment(t *testing.T) {
@@ -60,7 +62,7 @@ func TestThemeSeedCreatesFreshStandaloneEnvironment(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := validRequest(t)
-	req.Slug, req.ThemeSlug, req.Environment, req.ThemeSource = fence.DestinationSlug, "sample-theme", fence.Destination, "seed"
+	req.Slug, req.ThemeSlug, req.Environment, req.Source = fence.DestinationSlug, "sample-theme", fence.Destination, "seed"
 	allocation := DefaultAllocation(req.Environment)
 	req.Resources = &allocation
 	req.ThemeSeed = &ThemeSeedRequest{OperationID: fence.OperationID, Size: status.Size, SHA256: status.SHA256,
@@ -96,7 +98,7 @@ func TestThemeSeedCreatesFreshStandaloneEnvironment(t *testing.T) {
 	if err != nil || rec.Status != "ready" || rec.SourceSiteSlug != "" || rec.ThemeSlug != records[fence.SourceSlug].ThemeSlug {
 		t.Fatalf("fresh standalone site: %#v %v", rec, err)
 	}
-	seed := filepath.Join(destination.root, req.Slug, "seed-theme")
+	seed := filepath.Join(destination.root, req.Slug, "setup-source")
 	for name, expected := range map[string]string{"style.css": "source-theme", "auth.json": "same-worker-copy"} {
 		got, err := os.ReadFile(filepath.Join(seed, name))
 		if err != nil || string(got) != expected {
@@ -108,8 +110,8 @@ func TestThemeSeedCreatesFreshStandaloneEnvironment(t *testing.T) {
 			t.Fatalf("excluded theme entry %s present: %v", name, err)
 		}
 	}
-	if !contains(runner.envs[1], "SITE_THEME_SOURCE=site") || !contains(runner.envs[1], "SITE_ADMIN_PASSWORD="+req.AdminPassword) ||
-		!contains(runner.args[1], filepath.Join(destination.templates, "compose.seed.yaml")) {
+	if !contains(runner.envs[1], "SITE_SOURCE=site") || !contains(runner.envs[1], "SITE_ADMIN_PASSWORD="+req.AdminPassword) ||
+		!contains(runner.args[1], filepath.Join(stack.Dir(destination.root, "meros"), "compose.source.yaml")) {
 		t.Fatal("fresh setup did not receive the seed and submitted administrator password")
 	}
 	metadata, err := os.ReadFile(filepath.Join(destination.root, req.Slug, "site.json"))
@@ -167,7 +169,7 @@ func TestThemeSeedCanJoinExistingWorkerGroupWithoutAnotherSiteSlot(t *testing.T)
 		t.Fatal(err)
 	}
 	req := validRequest(t)
-	req.Slug, req.ThemeSlug, req.Environment, req.ThemeSource, req.SourceSiteSlug = fence.DestinationSlug, "sample-theme", fence.Destination, "seed", root.Slug
+	req.Slug, req.ThemeSlug, req.Environment, req.Source, req.SourceSiteSlug = fence.DestinationSlug, "sample-theme", fence.Destination, "seed", root.Slug
 	allocation = DefaultAllocation(req.Environment)
 	req.Resources = &allocation
 	req.ThemeSeed = &ThemeSeedRequest{OperationID: fence.OperationID, Size: receipt.Size, SHA256: receipt.SHA256,
@@ -230,10 +232,9 @@ func TestThemeSeedCopyHonorsCancellation(t *testing.T) {
 	defer dir.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	var entries int
-	var size int64
 	destination := t.TempDir()
-	if err := copyThemeDirectory(ctx, dir, destination, &entries, &size); !errors.Is(err, context.Canceled) {
+	copier := codeCopy{}
+	if err := copier.directory(ctx, dir, destination, ""); !errors.Is(err, context.Canceled) {
 		t.Fatalf("theme copy did not stop on cancellation: %v", err)
 	}
 	if _, err := os.Lstat(filepath.Join(destination, "style.css")); !errors.Is(err, os.ErrNotExist) {
