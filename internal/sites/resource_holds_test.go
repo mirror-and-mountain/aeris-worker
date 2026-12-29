@@ -378,7 +378,7 @@ func TestEnvironmentTypeLimitRejectsNewRestore(t *testing.T) {
 	}
 	m.mu.Lock()
 	_, err = m.reserveRestoreSite("restore", RestoreCreate{Application: "meros", ThemeSlug: "theme", Environment: "production",
-		Title: "Restore", Resources: &allocation}, nil)
+		Title: "Restore", Resources: &allocation})
 	m.mu.Unlock()
 	if !errors.Is(err, ErrEnvironmentLimit) {
 		t.Fatalf("restore bypassed type limit: %v", err)
@@ -395,13 +395,13 @@ func TestRestoreCannotClaimSlugReservedByCapacityHold(t *testing.T) {
 	}
 	create := RestoreCreate{Application: "meros", ThemeSlug: "theme", Environment: "production", Title: "Restore", Resources: &allocation}
 	m.mu.Lock()
-	_, err = m.reserveRestoreSite("reserved", create, nil)
+	_, err = m.reserveRestoreSite("reserved", create)
 	m.mu.Unlock()
 	if !errors.Is(err, ErrConflict) {
 		t.Fatalf("restore claimed a held slug: %v", err)
 	}
 	m.mu.Lock()
-	_, err = m.reserveRestoreSite("another", create, nil)
+	_, err = m.reserveRestoreSite("another", create)
 	m.mu.Unlock()
 	if err != nil {
 		t.Fatalf("unrelated restore was rejected: %v", err)
@@ -428,20 +428,20 @@ func TestRestoreConsumesOnlyItsMatchingCapacityHold(t *testing.T) {
 	create := RestoreCreate{Application: "meros", ThemeSlug: "theme", Environment: "production", Title: "Restore",
 		SizeID: "other", ResourceHoldID: hold.ID, Resources: &allocation}
 	m.mu.Lock()
-	_, err = m.reserveRestoreSite("restore", create, nil)
+	_, err = m.reserveRestoreSite("restore", create)
 	m.mu.Unlock()
 	if !errors.Is(err, ErrConflict) {
 		t.Fatalf("restore accepted a mismatched held size: %v", err)
 	}
 	create.SizeID = "basic"
 	m.mu.Lock()
-	_, err = m.reserveRestoreSite("different", create, nil)
+	_, err = m.reserveRestoreSite("different", create)
 	m.mu.Unlock()
 	if !errors.Is(err, ErrConflict) {
 		t.Fatalf("restore accepted a mismatched held slug: %v", err)
 	}
 	m.mu.Lock()
-	rec, err := m.reserveRestoreSite("restore", create, nil)
+	rec, err := m.reserveRestoreSite("restore", create)
 	m.mu.Unlock()
 	if err != nil {
 		t.Fatalf("matching held restore was rejected: %v", err)
@@ -480,7 +480,7 @@ func TestRestoreRejectsExpiredCapacityHold(t *testing.T) {
 	}
 	m.mu.Lock()
 	_, err = m.reserveRestoreSite("restore", RestoreCreate{Application: "meros", ThemeSlug: "theme", Environment: "production",
-		Title: "Restore", ResourceHoldID: hold.ID, Resources: &allocation}, nil)
+		Title: "Restore", ResourceHoldID: hold.ID, Resources: &allocation})
 	m.mu.Unlock()
 	if !errors.Is(err, ErrConflict) {
 		t.Fatalf("restore accepted an expired hold: %v", err)
@@ -539,7 +539,7 @@ func TestRestorePersistsHostingSizeIdentity(t *testing.T) {
 	create := RestoreCreate{Application: "meros", ThemeSlug: "theme", Environment: "production",
 		SizeID: "basic", Title: "Restore", Resources: &allocation}
 	m.mu.Lock()
-	rec, err := m.reserveRestoreSite("restore", create, nil)
+	rec, err := m.reserveRestoreSite("restore", create)
 	m.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)
@@ -550,7 +550,7 @@ func TestRestorePersistsHostingSizeIdentity(t *testing.T) {
 	}
 	create.SizeID = "invalid size"
 	m.mu.Lock()
-	_, err = m.reserveRestoreSite("other", create, nil)
+	_, err = m.reserveRestoreSite("other", create)
 	m.mu.Unlock()
 	if !errors.Is(err, ErrInvalid) {
 		t.Fatalf("restore accepted invalid hosting size identity: %v", err)
@@ -612,7 +612,7 @@ func TestHostingSizePolicyRejectsUnclassifiedAndMismatchedRequests(t *testing.T)
 	allocation := DefaultAllocation("development")
 	m.mu.Lock()
 	_, err := m.reserveRestoreSite("restore", RestoreCreate{Application: "meros", ThemeSlug: "theme", Environment: "development",
-		Title: "Restore", Resources: &allocation}, nil)
+		Title: "Restore", Resources: &allocation})
 	m.mu.Unlock()
 	if !errors.Is(err, ErrConflict) {
 		t.Fatalf("restore accepted a missing hosting size: %v", err)

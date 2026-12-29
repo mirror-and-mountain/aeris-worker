@@ -304,11 +304,6 @@ func (m *Manager) siteWithReservationLocked(rec record) (Site, error) {
 		overhead = dnsProxyResourceLimit
 	}
 	site.ResourceOverhead = &overhead
-	if rec.Demo != nil {
-		site.IsDemo = true
-		site.DemoExpiresAt = rec.Demo.ExpiresAt
-		site.DemoProvisionBy = &rec.Demo.ProvisionDeadline
-	}
 	credit, err := reservationCredit(rec)
 	if err != nil {
 		return site, nil

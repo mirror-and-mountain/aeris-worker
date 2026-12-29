@@ -350,7 +350,7 @@ func chooseSSHPort(reserved []Site, bind string) (int, error) {
 	for i := 0; i < 100; i++ {
 		listener, err := net.Listen("tcp", net.JoinHostPort(bind, "0"))
 		if err != nil {
-			return 0, fmt.Errorf("allocate SSH port: %w", err)
+			return 0, sshBindError(bind, "allocate SSH port", err)
 		}
 		port := listener.Addr().(*net.TCPAddr).Port
 		if err := listener.Close(); err != nil {
@@ -378,7 +378,7 @@ func chooseNativeSSHPort(reserved []Site, bind string, start, end int) (int, err
 			continue
 		}
 		if err != nil {
-			return 0, fmt.Errorf("allocate native SSH port: %w", err)
+			return 0, sshBindError(bind, "allocate native SSH port", err)
 		}
 		if err := listener.Close(); err != nil {
 			return 0, err
@@ -386,6 +386,14 @@ func chooseNativeSSHPort(reserved []Site, bind string, start, end int) (int, err
 		return port, nil
 	}
 	return 0, errors.New("native SSH port range is exhausted")
+}
+
+// sshBindError reports a bind address the host no longer owns, such as a changed LAN IP, as a configuration conflict.
+func sshBindError(bind, action string, err error) error {
+	if errors.Is(err, syscall.EADDRNOTAVAIL) {
+		return fmt.Errorf("%w: SSH bind address %s is not assigned to this host; update AERIS_SSH_BIND_ADDRESS and restart the worker", ErrConflict, bind)
+	}
+	return fmt.Errorf("%s: %w", action, err)
 }
 func (m *Manager) ensureHostKey(rec record) (string, error) {
 	dir := filepath.Join(m.root, rec.Slug, "ssh")

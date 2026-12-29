@@ -20,7 +20,7 @@ const (
 	// record the table prefix and restores and address changes rewrite
 	// WordPress configuration and URLs through it; other apps skip those steps.
 	WordPressCLI Capability = "wordpress-cli"
-	// WordPressAdmin allows creating WordPress administrators, including demo resets.
+	// WordPressAdmin allows creating WordPress administrators.
 	WordPressAdmin Capability = "wordpress-admin"
 	// PortalSync allows environment and cross-worker content syncs.
 	PortalSync Capability = "portal-sync"

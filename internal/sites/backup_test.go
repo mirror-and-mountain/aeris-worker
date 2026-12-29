@@ -177,7 +177,7 @@ func backupFixture(t *testing.T, runner *backupRunner) *Manager {
 func TestBackupPausesWritersExportsAndResumes(t *testing.T) {
 	runner := &backupRunner{}
 	m := backupFixture(t, runner)
-	snapshot := demoTestRuntime(t, m, "a")
+	snapshot := retainedTestRuntime(t, m, "a")
 	rec, err := m.readRecord("example")
 	if err != nil {
 		t.Fatal(err)

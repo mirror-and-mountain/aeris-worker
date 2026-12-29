@@ -280,3 +280,24 @@ func TestDevelopmentSSHStateReportsInterruptedAccess(t *testing.T) {
 		}
 	}
 }
+
+func TestNativeSSHLoopbackRequiresLocalOnlyMode(t *testing.T) {
+	cases := []struct {
+		local      bool
+		bind, host string
+		want       bool
+	}{
+		{false, "127.0.0.1", "127.0.0.1", false},
+		{true, "127.0.0.1", "127.0.0.1", true},
+		{true, "::1", "::1", true},
+		{true, "127.0.0.1", "localhost", false},
+		{true, "192.168.1.10", "192.168.1.10", false},
+		{false, "192.168.1.10", "192.168.1.10", true},
+	}
+	for _, tc := range cases {
+		m := &Manager{sshLocalOnly: tc.local, sshBind: tc.bind, sshPublicHost: tc.host}
+		if got := m.nativeSSHConfigured(); got != tc.want {
+			t.Errorf("local=%v bind=%s host=%s: got %v, want %v", tc.local, tc.bind, tc.host, got, tc.want)
+		}
+	}
+}

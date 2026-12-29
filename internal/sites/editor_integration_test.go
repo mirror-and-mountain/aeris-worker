@@ -512,33 +512,6 @@ if (result.status !== 0 || result.stdout !== "terminal-ready") {
 			}
 			_ = restricted.Close()
 		}
-		current, err := m.readRecord(rec.Slug)
-		if err != nil {
-			t.Fatal(err)
-		}
-		started := time.Now().UTC().Truncate(time.Second)
-		expires := started.Add(time.Hour)
-		current.Demo = &demoRecord{ProvisionDeadline: expires, LifetimeSeconds: 3600, StartedAt: &started, ExpiresAt: &expires}
-		if err := m.writeRecord(current); err != nil {
-			t.Fatal(err)
-		}
-		statusSSH, err := m.ConfigureSSH(rec.Slug, SSHRequest{PublicKeys: []string{publicKey}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		status.SSH = &statusSSH
-		demo := dialSSH(status)
-		session, err := demo.NewSession()
-		if err != nil {
-			t.Fatal(err)
-		}
-		output, err = session.CombinedOutput("composer --version; printf '%s %s %s\\n' \"$AERIS_DEMO_LIFETIME_SECONDS\" \"$AERIS_DEMO_STARTED_AT\" \"$AERIS_DEMO_EXPIRES_AT\"")
-		_ = session.Close()
-		_ = demo.Close()
-		wantTiming := fmt.Sprintf("3600 %d %d", started.Unix(), expires.Unix())
-		if err != nil || !strings.Contains(string(output), "Composer version") || !strings.Contains(string(output), wantTiming) {
-			t.Fatalf("demo SSH managed environment: %s %v", output, err)
-		}
 		t.Log("verified live theme writes, password-protected browser backend, POST ticket bootstrap, prefixed HTML/assets, real VS Code WebSocket, host-pinned desktop SSH, Node/npm/PHP/Composer/Git, persistent desktop home, development-only loopback forwarding, remote-forwarding denial, staging/production forwarding denial and stop revocation")
 	})
 }

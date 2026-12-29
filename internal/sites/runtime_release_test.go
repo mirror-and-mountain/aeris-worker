@@ -14,6 +14,19 @@ import (
 	"github.com/mirror-and-mountain/aeris-worker/internal/runtimerelease"
 )
 
+func retainedTestRuntime(t *testing.T, m *Manager, character string) runtimerelease.Snapshot {
+	t.Helper()
+	digest := "sha256:" + strings.Repeat(character, 64)
+	manifest := testRuntimeManifest(character, "v1.0.0", "10.11", "")
+	templates := testReleaseTemplates(t)
+	snapshot, err := runtimerelease.Retain(m.root, "ghcr.io/mirror-and-mountain/aeris-worker-release@"+digest,
+		runtimerelease.Bundle{Manifest: manifest, Templates: templates})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return snapshot
+}
+
 type runtimeReleaseRunner struct {
 	fakeRunner
 	archive []byte

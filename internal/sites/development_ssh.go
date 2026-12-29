@@ -70,6 +70,12 @@ func ValidSSHConfiguration(bind, host string) error {
 
 func (m *Manager) nativeSSHConfigured() bool {
 	ip := net.ParseIP(m.sshBind)
+	if m.sshLocalOnly {
+		// Local development: SSH is reachable only from this machine, so both the
+		// listener and the published address must be loopback IPs.
+		host := net.ParseIP(strings.Trim(m.sshPublicHost, "[]"))
+		return ip != nil && ip.IsLoopback() && host != nil && host.IsLoopback()
+	}
 	if ip == nil || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsMulticast() {
 		return false
 	}

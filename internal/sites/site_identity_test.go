@@ -9,8 +9,6 @@ import (
 	"strconv"
 	"sync"
 	"testing"
-
-	"github.com/mirror-and-mountain/aeris-worker/internal/backup"
 )
 
 type identityTestRunner struct {
@@ -354,7 +352,7 @@ func TestSiteIdentitiesPersistAndFailClosed(t *testing.T) {
 	}
 }
 
-func TestSiteIdentityAppliesToCreateAndDemo(t *testing.T) {
+func TestSiteIdentityAppliesToCreateAndRestore(t *testing.T) {
 	requireIdentityTestHost(t)
 	t.Setenv("AERIS_SITE_ID_START", "540100")
 	t.Setenv("AERIS_SITE_ID_END", "540110")
@@ -389,24 +387,9 @@ func TestSiteIdentityAppliesToCreateAndDemo(t *testing.T) {
 	}
 	allocation := DefaultAllocation("development")
 	m.mu.Lock()
-	demo, err := m.reserveRestoreSite("demo", RestoreCreate{Application: "meros", ThemeSlug: "theme", Environment: "development", Title: "Demo", Resources: &allocation}, &demoRecord{})
+	restored, err := m.reserveRestoreSite("restored", RestoreCreate{Application: "meros", ThemeSlug: "theme", Environment: "development", Title: "Restored", Resources: &allocation})
 	m.mu.Unlock()
-	if err != nil || demo.Identity == nil || demo.Identity.ID == created.Identity.ID {
-		t.Fatalf("reserve separate demo identity: %#v %v", demo.Identity, err)
-	}
-	demo.Status, demo.Operation = "operating", "restore"
-	if err := m.writeRecord(demo); err != nil {
-		t.Fatal(err)
-	}
-	source := demoTestRuntime(t, m, "a")
-	if err := m.bindDemoRuntime(context.Background(), &demo, &backup.Runtime{Release: source, SiteUID: "1234", SiteGID: "1235"}); err != nil {
-		t.Fatal(err)
-	}
-	demoID := strconv.FormatUint(uint64(demo.Identity.ID), 10)
-	if demo.Runtime == nil || demo.Runtime.SiteUID != demoID || demo.Runtime.SiteGID != demoID {
-		t.Fatal("demo inherited the backup owner's identity")
-	}
-	if !contains(m.environment(demo, Request{}), "SITE_UID="+demoID) {
-		t.Fatal("demo container environment did not receive its identity")
+	if err != nil || restored.Identity == nil || restored.Identity.ID == created.Identity.ID {
+		t.Fatalf("reserve separate restore identity: %#v %v", restored.Identity, err)
 	}
 }

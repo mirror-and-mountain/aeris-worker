@@ -261,7 +261,7 @@ func (m *Manager) StartRuntimeUpgrade(ctx context.Context, slug, id, reference, 
 	if err := m.syncConflictLocked(rec); err != nil {
 		return RuntimeUpgradeStatus{}, err
 	}
-	if rec.Status != "ready" || rec.Demo != nil || rec.Runtime == nil ||
+	if rec.Status != "ready" || rec.Runtime == nil ||
 		(rec.SSH.State != "" && rec.SSH.State != "disabled" && rec.SSH.State != "enabled") {
 		return RuntimeUpgradeStatus{}, fmt.Errorf("%w: a ready, pinned environment with settled SSH is required", ErrConflict)
 	}

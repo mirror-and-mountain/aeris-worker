@@ -136,8 +136,14 @@ esac
 theme="$root/wp-content/themes/$SITE_THEME_SLUG"
 case "$SITE_SOURCE" in
     composer)
-        env -u MARIADB_PASSWORD -u SITE_ADMIN_PASSWORD \
-            composer create-project --no-interaction --no-scripts mirror-and-mountain/meros "$theme"
+        # Prefer a stable release; fall back to pre-releases only when resolution failed before creating the theme.
+        if ! env -u MARIADB_PASSWORD -u SITE_ADMIN_PASSWORD \
+            composer create-project --no-interaction --no-scripts mirror-and-mountain/meros "$theme"; then
+            [ ! -e "$theme" ] || exit 1
+            echo "No stable Meros release is available; installing the latest beta release." >&2
+            env -u MARIADB_PASSWORD -u SITE_ADMIN_PASSWORD \
+                composer create-project --no-interaction --no-scripts --stability=beta mirror-and-mountain/meros "$theme"
+        fi
         ;;
     git)
         if [ -n "${SITE_SOURCE_REF:-}" ]; then

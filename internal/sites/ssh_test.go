@@ -164,3 +164,13 @@ func TestFailedSSHReplacementRetainsBothPortReservations(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSSHPortAllocationReportsMissingBindAddressAsConflict(t *testing.T) {
+	// 192.0.2.0/24 is reserved for documentation and is never assigned to a test host.
+	if _, err := chooseNativeSSHPort(nil, "192.0.2.1", 49152, 49160); !errors.Is(err, ErrConflict) {
+		t.Fatalf("native allocation error = %v, want ErrConflict", err)
+	}
+	if _, err := chooseSSHPort(nil, "192.0.2.1"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("allocation error = %v, want ErrConflict", err)
+	}
+}

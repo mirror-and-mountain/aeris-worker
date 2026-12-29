@@ -143,45 +143,6 @@ type emergencySiteServiceFake struct {
 	tracked  int
 }
 
-type expiredDemoServiceFake struct {
-	*fakeSites
-	cleanup int
-}
-
-func (*expiredDemoServiceFake) EmergencyStop(string, string) error { return nil }
-func (*expiredDemoServiceFake) TrackSiteRequest(string) (func(), error) {
-	return nil, sites.ErrConflict
-}
-func (s *expiredDemoServiceFake) TrackSiteCleanup(string) (func(), error) {
-	s.cleanup++
-	return func() {}, nil
-}
-
-func TestExpiredDemoOnlyPermitsIngressAndSiteCleanup(t *testing.T) {
-	service := &expiredDemoServiceFake{fakeSites: &fakeSites{}}
-	handler := NewHandler("test-token", service)
-	for _, tc := range []struct {
-		method, path, body string
-		status             int
-	}{
-		{"POST", "/v1/sites/example/start", "", http.StatusConflict},
-		{"DELETE", "/v1/sites/example/ssh", "", http.StatusConflict},
-		{"DELETE", "/v1/sites/example/ingress", `{"hostname":"example.test","confirmed_removed":true}`, http.StatusOK},
-		{"DELETE", "/v1/sites/example", `{"confirmation":"example"}`, http.StatusOK},
-	} {
-		request := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
-		request.Header.Set("Authorization", "Bearer test-token")
-		response := httptest.NewRecorder()
-		handler.ServeHTTP(response, request)
-		if response.Code != tc.status {
-			t.Fatalf("%s %s: got %d, want %d: %s", tc.method, tc.path, response.Code, tc.status, response.Body)
-		}
-	}
-	if service.cleanup != 2 {
-		t.Fatalf("cleanup tracker used %d times, want 2", service.cleanup)
-	}
-}
-
 func (s *emergencySiteServiceFake) EmergencyStop(_, _ string) error {
 	s.calls++
 	return nil

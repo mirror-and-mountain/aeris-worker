@@ -23,9 +23,6 @@ services:
       AERIS_SITE_ENVIRONMENT: ${SITE_ENVIRONMENT:?Set SITE_ENVIRONMENT}
       AERIS_MANAGED: "true"
       AERIS_ENVIRONMENT_TYPE: ${AERIS_ENVIRONMENT_TYPE:-dev}
-      AERIS_DEMO_LIFETIME_SECONDS: ${AERIS_DEMO_LIFETIME_SECONDS:-}
-      AERIS_DEMO_STARTED_AT: ${AERIS_DEMO_STARTED_AT:-}
-      AERIS_DEMO_EXPIRES_AT: ${AERIS_DEMO_EXPIRES_AT:-}
       EDITOR_WORKSPACE_PATH: ${EDITOR_WORKSPACE_PATH:?Set EDITOR_WORKSPACE_PATH}
     ports:
       - "127.0.0.1:${EDITOR_PORT:?Set EDITOR_PORT}:8080"
@@ -47,3 +44,11 @@ services:
 
 volumes:
   editor_home:
+
+# The editor starts without compose.yaml, so it must declare the site network identically.
+networks:
+  default:
+    name: ${AERIS_NETWORK_NAME:?Set AERIS_NETWORK_NAME}
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: ${AERIS_NETWORK_BRIDGE:?Set AERIS_NETWORK_BRIDGE}

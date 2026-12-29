@@ -61,7 +61,7 @@ func (m *Manager) UpdateAnalytics(slug string, analytics Analytics) (Site, error
 	if err != nil {
 		return Site{}, err
 	}
-	if rec.Environment != "production" || rec.Demo != nil {
+	if rec.Environment != "production" {
 		return Site{}, fmt.Errorf("%w: analytics is only available for production environments", ErrConflict)
 	}
 	if err := m.syncConflictLocked(rec); err != nil {
@@ -125,9 +125,9 @@ func (m *Manager) analyticsFailure(rec record, previous *Analytics, cause error)
 }
 
 // analyticsEnvironment returns the tracker variables for the app container;
-// they are only set for non-demo production environments.
+// they are only set for production environments.
 func analyticsEnvironment(rec record) (string, string) {
-	if rec.Environment != "production" || rec.Demo != nil || rec.Analytics == nil || !rec.Analytics.Enabled() {
+	if rec.Environment != "production" || rec.Analytics == nil || !rec.Analytics.Enabled() {
 		return "", ""
 	}
 	return rec.Analytics.ScriptURL, rec.Analytics.WebsiteID

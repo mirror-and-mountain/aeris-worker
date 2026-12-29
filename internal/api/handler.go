@@ -56,11 +56,6 @@ type restoreService interface {
 	RestoreStatus(string, string) (sites.RestoreStatus, error)
 }
 
-type demoRestoreService interface {
-	DemoRestoreSupported() bool
-	StartDemoRestore(string, sites.DemoRestoreRequest) (sites.RestoreStatus, error)
-}
-
 type backupRestoreCapabilities interface {
 	RestoreSupported() bool
 	BackupKeepStoppedSupported() bool
@@ -137,10 +132,6 @@ type emergencyInspectionService interface {
 
 type runtimeCancellationService interface {
 	ReleaseEmergencyWithRuntimeCancellations(string, sites.EmergencyProof, []string) error
-}
-
-type demoCleanupService interface {
-	TrackSiteCleanup(string) (func(), error)
 }
 
 type UpdateStatus struct {
@@ -330,12 +321,7 @@ func NewHandlerWithGate(token string, service SiteService, updater WorkerUpdateS
 				defer gate.Leave()
 				if slug := r.PathValue("slug"); slug != "" && r.URL.Path != "/v1/sites/"+slug+"/abort/release" {
 					if emergency, ok := service.(emergencySiteService); ok {
-						track := emergency.TrackSiteRequest
-						if cleanup, ok := service.(demoCleanupService); ok && r.Method == http.MethodDelete &&
-							(r.URL.Path == "/v1/sites/"+slug || r.URL.Path == "/v1/sites/"+slug+"/ingress") {
-							track = cleanup.TrackSiteCleanup
-						}
-						finish, err := track(slug)
+						finish, err := emergency.TrackSiteRequest(slug)
 						if err != nil {
 							siteError(w, err)
 							return
@@ -361,13 +347,11 @@ func NewHandlerWithGate(token string, service SiteService, updater WorkerUpdateS
 		_, hasThemeSeed := service.(themeSeedService)
 		themeSeedGroup, hasThemeSeedGroup := service.(themeSeedGroupCapabilities)
 		_, hasRestore := service.(restoreService)
-		demoRestore, hasDemoRestore := service.(demoRestoreService)
 		_, hasDevelopmentSSH := service.(developmentSSHService)
 		response := map[string]any{
 			"service": "aeris-worker", "api_version": "1", "restores_supported": false, "external_restore_supported": false,
 			"restore_resource_holds_supported": false,
 			"resource_hold_renewal_supported":  false,
-			"demo_restore_supported":           hasRestore && hasDemoRestore && demoRestore.DemoRestoreSupported(),
 			"backup_keep_stopped_supported":    false, "environment_sync_supported": nativeSync,
 			"selective_sync_supported":             nativeSync,
 			"retained_sync_cancellation_supported": nativeSync && hasRetainedCancellation && retainedCancellation.RetainedSyncCancellationSupported(),
@@ -1025,26 +1009,6 @@ func NewHandlerWithGate(token string, service SiteService, updater WorkerUpdateS
 			return
 		}
 		status, err := restores.StartRestore(r.PathValue("slug"), request)
-		if err != nil {
-			siteError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusAccepted, status)
-	}))
-	mux.HandleFunc("POST /v1/sites/{slug}/demo-restores", authorized(func(w http.ResponseWriter, r *http.Request) {
-		demo, ok := service.(demoRestoreService)
-		if !ok || !demo.DemoRestoreSupported() {
-			http.Error(w, "Demo restore service unavailable", http.StatusServiceUnavailable)
-			return
-		}
-		var request sites.DemoRestoreRequest
-		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 48<<10))
-		decoder.DisallowUnknownFields()
-		if decoder.Decode(&request) != nil || decoder.Decode(&struct{}{}) != io.EOF {
-			http.Error(w, "Invalid JSON request", http.StatusBadRequest)
-			return
-		}
-		status, err := demo.StartDemoRestore(r.PathValue("slug"), request)
 		if err != nil {
 			siteError(w, err)
 			return

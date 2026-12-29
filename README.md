@@ -256,6 +256,11 @@ Direct worker development uses `AERIS_SSH_FIREWALL_MODE`,
 `AERIS_SSH_PORT_START` and `AERIS_SSH_PORT_END`. Managed mode requires Linux,
 Docker and a working `nft` executable with host firewall privileges.
 
+`AERIS_SSH_LOCAL_ONLY=1` is for single-machine development only. It requires
+loopback IP addresses (`127.0.0.1` or `::1`) for both `AERIS_SSH_BIND_ADDRESS`
+and `AERIS_SSH_PUBLIC_HOST`, so SSH hostnames resolve to the developer's own
+machine. Production workers must leave it unset.
+
 ### Checkout capacity holds
 
 The authenticated worker API can reserve the exact environment allocations
@@ -353,47 +358,11 @@ group; its manifest must match both fields and the destination theme. The
 caller must verify that the source belongs to the same logical site. The
 approval is bound to the restore operation and its uploaded archive digest.
 
-Workers advertising `demo_restore_supported` accept an authenticated
-`POST /v1/sites/{slug}/demo-restores` containing `restore`, `options` and
-`administrator` objects. Upload the matching restore bundle first; poll the
-ordinary restore status endpoint after submission instead of retrying the
-password-bearing request. `restore` requires a new standalone development
-destination with managed ingress and an approved external source; `options`
-contains `lifetime_seconds` and exact prefixed `reset_tables`. WordPress users
-and usermeta are always reset. `administrator` contains `username`, `email`
-and `password`. The worker does not return or journal the password.
-Demo records returned by site inspection include `is_demo`, `demo_provision_by`,
-and, once ready, `demo_expires_at`. Ordinary demo mutations are restricted to
-ingress removal and deletion; expiry stops the worker-owned containers.
-Cloudflare route cleanup and final deletion must be coordinated by the portal.
-Interrupted work may require manual inspection before cleanup is permitted.
-The portal coordinates clone requests, one-time credential claims and cleanup;
-its Demo Site settings can exercise the same workflow as REST API clients.
-The permanent editable source remains `dev`; disposable clones use
-`AERIS_ENVIRONMENT_TYPE=demo`.
-
-The worker persists `lifetime_seconds`, `started_at` and `expires_at` for each
-clone. After the restored site first passes readiness, it starts that clock once,
-then recreates only the PHP runtime services with `AERIS_DEMO_LIFETIME_SECONDS`,
-`AERIS_DEMO_STARTED_AT` and `AERIS_DEMO_EXPIRES_AT`. The timestamps are Unix seconds
-and match the autonomous expiry deadline; a restart never restarts the lifetime.
-The runtime bootstrap defines corresponding typed PHP constants for demo themes.
-During provisioning the timestamp variables are empty and their constants are
-`null`. Missing or inconsistent countdown metadata is rejected explicitly.
-Normal development/staging/production environments do not define demo constants.
-These changes require updated runtime images and templates; clones retain their
-source's pinned runtime, so update that source before creating a new snapshot.
-
 The disposable Docker restore smoke uses only local base images and random image
 tags. If the legacy `aeris-site-runtime:33-33` and `aeris-site-dev-tools:33-33`
 images are unavailable, set `AERIS_DOCKER_RESTORE_RUNTIME_IMAGE` and
 `AERIS_DOCKER_RESTORE_DEV_IMAGE` to compatible locally cached runtime/development
-images. It verifies the running demo PHP container receives the persisted clock
-and confirms independent expiry destroys its files and database.
-Demo sources currently cannot use WordPress multisite or the `object-cache.php`
-and `db.php` drop-ins, and the options table cannot be selected for reset.
-These checks do not isolate arbitrary plugin or theme integrations: operators
-must use a dedicated source without production secrets or shared services.
+images.
 
 For native selective sync, `GET /v1/worker` advertises
 `retained_sync_cancellation_supported` when cancellation can preserve a
@@ -560,12 +529,6 @@ accepted (no runtime reservation, journal or safety backup), then writes durable
 cancellation markers before releasing the stop. Delayed submissions using those
 UUIDs remain rejected, including after a worker restart. Accepted or unconfirmed
 runtime work is never cancelled this way. The environment remains stopped.
-
-At demo expiry the worker stops the site and destroys its files, persistent
-homes and database even if the portal is unavailable. It keeps a stopped
-ownership record and managed-ingress reservation until the portal removes the
-Cloudflare route and completes cleanup. Unconfirmed stops, unsafe paths and
-unresolved operations remain fenced for inspection and retry.
 
 ## Inspect running environments
 

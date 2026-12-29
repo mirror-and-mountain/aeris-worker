@@ -86,12 +86,10 @@ func TestDockerRestoreSmoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.hostBudget = ServiceLimit{CPUMillis: 1000000, MemoryMB: 1000000}
-	m.demoCancel()
-	<-m.demoDone
 	m.checkReady = m.waitForContainerSite
 	t.Cleanup(func() {
 		m.jobs.Wait()
-		for _, slug := range []string{"smoke-source", "smoke-dest", "smoke-demo", "smoke-demo-bad"} {
+		for _, slug := range []string{"smoke-source", "smoke-dest"} {
 			rec, err := m.lifecycleRecord(slug)
 			if err == nil {
 				if err := m.runLifecycle(rec, []string{"down", "--volumes", "--remove-orphans"}); err != nil {
@@ -127,7 +125,7 @@ func TestDockerRestoreSmoke(t *testing.T) {
 	m.hostingSizePolicy = HostingSizePolicy{"development": {
 		"source": {MaxEnvironments: 1, Resources: allocation}, "smoke": {MaxEnvironments: 1, Resources: allocation},
 	}}
-	source, err := m.reserveRestoreSite("smoke-source", RestoreCreate{Application: "meros", ThemeSlug: "theme", Environment: "development", Title: "Source", SizeID: "source", Resources: &allocation}, nil)
+	source, err := m.reserveRestoreSite("smoke-source", RestoreCreate{Application: "meros", ThemeSlug: "theme", Environment: "development", Title: "Source", SizeID: "source", Resources: &allocation})
 	m.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)
@@ -316,112 +314,7 @@ func TestDockerRestoreSmoke(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &restored); err != nil || restored["url"] != dest.URL {
 		t.Fatalf("existing destination serialized URL was not rewritten: %s", value)
 	}
-
-	demoReq := req
-	demoReq.OperationID = "34567890-2222-4333-8444-555555555555"
-	demoReq.Create = &RestoreCreate{Application: "meros", ThemeSlug: "theme", Environment: "development", Title: "Demo",
-		PublicURL: "https://demo.example.test", ManagedIngress: true, Resources: &allocation}
-	if _, err := m.UploadRestore(demoReq.OperationID, demoReq.Size, demoReq.SHA256, bytes.NewReader(bundle.Bytes())); err != nil {
-		t.Fatal(err)
-	}
-	demo := DemoRestoreRequest{Restore: demoReq, Options: DemoRestoreOptions{LifetimeSeconds: 90, ResetTables: []string{"custom_posts"}},
-		Administrator: WordPressAdministratorRequest{Username: "demo", Email: "demo@example.test", Password: "disposable-demo-password"}}
-	if _, err := m.StartDemoRestore("smoke-demo", demo); err != nil {
-		t.Fatal(err)
-	}
-	m.jobs.Wait()
-	status, err = m.RestoreStatus("smoke-demo", demoReq.OperationID)
-	if err != nil || status.State != "succeeded" {
-		log, _ := os.ReadFile(filepath.Join(m.root, "smoke-demo", "restore.log"))
-		t.Fatalf("demo restore failed: %#v %v\n%s", status, err, log)
-	}
-	demoRecord, err := m.lifecycleRecord("smoke-demo")
-	if err != nil || demoRecord.Demo == nil || demoRecord.Demo.StartedAt == nil || demoRecord.Demo.ExpiresAt == nil {
-		t.Fatalf("demo expiry missing: %#v %v", demoRecord.Demo, err)
-	}
-	assertIdentity(demoRecord)
-	if identityMode && (demoRecord.Identity.ID == source.Identity.ID || demoRecord.Identity.ID == dest.Identity.ID) {
-		t.Fatal("demo environment reused another environment's identity")
-	}
-	var countdown bytes.Buffer
-	if err := m.restoreCommandContext(context.Background(), demoRecord, []string{
-		"exec", "-T", appService, "php", "-r",
-		`if (!defined("AERIS_MANAGED")) require "/opt/aeris/managed-environment.php"; echo json_encode([getenv("AERIS_ENVIRONMENT_TYPE"), getenv("AERIS_DEMO_LIFETIME_SECONDS"), getenv("AERIS_DEMO_STARTED_AT"), getenv("AERIS_DEMO_EXPIRES_AT"), AERIS_ENVIRONMENT_TYPE, AERIS_DEMO_LIFETIME_SECONDS, AERIS_DEMO_STARTED_AT, AERIS_DEMO_EXPIRES_AT]);`,
-	}, nil, &countdown); err != nil {
-		t.Fatalf("read demo PHP container countdown: %v", err)
-	}
-	expectedCountdown, err := json.Marshal([]any{"demo", "90", fmt.Sprint(demoRecord.Demo.StartedAt.Unix()), fmt.Sprint(demoRecord.Demo.ExpiresAt.Unix()),
-		"demo", int64(90), demoRecord.Demo.StartedAt.Unix(), demoRecord.Demo.ExpiresAt.Unix()})
-	if err != nil || countdown.String() != string(expectedCountdown) {
-		t.Fatalf("running PHP container countdown = %s (%v), want %s", countdown.String(), err, expectedCountdown)
-	}
-	lastLine := func(output string) string {
-		lines := strings.Split(strings.TrimSpace(output), "\n")
-		return lines[len(lines)-1]
-	}
-	users := lastLine(wp(demoRecord, "user", "list", "--field=user_login", "--format=json"))
-	if users != `["demo"]` {
-		t.Fatalf("source users not replaced: %s", users)
-	}
-	result := wp(demoRecord, "eval", `echo wp_check_password("disposable-demo-password", get_user_by("login", "demo")->user_pass) && user_can(get_user_by("login", "demo"), "manage_options") ? "valid" : "invalid";`)
-	if lastLine(result) != "valid" {
-		t.Fatalf("demo administrator cannot authenticate: %s", result)
-	}
-	if posts := lastLine(wp(demoRecord, "eval", `global $wpdb; echo $wpdb->get_var("SELECT COUNT(*) FROM custom_posts");`)); posts != "0" {
-		t.Fatalf("selected demo table was not reset: %s", posts)
-	}
-	volume := demoRecord.Project + "_database_data"
-	if err := exec.Command("docker", "volume", "inspect", volume).Run(); err != nil {
-		t.Fatalf("demo database volume was not created: %v", err)
-	}
-	m.startDemoExpiryMonitor()
-	deadline := time.Now().Add(2 * time.Minute)
-	var expiredDemo record
-	for {
-		expiredDemo, err = m.lifecycleRecord(demoRecord.Slug)
-		if err != nil || expiredDemo.Demo.DataDestroyed {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("demo did not self-destruct after its configured lifetime")
-		}
-		time.Sleep(time.Second)
-	}
-	if err != nil || expiredDemo.Status != "removed" || !expiredDemo.ConfirmedStopped || !expiredDemo.ManagedIngress || !expiredDemo.Demo.DataDestroyed {
-		t.Fatalf("demo expiry did not destroy data while retaining ingress: %#v %v", expiredDemo, err)
-	}
-	if entries, err := os.ReadDir(filepath.Join(m.root, demoRecord.Slug, "files")); err != nil || len(entries) != 0 {
-		t.Fatalf("expired demo files were not destroyed: %v %v", entries, err)
-	}
-	if err := exec.Command("docker", "volume", "inspect", volume).Run(); err == nil {
-		t.Fatal("expired demo database volume was not destroyed")
-	}
-	if err := m.Purge(demoRecord.Slug, demoRecord.Slug); !errors.Is(err, ErrConflict) {
-		t.Fatalf("expired demo bypassed ingress cleanup: %v", err)
-	}
 	if err := m.Purge(dest.Slug, dest.Slug); err != nil {
 		t.Fatal(err)
-	}
-	demo.Restore.OperationID = "45678901-2222-4333-8444-555555555555"
-	demo.Options.ResetTables = []string{"custom_nonexistent"}
-	if _, err := m.UploadRestore(demo.Restore.OperationID, demo.Restore.Size, demo.Restore.SHA256, bytes.NewReader(bundle.Bytes())); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := m.StartDemoRestore("smoke-demo-bad", demo); err != nil {
-		t.Fatal(err)
-	}
-	m.jobs.Wait()
-	status, err = m.RestoreStatus("smoke-demo-bad", demo.Restore.OperationID)
-	if err != nil || status.State != "failed" {
-		t.Fatalf("invalid table did not fail demo restore: %#v %v", status, err)
-	}
-	failed, err := m.lifecycleRecord("smoke-demo-bad")
-	if err != nil || failed.Demo == nil || failed.Demo.ExpiresAt != nil {
-		t.Fatalf("failed demo has unexpected lifetime: %#v %v", failed, err)
-	}
-	running, err := exec.Command("docker", "ps", "--filter", "label=com.docker.compose.project="+failed.Project,
-		"--filter", "label=com.docker.compose.service=wordpress", "--format", "{{.ID}}").Output()
-	if err != nil || len(bytes.TrimSpace(running)) != 0 {
-		t.Fatalf("failed reset left WordPress running: %s %v", running, err)
 	}
 }

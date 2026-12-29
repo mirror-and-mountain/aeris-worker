@@ -96,8 +96,4 @@ func TestUpdateAnalyticsRequiresProduction(t *testing.T) {
 	if !errors.Is(err, ErrConflict) {
 		t.Fatalf("development analytics error = %v", err)
 	}
-	rec := record{Site: Site{Environment: "production", Analytics: &Analytics{ScriptURL: "https://a.example.com/s.js", WebsiteID: testAnalyticsWebsiteID}}, Demo: &demoRecord{}}
-	if script, _ := analyticsEnvironment(rec); script != "" {
-		t.Fatal("demo environment exported analytics")
-	}
 }

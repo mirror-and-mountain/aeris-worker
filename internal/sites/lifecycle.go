@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/mirror-and-mountain/aeris-worker/internal/apps"
 	"github.com/mirror-and-mountain/aeris-worker/internal/stack"
@@ -46,9 +45,6 @@ func (m *Manager) Operate(slug, action string) (Site, error) {
 	var args []string
 	switch action {
 	case "start":
-		if rec.demoExpired(time.Now()) {
-			return Site{}, fmt.Errorf("%w: expired demo sites cannot be restarted", ErrConflict)
-		}
 		if rec.Status != "stopped" && rec.Status != "removed" {
 			return Site{}, fmt.Errorf("%w: only stopped or removed sites can be started", ErrConflict)
 		}

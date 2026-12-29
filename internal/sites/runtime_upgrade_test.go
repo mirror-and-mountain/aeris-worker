@@ -96,7 +96,7 @@ func runtimeUpgradeFixture(t *testing.T, r *runtimeUpgradeRunner) (*Manager, rec
 	if err := os.WriteFile(filepath.Join(original, "original"), []byte("untouched"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	source, target := demoTestRuntime(t, m, "a"), demoTestRuntime(t, m, "c")
+	source, target := retainedTestRuntime(t, m, "a"), retainedTestRuntime(t, m, "c")
 	id := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 	rec := record{Site: Site{Application: "meros", Slug: "example", ThemeSlug: "theme", Environment: "production",
 		URL: "https://example.test", Status: "operating", Resources: DefaultAllocation("production")},

@@ -62,24 +62,13 @@ func (r *restoreRunner) RunInput(_ context.Context, _ string, args, env []string
 		return errors.New("secret import failure")
 	}
 	if contains(args, "eval") {
-		if r.fail == "demo-reset" {
-			return errors.New("secret demo reset failure")
-		}
 		_, err := io.WriteString(output, `{"status":"created"}`)
 		return err
 	}
 	return nil
 }
 
-func (r *restoreRunner) RunInputSplit(ctx context.Context, engine string, args, env []string, input io.Reader, stdout, _ io.Writer) error {
-	return r.RunInput(ctx, engine, args, env, input, stdout)
-}
-
 func restoreArchive(t *testing.T, slug, theme, env string) []byte {
-	return restoreArchiveWithRuntime(t, slug, theme, env, nil, true)
-}
-
-func restoreArchiveWithRuntime(t *testing.T, slug, theme, env string, runtime *backup.Runtime, recorded bool) []byte {
 	t.Helper()
 	root := t.TempDir()
 	files := filepath.Join(root, "files")
@@ -104,7 +93,7 @@ func restoreArchiveWithRuntime(t *testing.T, slug, theme, env string, runtime *b
 		t.Fatal(err)
 	}
 	var result bytes.Buffer
-	manifest := backup.Manifest{Application: "meros", Version: backup.FormatVersion, SiteSlug: slug, ThemeSlug: theme, Environment: env, URL: "https://source.example", TablePrefix: "custom_", CreatedAt: time.Now().UTC(), RuntimeRecorded: recorded, Runtime: runtime}
+	manifest := backup.Manifest{Application: "meros", Version: backup.FormatVersion, SiteSlug: slug, ThemeSlug: theme, Environment: env, URL: "https://source.example", TablePrefix: "custom_", CreatedAt: time.Now().UTC(), RuntimeRecorded: true}
 	if err := backup.Write(&result, files, db, manifest); err != nil {
 		t.Fatal(err)
 	}
@@ -315,16 +304,12 @@ echo json_encode([AERIS_MANAGED, AERIS_ENVIRONMENT_TYPE, WP_DEBUG, getenv('AERIS
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("AERIS_DEMO_LIFETIME_SECONDS", "3600")
-	t.Setenv("AERIS_DEMO_STARTED_AT", "")
-	t.Setenv("AERIS_DEMO_EXPIRES_AT", "")
 	for _, tc := range []struct {
 		environment string
 		managed     string
 		want        string
 	}{
 		{"dev", "true", `["true","dev",true,"true","dev"]`},
-		{"demo", "true", `["true","demo",false,"true","demo"]`},
 		{"stage", "true", `["true","stage",false,"true","stage"]`},
 		{"production", "true", `["true","production",false,"true","production"]`},
 		{"development", "true", ""},
@@ -342,49 +327,6 @@ echo json_encode([AERIS_MANAGED, AERIS_ENVIRONMENT_TYPE, WP_DEBUG, getenv('AERIS
 				}
 			} else if err != nil || string(output) != tc.want {
 				t.Fatalf("restored runtime metadata/debug = %s (%v), want %s", output, err, tc.want)
-			}
-		})
-	}
-}
-
-func TestDemoPHPCountdownMetadata(t *testing.T) {
-	php, err := exec.LookPath("php")
-	if err != nil {
-		t.Skip("PHP is required to exercise the runtime bootstrap")
-	}
-	bootstrap, err := filepath.Abs("../../deploy/shared/managed-environment.php")
-	if err != nil {
-		t.Fatal(err)
-	}
-	probe := filepath.Join(t.TempDir(), "probe.php")
-	if err := os.WriteFile(probe, []byte(`<?php echo json_encode([AERIS_ENVIRONMENT_TYPE, defined('AERIS_DEMO_LIFETIME_SECONDS') ? AERIS_DEMO_LIFETIME_SECONDS : null, defined('AERIS_DEMO_STARTED_AT') ? AERIS_DEMO_STARTED_AT : null, defined('AERIS_DEMO_EXPIRES_AT') ? AERIS_DEMO_EXPIRES_AT : null]);`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	for _, tc := range []struct {
-		name, environment, lifetime, start, expires, want string
-	}{
-		{"ready", "demo", "3600", "1800000000", "1800003600", `["demo",3600,1800000000,1800003600]`},
-		{"provisioning", "demo", "3600", "", "", `["demo",3600,null,null]`},
-		{"development source", "dev", "3600", "1800000000", "1800003600", `["dev",null,null,null]`},
-		{"missing lifetime", "demo", "", "", "", ""},
-		{"zero lifetime", "demo", "0", "", "", ""},
-		{"partial clock", "demo", "3600", "1800000000", "", ""},
-		{"inconsistent deadline", "demo", "3600", "1800000000", "1800000001", ""},
-		{"invalid timestamp", "demo", "3600", "invalid", "1800003600", ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("AERIS_MANAGED", "true")
-			t.Setenv("AERIS_ENVIRONMENT_TYPE", tc.environment)
-			t.Setenv("AERIS_DEMO_LIFETIME_SECONDS", tc.lifetime)
-			t.Setenv("AERIS_DEMO_STARTED_AT", tc.start)
-			t.Setenv("AERIS_DEMO_EXPIRES_AT", tc.expires)
-			output, err := exec.Command(php, "-n", "-d", "auto_prepend_file="+bootstrap, probe).CombinedOutput()
-			if tc.want == "" {
-				if err == nil || !strings.Contains(string(output), "Invalid Aeris demo") {
-					t.Fatalf("invalid countdown metadata was not rejected: %s (%v)", output, err)
-				}
-			} else if err != nil || string(output) != tc.want {
-				t.Fatalf("demo PHP countdown = %s (%v), want %s", output, err, tc.want)
 			}
 		})
 	}
@@ -641,7 +583,7 @@ func TestRestorePreservesSeparateManagedIngressHostname(t *testing.T) {
 		{Application: "meros", ThemeSlug: "theme", Environment: "development", Title: "Test", PublicURL: "https://custom.example.test", ManagedIngress: true, ManagedIngressHostname: "https://vanity.example.test"},
 		{Application: "meros", ThemeSlug: "theme", Environment: "development", Title: "Test", PublicURL: "https://custom.example.test", ManagedIngress: true, ManagedIngressHostname: "VANITY.example.test"},
 	} {
-		if _, err := m.reserveRestoreSite("invalid", invalid, nil); !errors.Is(err, ErrInvalid) {
+		if _, err := m.reserveRestoreSite("invalid", invalid); !errors.Is(err, ErrInvalid) {
 			t.Fatalf("invalid managed ingress accepted: %#v %v", invalid, err)
 		}
 	}

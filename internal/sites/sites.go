@@ -82,9 +82,6 @@ type Site struct {
 	ReservedResources *ReservationCredit `json:"reserved_resources,omitempty"`
 	ResourceOverhead  *ServiceLimit      `json:"resource_overhead,omitempty"`
 	Uptime            *UptimeStatus      `json:"uptime,omitempty"`
-	IsDemo            bool               `json:"is_demo,omitempty"`
-	DemoExpiresAt     *time.Time         `json:"demo_expires_at,omitempty"`
-	DemoProvisionBy   *time.Time         `json:"demo_provision_by,omitempty"`
 	RuntimeVersion    string             `json:"runtime_version,omitempty"`
 	RuntimeReference  string             `json:"runtime_reference,omitempty"`
 	MariaDBSeries     string             `json:"mariadb_series,omitempty"`
@@ -111,7 +108,6 @@ type record struct {
 	QuotaProjectID         uint32               `json:"quota_project_id,omitempty"`
 	QuotaState             string               `json:"quota_state,omitempty"`
 	ConfirmedStopped       bool                 `json:"confirmed_stopped,omitempty"`
-	Demo                   *demoRecord          `json:"demo,omitempty"`
 	Runtime                *runtimeBinding      `json:"runtime_release,omitempty"`
 	Identity               *siteIdentity        `json:"site_identity,omitempty"`
 	DatabaseDirectory      string               `json:"database_directory,omitempty"`
@@ -217,19 +213,6 @@ func (commandRunner) RunInput(ctx context.Context, engine string, args, env []st
 	return cmd.Run()
 }
 
-func (commandRunner) RunInputSplit(ctx context.Context, engine string, args, env []string, input io.Reader, stdout, stderr io.Writer) error {
-	args, env, err := prepareManagedCompose(ctx, engine, args, env)
-	if err != nil {
-		return err
-	}
-	cmd := operationCommand(ctx, engine, args)
-	cmd.Env = env
-	cmd.Stdin = input
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-	return cmd.Run()
-}
-
 func (commandRunner) RunSplit(ctx context.Context, engine string, args, env []string, stdout, stderr io.Writer) error {
 	args, env, err := prepareManagedCompose(ctx, engine, args, env)
 	if err != nil {
@@ -258,8 +241,6 @@ type Manager struct {
 	probeUptime           func(context.Context, record) error
 	uptimeCancel          context.CancelFunc
 	uptimeDone            chan struct{}
-	demoCancel            context.CancelFunc
-	demoDone              chan struct{}
 	gitHosts              map[string]bool
 	dnsEnabled            bool
 	sshBind               string
@@ -277,6 +258,7 @@ type Manager struct {
 	editorIdleDone        chan struct{}
 	nativeHeartbeatDone   chan struct{}
 	sshPublicHost         string
+	sshLocalOnly          bool
 	checkEditorSSH        func(context.Context, record) error
 	hostID                string
 	hostname              string
@@ -440,6 +422,7 @@ func newManagerWithWorkerLock(ctx context.Context, root, templates, engine strin
 	m.editorIdle = make(map[string]*editorIdleState)
 	m.nativeIdle = make(map[string]*editorIdleState)
 	m.checkEditorSSH = m.waitForEditorSSH
+	m.sshLocalOnly = os.Getenv("AERIS_SSH_LOCAL_ONLY") == "1"
 	m.sshPublicHost = os.Getenv("AERIS_SSH_PUBLIC_HOST")
 	if m.sshPublicHost == "" {
 		m.sshPublicHost = "localhost"
@@ -496,7 +479,6 @@ func newManagerWithWorkerLock(ctx context.Context, root, templates, engine strin
 	}
 	m.startEditorIdleMonitor()
 	m.startUptimeMonitor()
-	m.startDemoExpiryMonitor()
 	return m, nil
 }
 
@@ -513,10 +495,6 @@ func siteID(name string) (string, error) {
 }
 
 func (m *Manager) Close() error {
-	if m.demoCancel != nil {
-		m.demoCancel()
-		<-m.demoDone
-	}
 	if m.uptimeCancel != nil {
 		m.uptimeCancel()
 		<-m.uptimeDone
@@ -740,7 +718,7 @@ func (m *Manager) Create(req Request) (Site, error) {
 		if source.Application != req.Application {
 			return Site{}, fmt.Errorf("%w: environments of a site must use the same application", ErrConflict)
 		}
-		if source.Status != "ready" || source.Demo != nil || source.SourceSiteSlug != "" || !validEnvironment(sourceEnvironment) || req.Environment == sourceEnvironment {
+		if source.Status != "ready" || source.SourceSiteSlug != "" || !validEnvironment(sourceEnvironment) || req.Environment == sourceEnvironment {
 			return Site{}, fmt.Errorf("%w: source must be a ready root and destination must use a different environment", ErrConflict)
 		}
 		theme := source.ThemeSlug
@@ -1359,34 +1337,28 @@ func (m *Manager) environment(rec record, req Request) []string {
 	case "staging":
 		aerisEnvironment = "stage"
 	}
-	if rec.Demo != nil {
-		aerisEnvironment = "demo"
-	}
 	uid, gid := m.runtimeIDs(rec)
 	bridge := rec.NetworkBridge
 	if bridge == "" {
 		bridge, _ = networkguard.BridgeForProject(rec.Project)
 	}
 	values := map[string]string{
-		"COMPOSE_DISABLE_ENV_FILE":    "1",
-		"COMPOSE_PROFILES":            "",
-		"AERIS_MANAGED":               "true",
-		"AERIS_ENVIRONMENT_TYPE":      aerisEnvironment,
-		"AERIS_DEMO_LIFETIME_SECONDS": "",
-		"AERIS_DEMO_STARTED_AT":       "",
-		"AERIS_DEMO_EXPIRES_AT":       "",
-		"AERIS_ANALYTICS_SCRIPT_URL":  "",
-		"AERIS_ANALYTICS_WEBSITE_ID":  "",
-		"SITE_FILES_PATH":             filepath.Join(m.root, rec.Slug, "files"),
-		"SITE_WORKSPACE_PATH":         filepath.Join(m.root, rec.Slug, "files", application.WorkspaceDir),
-		"SITE_WORKSPACE_TARGET":       workspacePath(rec),
-		"AERIS_NETWORK_NAME":          rec.Project + "-net",
-		"AERIS_NETWORK_BRIDGE":        bridge,
-		"AERIS_CONTAINER_RUNTIME":     "runc",
-		"SITE_DB_STORAGE":             "database_data",
-		"SITE_EDITOR_HOME_STORAGE":    "editor_home",
-		"SITE_SSH_HOME_STORAGE":       "editor_ssh_home",
-		"HTTP_PORT":                   strconv.Itoa(rec.Port), "SITE_UID": uid, "SITE_GID": gid,
+		"COMPOSE_DISABLE_ENV_FILE":   "1",
+		"COMPOSE_PROFILES":           "",
+		"AERIS_MANAGED":              "true",
+		"AERIS_ENVIRONMENT_TYPE":     aerisEnvironment,
+		"AERIS_ANALYTICS_SCRIPT_URL": "",
+		"AERIS_ANALYTICS_WEBSITE_ID": "",
+		"SITE_FILES_PATH":            filepath.Join(m.root, rec.Slug, "files"),
+		"SITE_WORKSPACE_PATH":        filepath.Join(m.root, rec.Slug, "files", application.WorkspaceDir),
+		"SITE_WORKSPACE_TARGET":      workspacePath(rec),
+		"AERIS_NETWORK_NAME":         rec.Project + "-net",
+		"AERIS_NETWORK_BRIDGE":       bridge,
+		"AERIS_CONTAINER_RUNTIME":    "runc",
+		"SITE_DB_STORAGE":            "database_data",
+		"SITE_EDITOR_HOME_STORAGE":   "editor_home",
+		"SITE_SSH_HOME_STORAGE":      "editor_ssh_home",
+		"HTTP_PORT":                  strconv.Itoa(rec.Port), "SITE_UID": uid, "SITE_GID": gid,
 		"MARIADB_DATABASE": databaseName(rec), "MARIADB_USER": databaseName(rec),
 		"MARIADB_PASSWORD": rec.DBPassword, "MARIADB_ROOT_PASSWORD": rec.RootPassword,
 		"SITE_URL": rec.URL, "SITE_TITLE": rec.Title, "SITE_THEME_SLUG": themeSlug, "SITE_ENVIRONMENT": environment,
@@ -1400,13 +1372,6 @@ func (m *Manager) environment(rec record, req Request) []string {
 		"AERIS_SSH_IMAGE":          m.localImage(rec, "ssh"),
 		"AERIS_EDITOR_IMAGE":       m.localImage(rec, "editor"),
 		"AERIS_DATABASE_IMAGE":     "mariadb:10.11",
-	}
-	if rec.Demo != nil {
-		values["AERIS_DEMO_LIFETIME_SECONDS"] = strconv.FormatInt(rec.Demo.LifetimeSeconds, 10)
-		if rec.Demo.StartedAt != nil && rec.Demo.ExpiresAt != nil {
-			values["AERIS_DEMO_STARTED_AT"] = strconv.FormatInt(rec.Demo.StartedAt.Unix(), 10)
-			values["AERIS_DEMO_EXPIRES_AT"] = strconv.FormatInt(rec.Demo.ExpiresAt.Unix(), 10)
-		}
 	}
 	values["AERIS_ANALYTICS_SCRIPT_URL"], values["AERIS_ANALYTICS_WEBSITE_ID"] = analyticsEnvironment(rec)
 	if rec.Runtime != nil {
