@@ -120,7 +120,10 @@ MariaDB image) and each app's images under `applications.<app>`.
 4. Register the matching `HostedApplication` in the portal
    (aeris-foundations `config/aeris.php`, `aeris.applications`), with the same
    ID and capabilities and its copy under `applications.<id>` (including the
-   `editor.*` and `ssh.description` strings). Add the editor guides
+   `editor.*` and `ssh.description` strings). Its `sshWorkspacePath()` and
+   `editorWorkspacePath()` must return the container paths of `WorkspaceDir`
+   and `CodeDir` (under `/var/www/html`); the portal rejects any other path.
+   Add the editor guides
    (`overview`, `browser`, `closing`, `connection`, `automatic-closing`) in
    `resources/guides/applications/<id>/editor/`, with matching views in
    `resources/views/guides/applications/<id>/editor/`.
