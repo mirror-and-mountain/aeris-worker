@@ -75,6 +75,33 @@ func TestValidateRejectsStrayTemplates(t *testing.T) {
 	}
 }
 
+func TestLoadIgnoresFinderMetadata(t *testing.T) {
+	dir := t.TempDir()
+	files := sourceFixture()
+	for _, name := range []string{"apps/.DS_Store", "apps/meros/.DS_Store", "shared/.DS_Store"} {
+		files[name] = File{Data: []byte("Finder metadata"), Mode: 0644}
+	}
+	for name, file := range files {
+		target := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(target, file.Data, os.FileMode(file.Mode)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	loaded, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Validate(loaded); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := len(loaded), len(sourceFixture()); got != want {
+		t.Fatalf("loaded %d files, want %d", got, want)
+	}
+}
+
 func TestComposeFilesAddsOverlaysWhenPresent(t *testing.T) {
 	dir := t.TempDir()
 	for _, name := range []string{"compose.yaml", "compose.meros.yaml", "compose.laravel.yaml", "compose.dev.yaml"} {

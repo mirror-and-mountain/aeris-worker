@@ -94,6 +94,9 @@ func Load(dir string) (map[string]File, error) {
 			if !info.Mode().IsRegular() {
 				return fmt.Errorf("template %s is not a regular file", name)
 			}
+			if entry.Name() == ".DS_Store" {
+				return nil
+			}
 			total += info.Size()
 			if info.Size() > maxFileSize || total > maxTotal || len(files) >= MaxFiles {
 				return errors.New("templates exceed size limits")

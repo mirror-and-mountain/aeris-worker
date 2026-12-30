@@ -22,6 +22,7 @@ deploy/
 Shared files use generic names. Every app file carries its app ID, so an
 assembled context shows at a glance which files belong to the app. The worker
 rejects an app file that does not follow this rule.
+When loading templates from disk, it ignores macOS Finder's `.DS_Store` files.
 
 ## Assembly
 
